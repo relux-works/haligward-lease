@@ -10,7 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/relux-works/archon-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 var (

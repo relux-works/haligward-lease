@@ -6,7 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 type EvictionDeliveryRecord struct {

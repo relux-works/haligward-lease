@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// ExchangeHTTPContext sends a protocol request to a remote Archon Lease server.
+// ExchangeHTTPContext sends a protocol request to a remote Haligward Lease server.
 func ExchangeHTTPContext(ctx context.Context, baseURL, bearerToken string, request WireRequest) (Response, string) {
 	// Never duplicate bearer credentials into the JSON body on HTTP; use Authorization header only.
 	wire := request

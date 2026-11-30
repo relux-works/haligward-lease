@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // Proves shutdown removes its own socket but preserves a different file at the socket pathname.

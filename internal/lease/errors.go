@@ -3,7 +3,7 @@ package lease
 import (
 	"errors"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 var errInvalidRequest = errors.New("invalid_request")

@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 const (

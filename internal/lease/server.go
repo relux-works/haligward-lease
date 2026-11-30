@@ -515,14 +515,19 @@ func defaultSocketPath(home string) string {
 }
 
 func defaultStateDir(home string) string {
-	archonDir := filepath.Join(home, ".archon-lease")
-	if _, err := os.Lstat(archonDir); errors.Is(err, os.ErrNotExist) {
-		legacyDir := filepath.Join(home, ".swarma-lease")
-		if _, legacyErr := os.Lstat(legacyDir); legacyErr == nil {
-			return legacyDir
-		}
+	haligwardDir := filepath.Join(home, ".haligward-lease")
+	if _, err := os.Lstat(haligwardDir); !errors.Is(err, os.ErrNotExist) {
+		return haligwardDir
 	}
-	return archonDir
+	archonDir := filepath.Join(home, ".archon-lease")
+	if _, err := os.Lstat(archonDir); !errors.Is(err, os.ErrNotExist) {
+		return archonDir
+	}
+	swarmaDir := filepath.Join(home, ".swarma-lease")
+	if _, err := os.Lstat(swarmaDir); !errors.Is(err, os.ErrNotExist) {
+		return swarmaDir
+	}
+	return haligwardDir
 }
 
 func socketPathCapacity() int {

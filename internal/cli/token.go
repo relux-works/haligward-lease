@@ -7,8 +7,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/lease"
-	"github.com/relux-works/archon-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/lease"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 func runToken(args []string, stdout, stderr io.Writer) int {

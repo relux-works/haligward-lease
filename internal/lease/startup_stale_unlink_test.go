@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // TestStaleSocketUnlinkRefusalPreservesRecoveryState proves Darwin rejects direct unlink of an immutable stale socket and startup refuses before database mutation, preserving durable state and the original inode. It holds an idle WAL writer open so read-only table snapshots can inspect the WAL; volatile SHM bytes are outside the invariant. The injected removal-failure test covers refusal after backup creation.

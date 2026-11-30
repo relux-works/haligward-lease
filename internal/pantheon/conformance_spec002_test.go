@@ -420,10 +420,45 @@ func TestC2_01_SignerValidation(t *testing.T) {
 	}
 }
 
+// TestC2_DefaultAndExplicitIssuerAllowLists verifies migration compatibility and strict configured allowlists.
+func TestC2_DefaultAndExplicitIssuerAllowLists(t *testing.T) {
+	defaultVerifier := mustVerifier(t, VerifierConfig{HMACSecret: testSecret})
+	for _, issuer := range []string{DefaultIssuer, LegacyArchonIssuer} {
+		id := baseIdentity()
+		id.Issuer = issuer
+		tok, err := SignHS256(id, testSecret, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := defaultVerifier.Verify(context.Background(), tok); err != nil || got.Issuer != issuer {
+			t.Errorf("default verifier rejected %q: identity=%+v err=%v", issuer, got, err)
+		}
+	}
+	unknown := baseIdentity()
+	unknown.Issuer = "evil-issuer"
+	tok, err := SignHS256(unknown, testSecret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defaultVerifier.Verify(context.Background(), tok); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("default verifier accepted unknown issuer: %v", err)
+	}
+	strict := mustVerifier(t, VerifierConfig{HMACSecret: testSecret, AllowedIssuers: []string{DefaultIssuer}})
+	legacy := baseIdentity()
+	legacy.Issuer = LegacyArchonIssuer
+	tok, err = SignHS256(legacy, testSecret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := strict.Verify(context.Background(), tok); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("strict verifier accepted legacy issuer: %v", err)
+	}
+}
+
 // Claim: the field validators accept the documented examples and reject
 // uppercase, whitespace, shell syntax, empty and over-long inputs.
 func TestC2_01_FieldValidators(t *testing.T) {
-	for _, s := range []string{"sysadmin-lead", "archon-lease-lead", "pantheon:agent:build-runner-agent", "pantheon:human:alice", "a", strings.Repeat("a", 128)} {
+	for _, s := range []string{"sysadmin-lead", "haligward-lease-lead", "pantheon:agent:build-runner-agent", "pantheon:human:alice", "a", strings.Repeat("a", 128)} {
 		if !ValidateSubject(s) {
 			t.Errorf("ValidateSubject(%q) = false", s)
 		}
@@ -453,7 +488,7 @@ func TestC2_01_FieldValidators(t *testing.T) {
 			t.Errorf("ValidateKind(%q) = true", k)
 		}
 	}
-	for _, s := range []string{"archon-pantheon", "https://sso.example/realm"} {
+	for _, s := range []string{"haligward-pantheon", "archon-pantheon", "https://sso.example/realm"} {
 		if !ValidateIssuer(s) {
 			t.Errorf("ValidateIssuer(%q) = false", s)
 		}
@@ -802,7 +837,7 @@ var (
 	idCodex     = PantheonIdentity{Subject: "build-runner-agent", Kind: KindAgent, RoleProfile: "development_go_developer"}
 	idAlice     = PantheonIdentity{Subject: "alice", Kind: KindHuman}
 	idHardware  = PantheonIdentity{Subject: "hardware-lead", Kind: KindAgent}
-	idPulse     = PantheonIdentity{Subject: "archon-pulse", Kind: KindService}
+	idPulse     = PantheonIdentity{Subject: "haligward-pulse", Kind: KindService}
 	idTagAdmin  = PantheonIdentity{Subject: "hardware-admin", Kind: KindAgent}
 	idStranger  = PantheonIdentity{Subject: "stranger", Kind: KindAgent}
 	idRoleImpos = PantheonIdentity{Subject: "role:ap-role-sysadmin", Kind: KindAgent}
@@ -816,7 +851,7 @@ func matrixGrants() []Grant {
 		{Subject: "alice", Role: RoleConsumer, Scope: "prefix:build-host"},
 		{Subject: "hardware-lead", Role: RoleConsumer, Scope: "tag:lab-host.usb-reader-a"},
 		{Subject: "hardware-lead", Role: RoleWatcher, Scope: "*"},
-		{Subject: "archon-pulse", Role: RoleWatcher, Scope: "*"},
+		{Subject: "haligward-pulse", Role: RoleWatcher, Scope: "*"},
 		{Subject: "hardware-admin", Role: RoleAdmin, Scope: "tag:lab-host.usb-reader-a"},
 		// Malformed grants must be ignored, never honoured.
 		{Subject: "stranger", Role: "root", Scope: "*"},

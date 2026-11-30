@@ -6,8 +6,8 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/relux-works/archon-lease/internal/pantheon"
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // EnsureBootstrapAdmins idempotently seeds global admin grants for the named

@@ -19,8 +19,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/lease"
-	"github.com/relux-works/archon-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/lease"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 type commandError struct {
@@ -35,8 +35,17 @@ type parsedFlags struct {
 	ambiguous map[string]bool
 }
 
+func firstNonEmptyEnv(keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func Run(args []string, stdout, stderr io.Writer) int {
-	return runWithTransport(args, stdout, stderr, os.Getenv("ARCHON_LEASE_URL"), os.Getenv("ARCHON_LEASE_TOKEN"))
+	return runWithTransport(args, stdout, stderr, firstNonEmptyEnv("HALIGWARD_LEASE_URL", "ARCHON_LEASE_URL", "SWARMA_LEASE_URL"), firstNonEmptyEnv("HALIGWARD_LEASE_TOKEN", "ARCHON_LEASE_TOKEN", "SWARMA_LEASE_TOKEN"))
 }
 
 // RunAtURL runs the CLI against a remote HTTP server and is useful for end-to-end callers.
@@ -47,7 +56,7 @@ func RunAtURL(args []string, stdout, stderr io.Writer, url, token string) int {
 func runWithTransport(args []string, stdout, stderr io.Writer, baseURL, token string) int {
 	if len(args) > 0 && args[0] == "launch-agent" {
 		if len(args) != 1 {
-			_, _ = fmt.Fprintln(stderr, "usage: archon-lease launch-agent")
+			_, _ = fmt.Fprintln(stderr, "usage: haligward-lease launch-agent")
 			return 2
 		}
 		return writeLaunchAgent(stdout, stderr)
@@ -183,7 +192,7 @@ func parseServeConfig(args []string) (lease.Config, error) {
 	var ed25519Pubs []string
 	var issuers []string
 	var bootstrapAdmins []string
-	if envAdmins := strings.TrimSpace(os.Getenv("ARCHON_LEASE_BOOTSTRAP_ADMIN")); envAdmins != "" {
+	if envAdmins := firstNonEmptyEnv("HALIGWARD_LEASE_BOOTSTRAP_ADMIN", "ARCHON_LEASE_BOOTSTRAP_ADMIN", "SWARMA_LEASE_BOOTSTRAP_ADMIN"); envAdmins != "" {
 		bootstrapAdmins = append(bootstrapAdmins, envAdmins)
 	}
 	for i := 0; i < len(args); i++ {

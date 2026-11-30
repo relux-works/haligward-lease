@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 type poolPolicy struct {

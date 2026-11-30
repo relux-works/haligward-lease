@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // TestCanonicalV1DatabaseMigratesAndSurvivesRestart proves an independently authored v1 database upgrades atomically while retaining its resources, active and queued and terminal requests, FIFO deadline and sequence, and audit history.

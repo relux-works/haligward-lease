@@ -1,6 +1,6 @@
 // Package pantheon implements the Pantheon Identity Envelope (a compact JWS
 // carrying a PantheonIdentity, signed with EdDSA or HS256) and the three-role
-// RBAC policy engine (admin, consumer, watcher) used by Archon Lease.
+// RBAC policy engine (admin, consumer, watcher) used by Haligward Lease.
 //
 // The package depends only on the Go standard library and fails closed: any
 // malformed, ambiguous or unverifiable input is rejected.
@@ -16,7 +16,9 @@ import (
 const (
 	// DefaultIssuer is the issuer used when a signer or verifier is not told
 	// otherwise.
-	DefaultIssuer = "archon-pantheon"
+	DefaultIssuer = "haligward-pantheon"
+	// LegacyArchonIssuer remains accepted by default verifiers during migration.
+	LegacyArchonIssuer = "archon-pantheon"
 	// TokenType is the mandatory JWS header "typ" value.
 	TokenType = "pantheon+jwt"
 	// MaxClockSkew is the tolerated clock difference for "exp" and "iat".

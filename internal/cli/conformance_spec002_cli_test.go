@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/relux-works/archon-lease/internal/lease"
+	"github.com/relux-works/haligward-lease/internal/lease"
 )
 
 // TestC2TokenAndRBACCLIEndToEnd proves token keygen/issue/verify (EdDSA & HS256), serve auth config flags, rbac grant/list/revoke, and admin/consumer/watcher exit codes (exit 6 on unauthenticated/forbidden) work end-to-end without leaking secrets.
@@ -56,7 +56,7 @@ func TestC2TokenAndRBACCLIEndToEnd(t *testing.T) {
 	}
 	adminTok := adminIssued.Data["token"].(string)
 
-	code, watcherIssued, _ := runCLI("token", "issue", "--sub", "archon-pulse", "--kind", "service", "--ttl", "1h", "--hmac-secret-file", hmacPath, "--json")
+	code, watcherIssued, _ := runCLI("token", "issue", "--sub", "haligward-pulse", "--kind", "service", "--ttl", "1h", "--hmac-secret-file", hmacPath, "--json")
 	if code != 0 || watcherIssued.State != "issued" {
 		t.Fatalf("token issue watcher = (%d, %#v)", code, watcherIssued)
 	}
@@ -113,7 +113,7 @@ func TestC2TokenAndRBACCLIEndToEnd(t *testing.T) {
 	// Admin grants watcher role via CLI (note --requester-id omitted and bound automatically from token!).
 	{
 		var out, stderr bytes.Buffer
-		c := RunAtURL([]string{"rbac", "grant", "--subject", "archon-pulse", "--role", "watcher", "--scope", "*", "--json"}, &out, &stderr, baseURL, adminTok)
+		c := RunAtURL([]string{"rbac", "grant", "--subject", "haligward-pulse", "--role", "watcher", "--scope", "*", "--json"}, &out, &stderr, baseURL, adminTok)
 		var got result
 		_ = json.Unmarshal(out.Bytes(), &got)
 		if c != 0 || got.State != "granted" {
@@ -121,9 +121,9 @@ func TestC2TokenAndRBACCLIEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Watcher reads status cleanly via ARCHON_LEASE_URL + ARCHON_LEASE_TOKEN, but gets exit 6 forbidden on resource add.
-	t.Setenv("ARCHON_LEASE_URL", baseURL)
-	t.Setenv("ARCHON_LEASE_TOKEN", watcherTok)
+	// Watcher reads status cleanly via HALIGWARD_LEASE_URL + HALIGWARD_LEASE_TOKEN, but gets exit 6 forbidden on resource add.
+	t.Setenv("HALIGWARD_LEASE_URL", baseURL)
+	t.Setenv("HALIGWARD_LEASE_TOKEN", watcherTok)
 	if code, got, _ := runCLI("service", "status", "--json"); code != 0 || got.State != "ok" {
 		t.Fatalf("watcher CLI service status = (%d, %#v)", code, got)
 	}

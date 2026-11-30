@@ -24,7 +24,7 @@ type VerifierConfig struct {
 	// Ed25519Keys maps key IDs to public keys. The empty key ID names the
 	// default key, used only by tokens that carry no "kid".
 	Ed25519Keys map[string]ed25519.PublicKey
-	// AllowedIssuers defaults to []string{DefaultIssuer} when empty.
+	// AllowedIssuers defaults to the Haligward and legacy Archon issuers when empty.
 	AllowedIssuers []string
 	// Now defaults to time.Now.
 	Now func() time.Time
@@ -69,7 +69,7 @@ func NewMultiKeyJWSVerifier(cfg VerifierConfig) (*MultiKeyJWSVerifier, error) {
 	}
 	issuers := cfg.AllowedIssuers
 	if len(issuers) == 0 {
-		issuers = []string{DefaultIssuer}
+		issuers = []string{DefaultIssuer, LegacyArchonIssuer}
 	}
 	for _, iss := range issuers {
 		if !ValidateIssuer(iss) {

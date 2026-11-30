@@ -4,15 +4,15 @@ Date: 2026-11-18
 
 ## Current schema v4 contract (2026-11-30)
 
-This section supersedes older MVP exclusions and schema snapshots below. Archon Lease uses schema version 4 and migrates canonical versions 1, 2, and 3 transactionally. The original schema v3 DDL remains the migration source. Unknown versions refuse without changing the database. The 17-field audit record JSON shape remains unchanged.
+This section supersedes older MVP exclusions and schema snapshots below. Haligward Lease uses schema version 4 and migrates canonical versions 1, 2, and 3 transactionally. The original schema v3 DDL remains the migration source. Unknown versions refuse without changing the database. The 17-field audit record JSON shape remains unchanged.
 
 Pool policies are optional per-tag overrides for maximum single lease, cumulative renewed lease, queue wait, scheduling priority, active lease count, and default notification targets. Without an override, global and lease-class defaults apply. Updating an invalid policy is refused atomically; increasing a policy limit runs the scheduler in the same transaction.
 
 Active leases can be renewed using monotonic hard deadlines. Each renewal is bounded by the effective single-lease and cumulative limits. Administrators can evict an active lease; the resource is reclaimed and the next waiter is promoted in the same transaction. Expiry and eviction enqueue webhook, Sanctuary, and allowlisted callback deliveries transactionally. Delivery failures are recorded asynchronously and do not delay resource reclamation. The schema includes `pool_policies`, `lease_hooks`, `eviction_deliveries`, and the SPEC-002 integration table `rbac_grants`.
 
-The local Unix socket remains available. An optional HTTP/JSON listener exposes the same dispatcher with TLS/mTLS support, `/healthz`, `/v1/rpc`, and REST routes. HTTP client disconnects do not cancel durable queued requests. The CLI supports `--url` and `--token`, `ARCHON_LEASE_URL` and `ARCHON_LEASE_TOKEN`, renewal, eviction, pool configuration, and delivery listing.
+The local Unix socket remains available. An optional HTTP/JSON listener exposes the same dispatcher with TLS/mTLS support, `/healthz`, `/v1/rpc`, and REST routes. HTTP client disconnects do not cancel durable queued requests. The CLI supports `--url` and `--token`, `HALIGWARD_LEASE_URL` and `HALIGWARD_LEASE_TOKEN`, falling back to `ARCHON_LEASE_*` and then `SWARMA_LEASE_*`, renewal, eviction, pool configuration, and delivery listing.
 
-New state is stored in `~/.archon-lease`; if it is absent and `~/.swarma-lease` exists, the legacy directory is used. The Archon Lease LaunchAgent label is `works.relux.archon-lease`, with its binary under `~/Library/Application Support/archon-lease/bin/`.
+New state prefers `~/.haligward-lease`; if absent, `~/.archon-lease` is reused when present, then `~/.swarma-lease`, otherwise the Haligward path is selected. The LaunchAgent label is `works.relux.haligward-lease`, with its binary under `~/Library/Application Support/haligward-lease/bin/`. Webhooks send `X-Haligward-Lease-Event` and `X-Haligward-Lease-Signature` plus identical `X-Archon-Lease-*` compatibility headers. Sanctuary eviction hooks resolve `haligward-sanctuary` first and `archon-sanctuary` second. Newly issued identities use `haligward-pantheon`; default verification also accepts legacy `archon-pantheon`, while explicit issuers enforce a strict allowlist.
 
 ## Historical v3 product rule
 
@@ -72,9 +72,9 @@ The first slice must keep this boundary aligned with every legitimate tag and ID
 
 ## Local service, identity, and durable store
 
-The service starts in the foreground with `archon-lease serve` and listens on the local Unix socket; an HTTP listener is optional. Resolve the home directory from the system account record for the effective UID; never trust a `HOME` environment override. The legacy default state directory was `~/.swarma-lease`; current installations use `~/.archon-lease` with legacy fallback; the selected directory contains `leases.sqlite`, `service.lock`, and `service.sock`, plus SQLite WAL files while the database is open. SQLite is the only source of truth. Pool registration, policy configuration, resource control, leases, and audit history are SQLite transactions.
+The service starts in the foreground with `haligward-lease serve` and listens on the local Unix socket; an HTTP listener is optional. Resolve the home directory from the system account record for the effective UID; never trust a `HOME` environment override. The legacy default state directory was `~/.swarma-lease`; current installations use `~/.haligward-lease`, falling back to `~/.archon-lease` and then `~/.swarma-lease`; the selected directory contains `leases.sqlite`, `service.lock`, and `service.sock`, plus SQLite WAL files while the database is open. SQLite is the only source of truth. Pool registration, policy configuration, resource control, leases, and audit history are SQLite transactions.
 
-On macOS, `archon-lease launch-agent` prints a per-user LaunchAgent plist to stdout. Its `ProgramArguments` use an absolute binary path under the effective user's `~/Library/Application Support/archon-lease/bin/` directory and invoke `serve` without state overrides, so the agent uses the selected state directory as the foreground service. `RunAtLoad=true` starts the service when the plist is loaded; `KeepAlive=true` asks launchd to restart it when it exits. These keys follow Apple's [launchd plist reference](https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/man/launchd.plist.5). Only one service process can own the state directory lock. Keep an existing service and its operating instructions in place until cutover authorization is explicitly announced; stop the old process before loading this agent.
+On macOS, `haligward-lease launch-agent` prints a per-user LaunchAgent plist to stdout. Its `ProgramArguments` use an absolute binary path under the effective user's `~/Library/Application Support/haligward-lease/bin/` directory and invoke `serve` without state overrides, so the agent uses the selected state directory as the foreground service. `RunAtLoad=true` starts the service when the plist is loaded; `KeepAlive=true` asks launchd to restart it when it exits. These keys follow Apple's [launchd plist reference](https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/man/launchd.plist.5). Only one service process can own the state directory lock. Keep an existing service and its operating instructions in place until cutover authorization is explicitly announced; stop the old process before loading this agent.
 
 A pre-v4 binary cannot open a v4 database. Returning to an older release requires stopping the service and restoring a complete state-directory backup compatible with that release.
 
@@ -168,23 +168,23 @@ Every request-result `data` object includes all three keys `request`, `lease`, a
 The current CLI supports these commands:
 
 ```text
-archon-lease serve
-archon-lease resource add --tag qa.pool --id qa-01 --mode manual --requester-id example-caller --json
-archon-lease resource add --tag mac.jvm-build --id jvm-build-01 --mode manual --class jvm-build --requester-id example-caller --json
-archon-lease resource disable --id qa-01 --requester-id example-caller --json
-archon-lease resource enable --id qa-01 --requester-id example-caller --json
-archon-lease resource recover --id qa-01 --confirm-stopped --requester-id example-caller --json
-archon-lease lease request --tag qa.pool --duration 20m --wait --wait-timeout 4h --requester-id example-caller --json
-archon-lease lease request --tag qa.pool --duration 20m --no-wait --requester-id example-caller --json
-archon-lease lease wait --request-id req-01 --json
-archon-lease lease cancel --request-id req-01 --json
-archon-lease lease release --id 00000000000000000000000000000001 --json
-archon-lease lease status --request-id req-01 --json
-archon-lease lease status --id 00000000000000000000000000000001 --json
-archon-lease service status --json
-archon-lease queue status --tag qa.pool --json
-archon-lease queue status --class go-test --json
-archon-lease history --limit 50 --before-sequence 100 --json
+haligward-lease serve
+haligward-lease resource add --tag qa.pool --id qa-01 --mode manual --requester-id example-caller --json
+haligward-lease resource add --tag mac.jvm-build --id jvm-build-01 --mode manual --class jvm-build --requester-id example-caller --json
+haligward-lease resource disable --id qa-01 --requester-id example-caller --json
+haligward-lease resource enable --id qa-01 --requester-id example-caller --json
+haligward-lease resource recover --id qa-01 --confirm-stopped --requester-id example-caller --json
+haligward-lease lease request --tag qa.pool --duration 20m --wait --wait-timeout 4h --requester-id example-caller --json
+haligward-lease lease request --tag qa.pool --duration 20m --no-wait --requester-id example-caller --json
+haligward-lease lease wait --request-id req-01 --json
+haligward-lease lease cancel --request-id req-01 --json
+haligward-lease lease release --id 00000000000000000000000000000001 --json
+haligward-lease lease status --request-id req-01 --json
+haligward-lease lease status --id 00000000000000000000000000000001 --json
+haligward-lease service status --json
+haligward-lease queue status --tag qa.pool --json
+haligward-lease queue status --class go-test --json
+haligward-lease history --limit 50 --before-sequence 100 --json
 ```
 
 All management commands require `--json` and write exactly one JSON object plus LF to stdout. A blocking request or wait command consumes the final terminal event and prints only its final JSON result; it does not print the intermediate queued response. `serve` is the only command without `--json`; it writes sanitized startup/shutdown/error records to stderr. Unknown flags, duplicate flags, and a missing `--json` are rejected before connecting to the service with `invalid_request`, an empty data object, and `op` set to the recognized operation (or `cli` when no operation can be resolved). No request bytes are sent. There is no `--state-dir`, network, shell, process-name, polling, or config-file override in V1.

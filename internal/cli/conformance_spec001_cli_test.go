@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/lease"
-	"github.com/relux-works/archon-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/lease"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 // TestC1HTTPCLICommands proves the requested management and lease CLI commands work through explicit URL and environment transport against one live HTTP-enabled service authenticated via Pantheon tokens.

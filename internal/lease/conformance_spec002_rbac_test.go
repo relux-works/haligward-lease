@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 type spec002Fixture struct {
@@ -226,13 +226,13 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 		Subject: "pantheon:human:alice", Kind: pantheon.KindHuman, Host: "build-host",
 	})
 	runnerTok := f.signHS(t, pantheon.PantheonIdentity{
-		Subject: "build-runner-agent", Kind: pantheon.KindAgent, Execution: "build-runner-agent", Supervisor: "archon-lease-lead", Host: "build-host",
+		Subject: "build-runner-agent", Kind: pantheon.KindAgent, Execution: "build-runner-agent", Supervisor: "haligward-lease-lead", Host: "build-host",
 	})
 	hwTok := f.signEd(t, pantheon.PantheonIdentity{
 		Subject: "hardware-lead", Kind: pantheon.KindAgent, RoleProfile: "ap-role-tech-lead", Execution: "hardware-lead", Supervisor: "cto", Host: "lab-host",
 	})
 	watcherTok := f.signHS(t, pantheon.PantheonIdentity{
-		Subject: "archon-pulse", Kind: pantheon.KindService, Host: "lab-host",
+		Subject: "haligward-pulse", Kind: pantheon.KindService, Host: "lab-host",
 	})
 	strangerTok := f.signEd(t, pantheon.PantheonIdentity{
 		Subject: "unprivileged-agent", Kind: pantheon.KindAgent,
@@ -261,12 +261,12 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 		}
 	}
 
-	// Grant roles: prefix:build-host. to alice & codex; exact tag:lab-host.usb-reader-a to hardware-lead; global watcher to archon-pulse; role:ap-role-sysadmin global admin.
+	// Grant roles: prefix:build-host. to alice & codex; exact tag:lab-host.usb-reader-a to hardware-lead; global watcher to haligward-pulse; role:ap-role-sysadmin global admin.
 	for _, g := range []struct{ sub, role, scope string }{
 		{"pantheon:human:alice", "consumer", "prefix:build-host."},
 		{"build-runner-agent", "consumer", "prefix:build-host."},
 		{"hardware-lead", "consumer", "tag:lab-host.usb-reader-a"},
-		{"archon-pulse", "watcher", "*"},
+		{"haligward-pulse", "watcher", "*"},
 		{"role:ap-role-sysadmin", "admin", "*"},
 	} {
 		res := rpc(adminTok, WireRequest{
@@ -296,7 +296,7 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 		}
 	}
 
-	// Watcher (archon-pulse) can read service.status, queue.status, audit.list, eviction.list, but is forbidden on ALL mutations.
+	// Watcher (haligward-pulse) can read service.status, queue.status, audit.list, eviction.list, but is forbidden on ALL mutations.
 	for _, readReq := range []WireRequest{
 		{Version: 1, Type: "request", Op: "service.status", Data: map[string]any{}},
 		{Version: 1, Type: "request", Op: "queue.status", Data: map[string]any{"tag": "build-host.go-test"}},

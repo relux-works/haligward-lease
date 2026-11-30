@@ -99,24 +99,52 @@ func TestDefaultSocketPathFitsRealisticHomes(t *testing.T) {
 	}
 }
 
-// TestDefaultStateDirPrefersArchonAndFallsBackOnlyForLegacyState proves new installs choose .archon-lease and existing legacy state is selected only when the new directory is absent.
-func TestDefaultStateDirPrefersArchonAndFallsBackOnlyForLegacyState(t *testing.T) {
-	home := t.TempDir()
-	if got, want := defaultStateDir(home), filepath.Join(home, ".archon-lease"); got != want {
-		t.Fatalf("fresh state dir=%q want %q", got, want)
+// TestDefaultStateDirPrefersHaligwardAndFallsBackByMigrationOrder covers fresh, legacy-only, and mixed state directories.
+func TestDefaultStateDirPrefersHaligwardAndFallsBackByMigrationOrder(t *testing.T) {
+	t.Run("fresh home", func(t *testing.T) {
+		home := t.TempDir()
+		want := filepath.Join(home, ".haligward-lease")
+		if got := defaultStateDir(home); got != want {
+			t.Fatalf("state dir=%q want %q", got, want)
+		}
+	})
+	t.Run("swarma only", func(t *testing.T) {
+		home := t.TempDir()
+		want := filepath.Join(home, ".swarma-lease")
+		if err := os.Mkdir(want, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got := defaultStateDir(home); got != want {
+			t.Fatalf("state dir=%q want %q", got, want)
+		}
+	})
+	for _, withSwarma := range []bool{false, true} {
+		t.Run(map[bool]string{false: "archon only", true: "archon and swarma"}[withSwarma], func(t *testing.T) {
+			home := t.TempDir()
+			want := filepath.Join(home, ".archon-lease")
+			if err := os.Mkdir(want, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if withSwarma {
+				if err := os.Mkdir(filepath.Join(home, ".swarma-lease"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := defaultStateDir(home); got != want {
+				t.Fatalf("state dir=%q want %q", got, want)
+			}
+		})
 	}
-	legacy := filepath.Join(home, ".swarma-lease")
-	if err := os.Mkdir(legacy, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultStateDir(home); got != legacy {
-		t.Fatalf("legacy fallback=%q want %q", got, legacy)
-	}
-	current := filepath.Join(home, ".archon-lease")
-	if err := os.Mkdir(current, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if got := defaultStateDir(home); got != current {
-		t.Fatalf("archon state preference=%q want %q", got, current)
-	}
+	t.Run("haligward alongside legacy", func(t *testing.T) {
+		home := t.TempDir()
+		want := filepath.Join(home, ".haligward-lease")
+		for _, name := range []string{".haligward-lease", ".archon-lease", ".swarma-lease"} {
+			if err := os.Mkdir(filepath.Join(home, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := defaultStateDir(home); got != want {
+			t.Fatalf("state dir=%q want %q", got, want)
+		}
+	})
 }

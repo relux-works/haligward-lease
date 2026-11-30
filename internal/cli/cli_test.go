@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/lease"
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/lease"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 type result struct {
@@ -962,5 +962,88 @@ func TestClassResourceAndQueueCommandsUseAllowlistedNativeFields(t *testing.T) {
 		if err == nil || err.code != "invalid_request" || err.op != tc.op || request.Op != "" {
 			t.Errorf("malformed class CLI %v = %#v, %v; want local %s invalid_request and no wire request", tc.args, request, err, tc.op)
 		}
+	}
+}
+
+func TestEnvironmentFallbackPrecedence(t *testing.T) {
+	keys := []string{"HALIGWARD_LEASE_URL", "ARCHON_LEASE_URL", "SWARMA_LEASE_URL"}
+	for _, key := range keys {
+		t.Setenv(key, "")
+	}
+	cases := []struct {
+		name   string
+		values map[string]string
+		want   string
+	}{
+		{"haligward", map[string]string{"HALIGWARD_LEASE_URL": "https://new.example"}, "https://new.example"},
+		{"archon fallback", map[string]string{"ARCHON_LEASE_URL": "https://old.example"}, "https://old.example"},
+		{"swarma fallback", map[string]string{"SWARMA_LEASE_URL": "https://legacy.example"}, "https://legacy.example"},
+		{"precedence", map[string]string{"HALIGWARD_LEASE_URL": " https://new.example ", "ARCHON_LEASE_URL": "https://old.example", "SWARMA_LEASE_URL": "https://legacy.example"}, "https://new.example"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range keys {
+				t.Setenv(key, "")
+			}
+			for k, v := range tc.values {
+				t.Setenv(k, v)
+			}
+			if got := firstNonEmptyEnv(keys...); got != tc.want {
+				t.Fatalf("firstNonEmptyEnv=%q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCredentialEnvironmentFallbacks(t *testing.T) {
+	for _, suffix := range []string{"TOKEN", "BOOTSTRAP_ADMIN"} {
+		keys := []string{"HALIGWARD_LEASE_" + suffix, "ARCHON_LEASE_" + suffix, "SWARMA_LEASE_" + suffix}
+		for _, key := range keys {
+			t.Setenv(key, "")
+		}
+		for i, want := range []string{"new", "old", "legacy"} {
+			for _, key := range keys {
+				t.Setenv(key, "")
+			}
+			t.Setenv(keys[i], want)
+			if got := firstNonEmptyEnv(keys...); got != want {
+				t.Fatalf("%s fallback=%q want %q", suffix, got, want)
+			}
+		}
+		for _, key := range keys {
+			t.Setenv(key, "")
+		}
+		for i, val := range []string{"new", "old", "legacy"} {
+			t.Setenv(keys[i], val)
+		}
+		if got := firstNonEmptyEnv(keys...); got != "new" {
+			t.Fatalf("%s precedence=%q want new", suffix, got)
+		}
+	}
+}
+
+func TestExplicitTransportFlagsOverrideEnvironment(t *testing.T) {
+	args, url, token, err := extractTransportFlags([]string{"resource", "list", "--url", "https://flag.example", "--token=flag-token"}, "https://env.example", "env-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url != "https://flag.example" || token != "flag-token" || !reflect.DeepEqual(args, []string{"resource", "list"}) {
+		t.Fatalf("flags result args=%v url=%q token=%q", args, url, token)
+	}
+}
+
+func TestBootstrapAdminFlagAugmentsEnvironment(t *testing.T) {
+	for _, key := range []string{"HALIGWARD_LEASE_BOOTSTRAP_ADMIN", "ARCHON_LEASE_BOOTSTRAP_ADMIN", "SWARMA_LEASE_BOOTSTRAP_ADMIN"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("HALIGWARD_LEASE_BOOTSTRAP_ADMIN", "primary-admin")
+	t.Setenv("ARCHON_LEASE_BOOTSTRAP_ADMIN", "legacy-admin")
+	config, err := parseServeConfig([]string{"--bootstrap-admin", "flag-admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"primary-admin", "flag-admin"}
+	if !reflect.DeepEqual(config.BootstrapAdmins, want) {
+		t.Fatalf("bootstrap admins=%v want %v", config.BootstrapAdmins, want)
 	}
 }

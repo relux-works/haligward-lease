@@ -16,15 +16,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/lease"
+	"github.com/relux-works/haligward-lease/internal/lease"
 )
 
 const (
-	launchdTestEnabledEnv = "SWARMA_LEASE_LAUNCHD_TEST"
-	launchdTestDomainEnv  = "SWARMA_LEASE_LAUNCHD_TEST_DOMAIN"
-	launchdTestChildEnv   = "SWARMA_LEASE_LAUNCHD_CHILD"
-	launchdTestRootEnv    = "SWARMA_LEASE_LAUNCHD_ROOT"
-	launchdTestCountEnv   = "SWARMA_LEASE_LAUNCHD_START_COUNT"
+	launchdTestEnabledEnv = "HALIGWARD_LEASE_LAUNCHD_TEST"
+	launchdTestDomainEnv  = "HALIGWARD_LEASE_LAUNCHD_TEST_DOMAIN"
+	launchdTestChildEnv   = "HALIGWARD_LEASE_LAUNCHD_CHILD"
+	launchdTestRootEnv    = "HALIGWARD_LEASE_LAUNCHD_ROOT"
+	launchdTestCountEnv   = "HALIGWARD_LEASE_LAUNCHD_START_COUNT"
 )
 
 // TestLaunchdDomainGuardAllowsOnlyOwnBackgroundDomain proves the fixture accepts its own user domain and rejects GUI, foreign-user, and root targets before any launchctl mutation.

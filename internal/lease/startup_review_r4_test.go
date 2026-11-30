@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // TestLateSocketParentRefusalPreservesRecoveryState proves a denied write to a configured socket parent refuses before overdue recovery changes the database; it covers a deterministic mode-0500 refusal, not concurrent path changes or every possible later bind error.

@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/archon-lease/internal/pantheon"
-	"github.com/relux-works/archon-lease/internal/sqlite"
+	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // TestC1SchemaV3MigratesToV4WithoutLosingAudit proves a canonical v3 schema migrates transactionally and retains its existing audit sequence and rows.
@@ -288,7 +288,16 @@ func TestC1EvictionHooksDeliverExpiryAndAdminEvents(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		mac := hmac.New(sha256.New, []byte("secret"))
 		_, _ = mac.Write(body)
-		if got, want := r.Header.Get("X-Archon-Lease-Signature"), "sha256="+hex.EncodeToString(mac.Sum(nil)); got != want {
+		signature := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if got, want := r.Header.Get("X-Haligward-Lease-Signature"), signature; got != want {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if got := r.Header.Get("X-Archon-Lease-Signature"); got != signature {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if got := r.Header.Get("X-Haligward-Lease-Event"); got == "" || r.Header.Get("X-Archon-Lease-Event") != got {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -309,7 +318,7 @@ func TestC1EvictionHooksDeliverExpiryAndAdminEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARCHON_LEASE_CALLBACK_FILE", callbackOutput)
+	t.Setenv("HALIGWARD_LEASE_CALLBACK_FILE", callbackOutput)
 	server, err := Start(Config{StateDir: filepath.Join(root, "state"), SocketPath: filepath.Join(root, "service.sock"), Clock: clock, WebhookSecret: []byte("secret"), SanctuaryNotifier: notifier, Callbacks: map[string][]string{"callback-ok": {exe, "-test.run=TestEvictionCallbackHelper"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -416,7 +425,7 @@ func waitForDeliveries(t *testing.T, server *Server, leaseID string, want int) {
 
 // TestEvictionCallbackHelper is the executable fixture used as an allowlisted callback without shell parsing.
 func TestEvictionCallbackHelper(t *testing.T) {
-	destination := os.Getenv("ARCHON_LEASE_CALLBACK_FILE")
+	destination := os.Getenv("HALIGWARD_LEASE_CALLBACK_FILE")
 	if destination == "" {
 		return
 	}

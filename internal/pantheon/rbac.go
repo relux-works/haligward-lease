@@ -26,7 +26,7 @@ type Grant struct {
 	CreatedAt string `json:"created_at"`
 }
 
-// Action is an Archon Lease operation subject to authorization.
+// Action is a Haligward Lease operation subject to authorization.
 type Action string
 
 // Authorized actions.
