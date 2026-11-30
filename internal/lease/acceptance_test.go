@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 // TestCanonicalV1DatabaseMigratesAndSurvivesRestart proves an independently authored v1 database upgrades atomically while retaining its resources, active and queued and terminal requests, FIFO deadline and sequence, and audit history.
@@ -101,7 +101,7 @@ func TestInvalidCanonicalDatabasesArePreserved(t *testing.T) {
 	for _, tc := range []struct {
 		name, mutation, want string
 	}{
-		{"unknown-user-version", "PRAGMA user_version=4;", "state_incompatible"},
+		{"unknown-user-version", "PRAGMA user_version=5;", "state_incompatible"},
 		{"schema-version-mismatch", "PRAGMA user_version=2;", "state_incompatible"},
 		{"missing-index", "DROP INDEX requests_tag_queue_sequence;", "state_incompatible"},
 		{"extra-object", "CREATE TABLE unexpected(value INTEGER);", "state_incompatible"},

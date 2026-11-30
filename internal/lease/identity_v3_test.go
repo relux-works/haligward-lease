@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 // TestRequesterIDValidationUsesPrintableUTF8ByteLimits proves caller IDs accept printable UTF-8 up to 128 bytes and reject missing, non-printable, invalid UTF-8, and over-limit values.

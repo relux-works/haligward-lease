@@ -11,3 +11,4 @@
 .claude/skills/*
 !.claude/skills/swarma-lease
 .local/
+.axiloom.json

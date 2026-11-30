@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 var (
@@ -24,10 +24,11 @@ var (
 )
 
 type Store struct {
-	db       *sqlite.DB
-	ownerUID int64
-	clock    Clock
-	notifier *changeNotifier
+	db               *sqlite.DB
+	ownerUID         int64
+	clock            Clock
+	notifier         *changeNotifier
+	evictionDispatch func()
 
 	// beforeClockTransactionForTest is a barrier for deterministic transaction-order tests.
 	beforeClockTransactionForTest func()
@@ -162,7 +163,7 @@ func bootstrapDatabase(stateDir, finalPath string, ownerUID int64, clock Clock) 
 		if err != nil {
 			return err
 		}
-		if err := tx.ExecScript(schemaSQL); err != nil {
+		if err := tx.ExecScript(schemaV4SQL); err != nil {
 			return err
 		}
 		_, err = tx.Exec("INSERT INTO settings(singleton_id,schema_version,owner_uid,max_lease_ns,max_wait_ns,boot_session_id,created_at) VALUES(1,?,?,?,?,?,?)", schemaVersion, ownerUID, maxLeaseNS, maxWaitNS, sample.BootSessionID, timestamp(sample.Wall))
@@ -242,17 +243,92 @@ func migrateDatabase(tx *sqlite.Tx, ownerUID int64) error {
 		if err := validateDatabaseVersion(tx, ownerUID, schemaV2Version); err != nil {
 			return err
 		}
+		if err := migrateV2ToV3(tx); err != nil {
+			return err
+		}
+		if err := validateDatabaseVersion(tx, ownerUID, schemaV3Version); err != nil {
+			return err
+		}
 	case schemaV2Version:
 		if err := validateDatabaseVersion(tx, ownerUID, schemaV2Version); err != nil {
+			return err
+		}
+		if err := migrateV2ToV3(tx); err != nil {
+			return err
+		}
+		if err := validateDatabaseVersion(tx, ownerUID, schemaV3Version); err != nil {
+			return err
+		}
+	case schemaV3Version:
+		if err := validateDatabaseVersion(tx, ownerUID, schemaV3Version); err != nil {
 			return err
 		}
 	default:
 		return errIncompatible
 	}
-	if err := migrateV2ToV3(tx); err != nil {
+	if err := migrateV3ToV4(tx); err != nil {
 		return err
 	}
 	return validateDatabaseVersion(tx, ownerUID, schemaVersion)
+}
+
+func migrateV3ToV4(tx *sqlite.Tx) error {
+	sequenceRows, err := tx.Query("SELECT seq FROM sqlite_sequence WHERE name='audit'")
+	if err != nil {
+		return err
+	}
+	var auditSequence int64
+	if len(sequenceRows) > 0 {
+		auditSequence = rowInt(sequenceRows[0], "seq")
+	}
+	// Keep the v3 foreign-key graph attached to its renamed generation while
+	// creating and populating the v4 tables inside the migration transaction.
+	if err := tx.ExecScript("DROP INDEX leases_one_active_resource; DROP INDEX requests_class_queue_sequence; DROP INDEX requests_tag_queue_sequence;"); err != nil {
+		return err
+	}
+	for _, table := range []string{"audit", "leases", "requests", "resources", "pools", "lease_classes", "settings"} {
+		if err := tx.ExecScript("ALTER TABLE " + table + " RENAME TO " + table + "_v3;"); err != nil {
+			return err
+		}
+	}
+	if err := tx.ExecScript(schemaV4SQL); err != nil {
+		return err
+	}
+	statements := []string{
+		"INSERT INTO settings SELECT singleton_id,4,owner_uid,max_lease_ns,max_wait_ns,boot_session_id,created_at FROM settings_v3",
+		"INSERT INTO lease_classes SELECT class,priority,max_active,max_lease_ns,next_queue_sequence,created_at FROM lease_classes_v3",
+		"INSERT INTO pools SELECT tag,class,mode,next_queue_sequence,created_at FROM pools_v3",
+		"INSERT INTO resources SELECT id,tag,state,fencing_token,created_at,updated_at FROM resources_v3",
+		"INSERT INTO requests(request_id,requester_id,legacy_unattributed,tag,class,duration_ns,wait_mode,wait_timeout_ns,queue_sequence,class_queue_sequence,queued_at,wait_deadline_at,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns,state,outcome_code,created_at,updated_at) SELECT request_id,requester_id,legacy_unattributed,tag,class,duration_ns,wait_mode,wait_timeout_ns,queue_sequence,class_queue_sequence,queued_at,wait_deadline_at,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns,state,outcome_code,created_at,updated_at FROM requests_v3",
+		"INSERT INTO leases SELECT id,request_id,holder_id,legacy_unattributed,resource_id,state,duration_ns,granted_at,hard_end_at,boot_session_id,granted_monotonic_ns,hard_end_monotonic_ns,fencing_token,ended_at,ended_resource_state,ended_fencing_token FROM leases_v3",
+		"INSERT INTO audit(sequence,at,operation,actor_kind,actor_component,cause,cause_ref_kind,cause_ref_id,origin,request_id,requester_id,holder_id,legacy_unattributed,target_id,result_code,from_state,to_state) SELECT sequence,at,operation,actor_kind,actor_component,cause,cause_ref_kind,cause_ref_id,origin,request_id,requester_id,holder_id,legacy_unattributed,target_id,result_code,from_state,to_state FROM audit_v3",
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"leases", "requests", "resources", "pools", "lease_classes", "settings", "audit"} {
+		if err := tx.ExecScript("DROP TABLE " + table + "_v3;"); err != nil {
+			return err
+		}
+	}
+	if auditSequence > 0 {
+		rows, err := tx.Query("SELECT seq FROM sqlite_sequence WHERE name='audit'")
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			if _, err := tx.Exec("INSERT INTO sqlite_sequence(name,seq) VALUES('audit',?)", auditSequence); err != nil {
+				return err
+			}
+		} else if rowInt(rows[0], "seq") < auditSequence {
+			if _, err := tx.Exec("UPDATE sqlite_sequence SET seq=? WHERE name='audit'", auditSequence); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.ExecScript("PRAGMA user_version=4;")
 }
 
 func migrateV1ToV2(tx *sqlite.Tx) error {
@@ -278,7 +354,7 @@ func migrateV2ToV3(tx *sqlite.Tx) error {
 			"ALTER TABLE settings RENAME TO settings_v2;\n"); err != nil {
 		return err
 	}
-	if err := tx.ExecScript(schemaSQL); err != nil {
+	if err := tx.ExecScript(schemaV3SQL); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("INSERT INTO settings(singleton_id,schema_version,owner_uid,max_lease_ns,max_wait_ns,boot_session_id,created_at) SELECT singleton_id,3,owner_uid,max_lease_ns,max_wait_ns,boot_session_id,created_at FROM settings_v2"); err != nil {
@@ -384,7 +460,7 @@ func validateDatabaseVersion(db databaseQueryer, ownerUID, version int64) error 
 		return errCorrupt
 	}
 	rows, err = db.Query("PRAGMA user_version")
-	if err != nil || len(rows) != 1 || rowInt(rows[0], "user_version") != version || (version != schemaV1Version && version != schemaV2Version && version != schemaVersion) {
+	if err != nil || len(rows) != 1 || rowInt(rows[0], "user_version") != version || (version != schemaV1Version && version != schemaV2Version && version != schemaV3Version && version != schemaVersion) {
 		return errIncompatible
 	}
 	expected := map[string][]string{
@@ -400,7 +476,7 @@ func validateDatabaseVersion(db databaseQueryer, ownerUID, version int64) error 
 		"table:requests": true, "table:resources": true, "table:settings": true,
 		"index:leases_one_active_resource": true, "index:requests_tag_queue_sequence": true,
 	}
-	if version == schemaVersion {
+	if version == schemaV3Version || version == schemaVersion {
 		expected = map[string][]string{
 			"settings":      {"singleton_id", "schema_version", "owner_uid", "max_lease_ns", "max_wait_ns", "boot_session_id", "created_at"},
 			"lease_classes": {"class", "priority", "max_active", "max_lease_ns", "next_queue_sequence", "created_at"},
@@ -415,6 +491,28 @@ func validateDatabaseVersion(db databaseQueryer, ownerUID, version int64) error 
 			"table:pools": true, "table:requests": true, "table:resources": true, "table:settings": true,
 			"index:leases_one_active_resource": true, "index:requests_class_queue_sequence": true,
 			"index:requests_tag_queue_sequence": true,
+		}
+	}
+	if version == schemaVersion {
+		expected = map[string][]string{
+			"settings":            {"singleton_id", "schema_version", "owner_uid", "max_lease_ns", "max_wait_ns", "boot_session_id", "created_at"},
+			"lease_classes":       {"class", "priority", "max_active", "max_lease_ns", "next_queue_sequence", "created_at"},
+			"pools":               {"tag", "class", "mode", "next_queue_sequence", "created_at"},
+			"resources":           {"id", "tag", "state", "fencing_token", "created_at", "updated_at"},
+			"requests":            {"request_id", "requester_id", "legacy_unattributed", "tag", "class", "duration_ns", "wait_mode", "wait_timeout_ns", "queue_sequence", "class_queue_sequence", "queued_at", "wait_deadline_at", "queue_boot_session_id", "queue_started_monotonic_ns", "wait_deadline_monotonic_ns", "state", "outcome_code", "created_at", "updated_at"},
+			"leases":              {"id", "request_id", "holder_id", "legacy_unattributed", "resource_id", "state", "duration_ns", "granted_at", "hard_end_at", "boot_session_id", "granted_monotonic_ns", "hard_end_monotonic_ns", "fencing_token", "ended_at", "ended_resource_state", "ended_fencing_token"},
+			"audit":               {"sequence", "at", "operation", "actor_kind", "actor_component", "cause", "cause_ref_kind", "cause_ref_id", "origin", "request_id", "requester_id", "holder_id", "legacy_unattributed", "target_id", "result_code", "from_state", "to_state"},
+			"pool_policies":       {"tag", "max_lease_ns", "max_total_lease_ns", "max_wait_ns", "priority", "max_active", "default_webhook_url", "default_sanctuary_supervisor", "default_callback_name", "updated_by", "updated_at"},
+			"lease_hooks":         {"request_id", "webhook_url", "sanctuary_holder", "sanctuary_supervisor", "callback_name", "created_at"},
+			"eviction_deliveries": {"id", "lease_id", "request_id", "trigger", "channel", "target", "status", "attempts", "last_error_code", "created_at", "updated_at"},
+			"rbac_grants":         {"subject", "role", "scope", "granted_by", "created_at"},
+		}
+		wantObjects = map[string]bool{
+			"table:audit": true, "table:lease_classes": true, "table:leases": true,
+			"table:pools": true, "table:requests": true, "table:resources": true, "table:settings": true,
+			"table:pool_policies": true, "table:lease_hooks": true, "table:eviction_deliveries": true, "table:rbac_grants": true,
+			"index:leases_one_active_resource": true, "index:requests_class_queue_sequence": true,
+			"index:requests_tag_queue_sequence": true, "index:eviction_deliveries_lease_id": true,
 		}
 	}
 	for table, columns := range expected {
@@ -492,7 +590,7 @@ func validateLiveEpochs(db databaseQueryer, settingsBootID string) error {
 }
 
 func expectedSchemaDefinitions() map[string]string {
-	return expectedSchemaDefinitionsFrom(schemaSQL)
+	return expectedSchemaDefinitionsFrom(schemaV4SQL)
 }
 
 func expectedSchemaDefinitionsFrom(schema string) map[string]string {
@@ -519,9 +617,11 @@ func expectedSchemaDefinitionsFrom(schema string) map[string]string {
 }
 
 func expectedSchemaDefinitionsFor(version int64) map[string]string {
-	schema := schemaSQL
+	schema := schemaV3SQL
 	if version == schemaV1Version || version == schemaV2Version {
 		schema = schemaV2SQL
+	} else if version == schemaVersion {
+		schema = schemaV4SQL
 	}
 	definitions := expectedSchemaDefinitionsFrom(schema)
 	if version == schemaV1Version {

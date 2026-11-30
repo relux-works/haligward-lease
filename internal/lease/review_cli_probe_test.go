@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/relux-works/swarma-lease/internal/cli"
+	"github.com/relux-works/archon-lease/internal/cli"
 )
 
 // Proves documented history forms parse and reach transport, while an unknown flag refuses locally.

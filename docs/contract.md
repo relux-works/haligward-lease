@@ -1,8 +1,20 @@
-# Resource Lease Contract and MVP
+# Resource Lease Contract and Implementation History
 
 Date: 2026-11-18
 
-## Product rule
+## Current schema v4 contract (2026-11-30)
+
+This section supersedes older MVP exclusions and schema snapshots below. Archon Lease uses schema version 4 and migrates canonical versions 1, 2, and 3 transactionally. The original schema v3 DDL remains the migration source. Unknown versions refuse without changing the database. The 17-field audit record JSON shape remains unchanged.
+
+Pool policies are optional per-tag overrides for maximum single lease, cumulative renewed lease, queue wait, scheduling priority, active lease count, and default notification targets. Without an override, global and lease-class defaults apply. Updating an invalid policy is refused atomically; increasing a policy limit runs the scheduler in the same transaction.
+
+Active leases can be renewed using monotonic hard deadlines. Each renewal is bounded by the effective single-lease and cumulative limits. Administrators can evict an active lease; the resource is reclaimed and the next waiter is promoted in the same transaction. Expiry and eviction enqueue webhook, Sanctuary, and allowlisted callback deliveries transactionally. Delivery failures are recorded asynchronously and do not delay resource reclamation. The schema includes `pool_policies`, `lease_hooks`, `eviction_deliveries`, and the SPEC-002 integration table `rbac_grants`.
+
+The local Unix socket remains available. An optional HTTP/JSON listener exposes the same dispatcher with TLS/mTLS support, `/healthz`, `/v1/rpc`, and REST routes. HTTP client disconnects do not cancel durable queued requests. The CLI supports `--url` and `--token`, `ARCHON_LEASE_URL` and `ARCHON_LEASE_TOKEN`, renewal, eviction, pool configuration, and delivery listing.
+
+New state is stored in `~/.archon-lease`; if it is absent and `~/.swarma-lease` exists, the legacy directory is used. The Archon Lease LaunchAgent label is `works.relux.archon-lease`, with its binary under `~/Library/Application Support/archon-lease/bin/`.
+
+## Historical v3 product rule
 
 A resource has one stable ID and one tag. Resources with the same tag form a pool. A request names one tag and a duration. Unclassified pools use per-tag FIFO queues; the `go-test` and `jvm-build` classes use class-wide queues and one active lease per class. A queued JVM build outranks every queued Go request. A grant receives exactly one available resource ID and ends explicitly or at a fixed hard end. The first use is one Mac host's Go, JVM build, and Swift test slots.
 
@@ -19,9 +31,9 @@ The owner fixed these defaults on 2026-11-13:
 | Maximum queue wait | 4 hours. The value is required per waiting request and cannot exceed this cap. Existing 30-minute requests remain valid. |
 | Resource reuse after command | Reuse only after complete, identity-safe proof that the full attempt scope has stopped and cleanup succeeds. Process-group emptiness alone is insufficient. Until a separately reviewed containment or discovery mechanism proves the complete attempt scope, command acquisition remains disabled; uncertainty keeps the resource unavailable or quarantined. |
 
-These defaults are stored in SQLite. Adding a resource is an explicit `resource add` operation committed to SQLite. The CLI has no file-based configuration or live limit-edit operation. Schema version 3 adds class scheduling and caller attribution, and upgrades canonical version 1 and version 2 databases transactionally while preserving resources, requests, queue order, deadlines, leases, and audit history. Migration never extends an existing request deadline and never invents caller IDs. A version 3 database cannot be opened by an older binary; rollback requires stopping the service and restoring a complete pre-v3 backup.
+These defaults are stored in SQLite and apply when a pool has no explicit policy. Adding a resource is an explicit `resource add` operation committed to SQLite. Pool policies can be changed through `pool configure`. Schema version 4 retains the v3 class scheduling and caller attribution model, upgrades canonical versions 1, 2, and 3 transactionally, and preserves resources, requests, queue order, deadlines, leases, and audit sequence values. Migration never extends an existing request deadline and never invents caller IDs.
 
-The fixed classes are `mac.go-test-manual` → `go-test` (20-minute maximum) and `mac.jvm-build` → `jvm-build` (30-minute maximum). Each class allows one active lease across all its pools. JVM builds have higher queue priority than Go tests, but do not preempt or shorten an active lease. Both classes use FIFO order within their own queue and retain the four-hour maximum wait. Other pools without a class keep per-tag FIFO scheduling and the 20-minute maximum.
+The fixed classes are `mac.go-test-manual` → `go-test` (20-minute maximum) and `mac.jvm-build` → `jvm-build` (30-minute maximum). Each class allows one active lease across all its pools. JVM builds have higher queue priority than Go tests, but do not preempt or shorten an active lease. Both classes use FIFO order within their own queue and retain the four-hour maximum wait. Other pools without a class keep per-tag FIFO scheduling and the 20-minute maximum unless a pool policy overrides it.
 
 ## MVP boundary
 
@@ -60,17 +72,17 @@ The first slice must keep this boundary aligned with every legitimate tag and ID
 
 ## Local service, identity, and durable store
 
-The service starts in the foreground with `swarma-lease serve` and listens only on `~/.swarma-lease/service.sock`. TCP is not supported. Resolve the home directory from the system account record for the effective UID; never trust a `HOME` environment override. The default state directory is `~/.swarma-lease`; it contains `leases.sqlite`, `service.lock`, and `service.sock`, plus SQLite WAL files while the database is open. SQLite is the only source of truth. There is no external configuration file: pool registration and resource control are database transactions, and the lease and wait limits are fixed at the defaults above.
+The service starts in the foreground with `archon-lease serve` and listens on the local Unix socket; an HTTP listener is optional. Resolve the home directory from the system account record for the effective UID; never trust a `HOME` environment override. The legacy default state directory was `~/.swarma-lease`; current installations use `~/.archon-lease` with legacy fallback; the selected directory contains `leases.sqlite`, `service.lock`, and `service.sock`, plus SQLite WAL files while the database is open. SQLite is the only source of truth. Pool registration, policy configuration, resource control, leases, and audit history are SQLite transactions.
 
-On macOS, `swarma-lease launch-agent` prints a per-user LaunchAgent plist to stdout. Its `ProgramArguments` use an absolute binary path under the effective user's `~/Library/Application Support/swarma-lease/bin/` directory and invoke `serve` without state overrides, so the agent uses the same `~/.swarma-lease/` directory as the foreground service. `RunAtLoad=true` starts the service when the plist is loaded; `KeepAlive=true` asks launchd to restart it when it exits. These keys follow Apple's [launchd plist reference](https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/man/launchd.plist.5). Only one service process can own the state directory lock. Keep an existing service and its operating instructions in place until cutover authorization is explicitly announced; stop the old process before loading this agent.
+On macOS, `archon-lease launch-agent` prints a per-user LaunchAgent plist to stdout. Its `ProgramArguments` use an absolute binary path under the effective user's `~/Library/Application Support/archon-lease/bin/` directory and invoke `serve` without state overrides, so the agent uses the selected state directory as the foreground service. `RunAtLoad=true` starts the service when the plist is loaded; `KeepAlive=true` asks launchd to restart it when it exits. These keys follow Apple's [launchd plist reference](https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/man/launchd.plist.5). Only one service process can own the state directory lock. Keep an existing service and its operating instructions in place until cutover authorization is explicitly announced; stop the old process before loading this agent.
 
-The v3 schema boundary applies during service rollback: a pre-v3 binary cannot open a v3 database. Returning to a pre-v3 release requires stopping the service and restoring a complete backup of the state directory from before v3 migration. A rollback that keeps current v3 data must use a v3-capable binary and a backup taken from the current v3 state.
+A pre-v4 binary cannot open a v4 database. Returning to an older release requires stopping the service and restoring a complete state-directory backup compatible with that release.
 
 If the state directory does not exist, `serve` creates its final path owned by the effective UID with mode `0700`; an existing final path is checked with `lstat` and is never chmodded or replaced. The state-directory path is checked component by component from the filesystem root; any symlinked component is refused before creating state. The parent components of a configured custom socket path are checked the same way. A directory/database/socket/lock owner mismatch or stored `owner_uid` mismatch returns `unsafe_state_path`; a mode other than exactly `0700` for the directory or exactly `0600` for the database, lock, WAL/SHM files, or socket, or a connecting peer UID mismatch, returns `permissions_invalid`. The service checks the connecting peer UID as well as the filesystem boundary. Symlinks, non-regular database/lock paths, wrong-owner paths, or paths with a mode other than the required exact mode are refused without following, unlinking, or chmodding the path. The service does not run as root. All processes under the configured user share lease authority; this is not per-agent isolation.
 
 Before creating the state directory or opening the database, startup checks the resolved Unix socket path length, including the terminating NUL byte. The capacity is 104 bytes on Darwin and 108 bytes on Linux. A path that exceeds the platform capacity returns `socket_path_too_long` without creating state or a socket. The default path is derived from the effective UID's system account home; the `HOME` environment variable is not used.
 
-SQLite uses WAL on local storage, `synchronous=FULL`, foreign keys, and short `BEGIN IMMEDIATE` write transactions. A grant, timeout, cancellation, release, expiry, or resource transition is committed atomically before a success response or event is sent. A storage failure rolls back the whole transaction. New databases use `PRAGMA user_version=3` and `settings.schema_version=3`. Canonical version 1 databases migrate through version 2 to version 3 in one transaction; canonical version 2 databases migrate directly to version 3. Validation refuses an unknown version, mismatched schema, failed `PRAGMA integrity_check`, or missing/invalid required table without partial migration writes; a clock or recovery failure rolls the migration back. Startup never reseeds an existing database.
+SQLite uses WAL on local storage, `synchronous=FULL`, foreign keys, and short `BEGIN IMMEDIATE` write transactions. A grant, timeout, cancellation, release, expiry, or resource transition is committed atomically before a success response or event is sent. A storage failure rolls back the whole transaction. The historical v3 baseline used `PRAGMA user_version=3` and `settings.schema_version=3`; current databases use version 4. Canonical version 1 databases migrate through versions 2 and 3 to version 4 in one transaction; canonical version 2 databases migrate through version 3; canonical version 3 databases migrate directly to version 4. Validation refuses an unknown version, mismatched schema, failed `PRAGMA integrity_check`, or missing/invalid required table without partial migration writes; a clock or recovery failure rolls the migration back. Startup never reseeds an existing database.
 
 A new installation is created in a private temporary database file whose name is `.leases.sqlite.init-` plus 32 lowercase hexadecimal characters. Before bootstrap, the service must obtain and validate `CLOCK_REALTIME`, the current boot-session UUID, and continuous monotonic time; failure returns `clock_unavailable` without creating a database or socket. Bootstrap uses SQLite `DELETE` journal mode while it creates the full v3 schema, settings and class-policy rows, and the default pools/resources in one transaction. It commits, closes SQLite cleanly, syncs the database file, atomically renames it to `leases.sqlite`, and syncs the state directory. Only after opening the final path does the service switch to WAL mode with `synchronous=FULL`, validate the schema, and create the socket. This avoids renaming a database while its WAL/SHM sidecars still use the temporary basename. Resources start available with fencing token 0 and queue counters start at 1. If the process stops before that rename, the next start holds the service lock and removes only the exact temporary database path and its `-journal` sibling when each is a regular, same-owner, mode-0600 file; it then repeats bootstrap. A matching symlink, wrong-owner/mode/non-regular path, or temporary WAL/SHM sidecar is refused and preserved (`unsafe_state_path` for an unsafe path, otherwise `state_corrupt`). No other filename or suffix is removed. If `leases.sqlite` is absent but a final-path journal, WAL, or SHM sidecar exists, startup refuses as `state_corrupt` and preserves the files. If the final database exists, it is authoritative and SQLite performs its normal WAL recovery before service recovery. A malformed final database is preserved and refused; it is never replaced with defaults. This makes first initialization resumable without a separate config/database pair.
 
@@ -156,23 +168,23 @@ Every request-result `data` object includes all three keys `request`, `lease`, a
 The current CLI supports these commands:
 
 ```text
-swarma-lease serve
-swarma-lease resource add --tag qa.pool --id qa-01 --mode manual --requester-id example-caller --json
-swarma-lease resource add --tag mac.jvm-build --id jvm-build-01 --mode manual --class jvm-build --requester-id example-caller --json
-swarma-lease resource disable --id qa-01 --requester-id example-caller --json
-swarma-lease resource enable --id qa-01 --requester-id example-caller --json
-swarma-lease resource recover --id qa-01 --confirm-stopped --requester-id example-caller --json
-swarma-lease lease request --tag qa.pool --duration 20m --wait --wait-timeout 4h --requester-id example-caller --json
-swarma-lease lease request --tag qa.pool --duration 20m --no-wait --requester-id example-caller --json
-swarma-lease lease wait --request-id req-01 --json
-swarma-lease lease cancel --request-id req-01 --json
-swarma-lease lease release --id 00000000000000000000000000000001 --json
-swarma-lease lease status --request-id req-01 --json
-swarma-lease lease status --id 00000000000000000000000000000001 --json
-swarma-lease service status --json
-swarma-lease queue status --tag qa.pool --json
-swarma-lease queue status --class go-test --json
-swarma-lease history --limit 50 --before-sequence 100 --json
+archon-lease serve
+archon-lease resource add --tag qa.pool --id qa-01 --mode manual --requester-id example-caller --json
+archon-lease resource add --tag mac.jvm-build --id jvm-build-01 --mode manual --class jvm-build --requester-id example-caller --json
+archon-lease resource disable --id qa-01 --requester-id example-caller --json
+archon-lease resource enable --id qa-01 --requester-id example-caller --json
+archon-lease resource recover --id qa-01 --confirm-stopped --requester-id example-caller --json
+archon-lease lease request --tag qa.pool --duration 20m --wait --wait-timeout 4h --requester-id example-caller --json
+archon-lease lease request --tag qa.pool --duration 20m --no-wait --requester-id example-caller --json
+archon-lease lease wait --request-id req-01 --json
+archon-lease lease cancel --request-id req-01 --json
+archon-lease lease release --id 00000000000000000000000000000001 --json
+archon-lease lease status --request-id req-01 --json
+archon-lease lease status --id 00000000000000000000000000000001 --json
+archon-lease service status --json
+archon-lease queue status --tag qa.pool --json
+archon-lease queue status --class go-test --json
+archon-lease history --limit 50 --before-sequence 100 --json
 ```
 
 All management commands require `--json` and write exactly one JSON object plus LF to stdout. A blocking request or wait command consumes the final terminal event and prints only its final JSON result; it does not print the intermediate queued response. `serve` is the only command without `--json`; it writes sanitized startup/shutdown/error records to stderr. Unknown flags, duplicate flags, and a missing `--json` are rejected before connecting to the service with `invalid_request`, an empty data object, and `op` set to the recognized operation (or `cli` when no operation can be resolved). No request bytes are sent. There is no `--state-dir`, network, shell, process-name, polling, or config-file override in V1.

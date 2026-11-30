@@ -3,9 +3,11 @@ package lease
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -21,12 +23,16 @@ import (
 const maxFrameBytes = 65536
 
 type Server struct {
+	config            Config
 	stateDir          string
 	socketPath        string
 	ownerUID          int64
 	clock             Clock
 	store             *Store
 	listener          *net.UnixListener
+	httpListener      net.Listener
+	httpServer        *http.Server
+	httpServeErr      error
 	lockFile          *os.File
 	socketInfo        os.FileInfo
 	staleSocketBackup staleSocketBackup
@@ -38,6 +44,13 @@ type Server struct {
 	doneOnce          sync.Once
 	done              chan struct{}
 	closeErr          error
+	hookMu            sync.Mutex
+	hookCtx           context.Context
+	hookCancel        context.CancelFunc
+	hookWG            sync.WaitGroup
+	hookSemaphore     chan struct{}
+	hookDispatching   map[int64]bool
+	hookClosing       bool
 }
 
 // POSIX access(2) permission bits; syscall does not export these on Darwin.
@@ -51,10 +64,34 @@ func Start(config Config) (*Server, error) {
 }
 
 func startWithSocketRemoval(config Config, removeSocket func(string) error) (*Server, error) {
+	config = cloneConfig(config)
 	uid := os.Geteuid()
 	if uid == 0 {
 		return nil, errUnsafePath
 	}
+	if err := validateCallbacks(config.Callbacks); err != nil {
+		return nil, err
+	}
+	tlsConfig, err := prepareTLS(config)
+	if err != nil {
+		return nil, err
+	}
+	var httpListener net.Listener
+	if config.HTTPListenAddr != "" {
+		httpListener, err = net.Listen("tcp", config.HTTPListenAddr)
+		if err != nil {
+			return nil, errors.New("daemon_unavailable")
+		}
+		if tlsConfig != nil {
+			httpListener = tls.NewListener(httpListener, tlsConfig)
+		}
+	}
+	started := false
+	defer func() {
+		if !started && httpListener != nil {
+			_ = httpListener.Close()
+		}
+	}()
 	clock := config.Clock
 	if clock == nil {
 		clock = systemClock{}
@@ -68,9 +105,9 @@ func startWithSocketRemoval(config Config, removeSocket func(string) error) (*Se
 		if err != nil {
 			return nil, errUnsafePath
 		}
-		stateDir = filepath.Join(home, ".swarma-lease")
+		stateDir = defaultStateDir(home)
 	}
-	stateDir, err := filepath.Abs(stateDir)
+	stateDir, err = filepath.Abs(stateDir)
 	if err != nil {
 		return nil, errUnsafePath
 	}
@@ -162,6 +199,15 @@ func startWithSocketRemoval(config Config, removeSocket func(string) error) (*Se
 		unlockClose(lockFile)
 		return nil, err
 	}
+	if err := store.EnsureBootstrapAdmins(config.BootstrapAdmins); err != nil {
+		_ = store.Close()
+		if restoreErr := restoreStaleSocketBackup(socketPath, staleBackup, uint32(uid)); restoreErr != nil {
+			unlockClose(lockFile)
+			return nil, errUnsafePath
+		}
+		unlockClose(lockFile)
+		return nil, err
+	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketPath, Net: "unix"})
 	if err != nil {
 		_ = store.Close()
@@ -233,11 +279,34 @@ func startWithSocketRemoval(config Config, removeSocket func(string) error) (*Se
 		unlockClose(lockFile)
 		return nil, errBadMode
 	}
-	server := &Server{stateDir: stateDir, socketPath: socketPath, ownerUID: int64(uid), clock: clock, store: store, listener: listener, lockFile: lockFile, socketInfo: socketInfo, staleSocketBackup: staleBackup, active: make(map[net.Conn]struct{}), done: make(chan struct{})}
+	server := &Server{config: config, stateDir: stateDir, socketPath: socketPath, ownerUID: int64(uid), clock: clock, store: store, listener: listener, lockFile: lockFile, socketInfo: socketInfo, staleSocketBackup: staleBackup, active: make(map[net.Conn]struct{}), done: make(chan struct{})}
+	if httpListener != nil {
+		server.httpListener = httpListener
+		server.httpServer = &http.Server{Handler: http.HandlerFunc(server.serveHTTP), ReadHeaderTimeout: 5 * time.Second}
+	}
+	server.startEvictionDispatcher()
+	store.evictionDispatch = server.dispatchPendingEvictions
+	server.dispatchPendingEvictions()
 	if err := cleanupStaleSocketBackup(server.staleSocketBackup, uint32(uid)); err == nil {
 		server.staleSocketBackup = staleSocketBackup{}
 	}
+	started = true
 	return server, nil
+}
+
+func cloneConfig(config Config) Config {
+	config.WebhookSecret = append([]byte(nil), config.WebhookSecret...)
+	if config.BootstrapAdmins != nil {
+		config.BootstrapAdmins = append([]string(nil), config.BootstrapAdmins...)
+	}
+	if config.Callbacks != nil {
+		callbacks := make(map[string][]string, len(config.Callbacks))
+		for name, argv := range config.Callbacks {
+			callbacks[name] = append([]string(nil), argv...)
+		}
+		config.Callbacks = callbacks
+	}
+	return config
 }
 
 func proveStaleSocket(path string, original os.FileInfo, uid uint32) error {
@@ -442,7 +511,18 @@ func DefaultHomeDir() (string, error) {
 }
 
 func defaultSocketPath(home string) string {
-	return filepath.Join(home, ".swarma-lease", "service.sock")
+	return filepath.Join(defaultStateDir(home), "service.sock")
+}
+
+func defaultStateDir(home string) string {
+	archonDir := filepath.Join(home, ".archon-lease")
+	if _, err := os.Lstat(archonDir); errors.Is(err, os.ErrNotExist) {
+		legacyDir := filepath.Join(home, ".swarma-lease")
+		if _, legacyErr := os.Lstat(legacyDir); legacyErr == nil {
+			return legacyDir
+		}
+	}
+	return archonDir
 }
 
 func socketPathCapacity() int {
@@ -595,12 +675,36 @@ func (s *Server) Serve(ctx context.Context) error {
 		defer s.workers.Done()
 		s.runScheduler(ctx)
 	}()
+	if s.httpServer != nil {
+		s.workers.Add(1)
+		go func() {
+			defer s.workers.Done()
+			err := s.httpServer.Serve(s.httpListener)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.mu.Lock()
+				intentionalClose := s.closing
+				if !intentionalClose {
+					s.httpServeErr = err
+				}
+				s.mu.Unlock()
+				if !intentionalClose {
+					s.stopServing()
+				}
+			}
+		}()
+	}
 	for {
 		conn, err := s.listener.AcceptUnix()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				s.stopServing()
 				s.workers.Wait()
+				s.mu.Lock()
+				serveErr := s.httpServeErr
+				s.mu.Unlock()
+				if serveErr != nil {
+					return errors.New("daemon_unavailable")
+				}
 				return nil
 			}
 			s.stopServing()
@@ -816,6 +920,9 @@ func (s *Server) stopServing() {
 	if s.listener != nil {
 		_ = s.listener.Close()
 	}
+	if s.httpListener != nil {
+		_ = s.httpListener.Close()
+	}
 	for conn := range s.active {
 		_ = conn.Close()
 	}
@@ -826,6 +933,17 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.stopServing()
 		s.workers.Wait()
+		if s.httpServer != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := s.httpServer.Shutdown(ctx); err != nil && s.closeErr == nil {
+				s.closeErr = errors.New("daemon_unavailable")
+			}
+			cancel()
+			if s.httpListener != nil {
+				_ = s.httpListener.Close()
+			}
+		}
+		s.stopEvictionDispatcher()
 		if err := removeOwnedSocket(s.socketPath, s.socketInfo, uint32(s.ownerUID)); err != nil {
 			s.closeErr = errors.New("unsafe_state_path")
 		}
@@ -843,7 +961,11 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) handleBytes(raw []byte, uid uint32) (Response, bool) {
-	if int64(uid) != s.ownerUID {
+	return s.handleBytesWithAuth(context.Background(), raw, uid, "", false)
+}
+
+func (s *Server) handleBytesWithAuth(ctx context.Context, raw []byte, uid uint32, httpBearer string, isHTTP bool) (Response, bool) {
+	if !isHTTP && int64(uid) != s.ownerUID {
 		return response("protocol", "", "error", "permissions_invalid", emptyData()), true
 	}
 	if len(raw) > maxFrameBytes {
@@ -852,5 +974,5 @@ func (s *Server) handleBytes(raw []byte, uid uint32) (Response, bool) {
 	if !utf8.Valid(raw) || !jsonObjectKeysUnique(raw) {
 		return response("protocol", "", "error", "invalid_json", emptyData()), true
 	}
-	return s.handleJSON(raw)
+	return s.handleAuthenticatedJSON(ctx, raw, httpBearer, isHTTP)
 }

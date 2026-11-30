@@ -98,3 +98,25 @@ func TestDefaultSocketPathFitsRealisticHomes(t *testing.T) {
 		t.Fatalf("current account socket path exceeds %d bytes including terminator", socketPathCapacity())
 	}
 }
+
+// TestDefaultStateDirPrefersArchonAndFallsBackOnlyForLegacyState proves new installs choose .archon-lease and existing legacy state is selected only when the new directory is absent.
+func TestDefaultStateDirPrefersArchonAndFallsBackOnlyForLegacyState(t *testing.T) {
+	home := t.TempDir()
+	if got, want := defaultStateDir(home), filepath.Join(home, ".archon-lease"); got != want {
+		t.Fatalf("fresh state dir=%q want %q", got, want)
+	}
+	legacy := filepath.Join(home, ".swarma-lease")
+	if err := os.Mkdir(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultStateDir(home); got != legacy {
+		t.Fatalf("legacy fallback=%q want %q", got, legacy)
+	}
+	current := filepath.Join(home, ".archon-lease")
+	if err := os.Mkdir(current, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := defaultStateDir(home); got != current {
+		t.Fatalf("archon state preference=%q want %q", got, current)
+	}
+}

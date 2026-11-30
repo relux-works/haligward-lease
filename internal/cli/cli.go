@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,14 +10,17 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/lease"
+	"github.com/relux-works/archon-lease/internal/lease"
+	"github.com/relux-works/archon-lease/internal/pantheon"
 )
 
 type commandError struct {
@@ -32,46 +36,127 @@ type parsedFlags struct {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
+	return runWithTransport(args, stdout, stderr, os.Getenv("ARCHON_LEASE_URL"), os.Getenv("ARCHON_LEASE_TOKEN"))
+}
+
+// RunAtURL runs the CLI against a remote HTTP server and is useful for end-to-end callers.
+func RunAtURL(args []string, stdout, stderr io.Writer, url, token string) int {
+	return runWithTransport(args, stdout, stderr, url, token)
+}
+
+func runWithTransport(args []string, stdout, stderr io.Writer, baseURL, token string) int {
 	if len(args) > 0 && args[0] == "launch-agent" {
 		if len(args) != 1 {
-			_, _ = fmt.Fprintln(stderr, "usage: swarma-lease launch-agent")
+			_, _ = fmt.Fprintln(stderr, "usage: archon-lease launch-agent")
 			return 2
 		}
 		return writeLaunchAgent(stdout, stderr)
 	}
+	if len(args) > 0 && args[0] == "token" {
+		return runToken(args[1:], stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "serve" {
-		if len(args) != 1 {
+		config, err := parseServeConfig(args[1:])
+		if err != nil {
 			return writeCLIError(stdout, "cli", "", "invalid_request")
 		}
-		return runServe(stderr)
+		return runServeConfig(stderr, config)
+	}
+	args, baseURL, token, err := extractTransportFlags(args, baseURL, token)
+	if err != nil {
+		return writeCLIError(stdout, "cli", "", "invalid_request")
+	}
+	if baseURL != "" {
+		if !validHTTPBaseURL(baseURL) {
+			return writeCLIError(stdout, "cli", "", "invalid_request")
+		}
+		request, parseErr := buildRequestWithAuth(args, token != "")
+		if parseErr != nil {
+			return writeCLIError(stdout, parseErr.op, parseErr.requestID, parseErr.code)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		result, _ := lease.ExchangeHTTPContext(ctx, baseURL, token, request)
+		return writeResponse(stdout, result)
 	}
 	socket, err := lease.DefaultSocketPath()
 	if err != nil {
 		return writeCLIError(stdout, "cli", "", lease.ErrorCode(err))
 	}
-	return RunAtSocket(args, stdout, stderr, socket)
+	return RunAtSocketWithToken(args, stdout, stderr, socket, token)
+}
+
+func extractTransportFlags(args []string, baseURL, token string) ([]string, string, string, error) {
+	remaining := make([]string, 0, len(args))
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		name, inline, hasInline := strings.Cut(args[i], "=")
+		if name != "--url" && name != "--token" {
+			remaining = append(remaining, args[i])
+			continue
+		}
+		if seen[name] {
+			return nil, "", "", errors.New("duplicate transport flag")
+		}
+		seen[name] = true
+		value := inline
+		if !hasInline {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return nil, "", "", errors.New("missing transport flag value")
+			}
+			i++
+			value = args[i]
+		}
+		if value == "" {
+			return nil, "", "", errors.New("empty transport flag value")
+		}
+		if name == "--url" {
+			baseURL = value
+		} else {
+			token = value
+		}
+	}
+	return remaining, baseURL, token, nil
+}
+
+func validHTTPBaseURL(raw string) bool {
+	parsed, err := url.ParseRequestURI(raw)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
 }
 
 func RunAtSocket(args []string, stdout, stderr io.Writer, socket string) int {
+	return RunAtSocketWithToken(args, stdout, stderr, socket, "")
+}
+
+func RunAtSocketWithToken(args []string, stdout, stderr io.Writer, socket, token string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runAtSocketContext(ctx, args, stdout, stderr, socket)
+	return runAtSocketContextWithToken(ctx, args, stdout, stderr, socket, token)
 }
 
 func runAtSocketContext(ctx context.Context, args []string, stdout, stderr io.Writer, socket string) int {
+	return runAtSocketContextWithToken(ctx, args, stdout, stderr, socket, "")
+}
+
+func runAtSocketContextWithToken(ctx context.Context, args []string, stdout, stderr io.Writer, socket, token string) int {
 	_ = stderr
-	request, parseErr := buildRequest(args)
+	request, parseErr := buildRequestWithAuth(args, token != "")
 	if parseErr != nil {
 		return writeCLIError(stdout, parseErr.op, parseErr.requestID, parseErr.code)
 	}
+	request.AuthToken = token
 	result, _ := lease.ExchangeContext(ctx, socket, request)
 	return writeResponse(stdout, result)
 }
 
 func runServe(stderr io.Writer) int {
+	return runServeConfig(stderr, lease.Config{})
+}
+
+func runServeConfig(stderr io.Writer, config lease.Config) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	server, err := lease.Start(lease.Config{})
+	server, err := lease.Start(config)
 	if err != nil {
 		writeServiceLog(stderr, "error", "", lease.ErrorCode(err))
 		return 69
@@ -91,6 +176,101 @@ func runServe(stderr io.Writer) int {
 	return 0
 }
 
+func parseServeConfig(args []string) (lease.Config, error) {
+	config := lease.Config{Callbacks: map[string][]string{}}
+	seen := map[string]bool{}
+	var hmacSecretFile string
+	var ed25519Pubs []string
+	var issuers []string
+	var bootstrapAdmins []string
+	if envAdmins := strings.TrimSpace(os.Getenv("ARCHON_LEASE_BOOTSTRAP_ADMIN")); envAdmins != "" {
+		bootstrapAdmins = append(bootstrapAdmins, envAdmins)
+	}
+	for i := 0; i < len(args); i++ {
+		name, inline, hasInline := strings.Cut(args[i], "=")
+		if name == "--rbac-enforce" {
+			if hasInline || seen[name] {
+				return lease.Config{}, errors.New("invalid rbac-enforce flag")
+			}
+			seen[name] = true
+			config.RBACEnforce = true
+			continue
+		}
+		if name != "--callback" && name != "--listen" && name != "--state-dir" && name != "--socket" && name != "--tls-cert" && name != "--tls-key" && name != "--tls-client-ca" && name != "--webhook-secret-file" && name != "--sanctuary-bin" && name != "--hmac-secret-file" && name != "--ed25519-pub" && name != "--issuer" && name != "--bootstrap-admin" {
+			return lease.Config{}, errors.New("unknown serve flag")
+		}
+		value := inline
+		if !hasInline {
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				return lease.Config{}, errors.New("missing serve flag value")
+			}
+			i++
+			value = args[i]
+		}
+		if value == "" {
+			return lease.Config{}, errors.New("empty serve flag value")
+		}
+		repeatable := name == "--callback" || name == "--ed25519-pub" || name == "--issuer" || name == "--bootstrap-admin"
+		if !repeatable && seen[name] {
+			return lease.Config{}, errors.New("duplicate serve flag")
+		}
+		seen[name] = true
+		switch name {
+		case "--listen":
+			config.HTTPListenAddr = value
+		case "--state-dir":
+			config.StateDir = value
+		case "--socket":
+			config.SocketPath = value
+		case "--tls-cert":
+			config.TLSCertFile = value
+		case "--tls-key":
+			config.TLSKeyFile = value
+		case "--tls-client-ca":
+			config.TLSClientCAFile = value
+		case "--sanctuary-bin":
+			config.SanctuaryBin = value
+		case "--webhook-secret-file":
+			secret, err := os.ReadFile(value)
+			if err != nil {
+				return lease.Config{}, errors.New("invalid secret file")
+			}
+			config.WebhookSecret = bytes.TrimRight(secret, "\r\n")
+		case "--hmac-secret-file":
+			hmacSecretFile = value
+		case "--ed25519-pub":
+			ed25519Pubs = append(ed25519Pubs, value)
+		case "--issuer":
+			issuers = append(issuers, value)
+		case "--bootstrap-admin":
+			bootstrapAdmins = append(bootstrapAdmins, value)
+		case "--callback":
+			key, path, ok := strings.Cut(value, "=")
+			if !ok || !validTagID(key) || !filepath.IsAbs(path) {
+				return lease.Config{}, errors.New("invalid callback")
+			}
+			if _, exists := config.Callbacks[key]; exists {
+				return lease.Config{}, errors.New("duplicate callback")
+			}
+			config.Callbacks[key] = []string{path}
+		}
+	}
+	if len(config.Callbacks) == 0 {
+		config.Callbacks = nil
+	}
+	if hmacSecretFile != "" || len(ed25519Pubs) > 0 {
+		verifier, err := buildIdentityVerifier(hmacSecretFile, ed25519Pubs, issuers)
+		if err != nil {
+			return lease.Config{}, err
+		}
+		config.IdentityVerifier = verifier
+	}
+	if len(bootstrapAdmins) > 0 {
+		config.BootstrapAdmins = bootstrapAdmins
+	}
+	return config, nil
+}
+
 func writeServiceLog(stderr io.Writer, severity, event, code string) {
 	if code != "" {
 		_, _ = fmt.Fprintf(stderr, "timestamp=%s severity=%s code=%s\n", time.Now().UTC().Format(time.RFC3339Nano), severity, code)
@@ -100,6 +280,10 @@ func writeServiceLog(stderr io.Writer, severity, event, code string) {
 }
 
 func buildRequest(args []string) (lease.WireRequest, *commandError) {
+	return buildRequestWithAuth(args, false)
+}
+
+func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *commandError) {
 	if len(args) < 2 {
 		return lease.WireRequest{}, &commandError{op: "cli", code: "invalid_request"}
 	}
@@ -118,13 +302,31 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 		valueFlags, boolFlags = []string{"--id", "--requester-id"}, []string{"--confirm-stopped", "--json"}
 	case args[0] == "lease" && args[1] == "request":
 		request.Op, mode = "lease.acquire", "lease-request"
-		valueFlags, boolFlags = []string{"--tag", "--duration", "--wait-timeout", "--request-id", "--requester-id"}, []string{"--wait", "--no-wait", "--json"}
+		valueFlags, boolFlags = []string{"--tag", "--duration", "--wait-timeout", "--request-id", "--requester-id", "--notify-webhook", "--notify-sanctuary-holder", "--notify-sanctuary-supervisor", "--notify-callback"}, []string{"--wait", "--no-wait", "--json"}
 	case args[0] == "lease" && (args[1] == "wait" || args[1] == "cancel"):
 		request.Op, mode = "lease."+args[1], "lease-key"
 		valueFlags, boolFlags = []string{"--request-id"}, []string{"--json"}
 	case args[0] == "lease" && args[1] == "release":
 		request.Op, mode = "lease.release", "lease-release"
 		valueFlags, boolFlags = []string{"--id"}, []string{"--json"}
+	case args[0] == "lease" && args[1] == "renew":
+		request.Op, mode = "lease.renew", "lease-renew"
+		valueFlags, boolFlags = []string{"--id", "--duration", "--requester-id"}, []string{"--json"}
+	case args[0] == "lease" && args[1] == "evict":
+		request.Op, mode = "lease.evict", "lease-evict"
+		valueFlags, boolFlags = []string{"--id", "--requester-id", "--reason"}, []string{"--json"}
+	case args[0] == "pool" && args[1] == "configure":
+		request.Op, mode = "pool.configure", "pool-configure"
+		valueFlags, boolFlags = []string{"--tag", "--requester-id", "--max-lease", "--max-total-lease", "--max-wait", "--priority", "--max-active", "--default-webhook", "--default-supervisor", "--default-callback"}, []string{"--json"}
+	case args[0] == "eviction" && args[1] == "list":
+		request.Op, mode = "eviction.list", "eviction-list"
+		valueFlags, boolFlags = []string{"--lease-id", "--limit"}, []string{"--json"}
+	case args[0] == "rbac" && (args[1] == "grant" || args[1] == "revoke"):
+		request.Op, mode = "rbac."+args[1], "rbac-mutate"
+		valueFlags, boolFlags = []string{"--subject", "--role", "--scope", "--requester-id"}, []string{"--json"}
+	case args[0] == "rbac" && args[1] == "list":
+		request.Op, mode = "rbac.list", "rbac-list"
+		valueFlags, boolFlags = []string{"--subject", "--scope"}, []string{"--json"}
 	case args[0] == "lease" && args[1] == "status":
 		request.Op, mode = "lease.status", "lease-status"
 		valueFlags, boolFlags = []string{"--request-id", "--id"}, []string{"--json"}
@@ -155,7 +357,7 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 	data := make(map[string]any)
 	switch mode {
 	case "resource-add":
-		requesterID, commandErr := requiredRequesterID(flags, request.Op, safeRequestID)
+		requesterID, hasRequester, commandErr := resolveRequesterID(flags, request.Op, safeRequestID, hasToken)
 		if commandErr != nil {
 			return lease.WireRequest{}, commandErr
 		}
@@ -171,7 +373,10 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 		if poolMode != "manual" && poolMode != "command" {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_pool_mode"}
 		}
-		data["tag"], data["resource_id"], data["mode"], data["requester_id"] = tag, id, poolMode, requesterID
+		data["tag"], data["resource_id"], data["mode"] = tag, id, poolMode
+		if hasRequester {
+			data["requester_id"] = requesterID
+		}
 		if class, present := flags.values["--class"]; present {
 			if !lease.ValidLeaseClass(class) || poolMode != "manual" {
 				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
@@ -179,7 +384,7 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 			data["class"] = class
 		}
 	case "resource-one":
-		requesterID, commandErr := requiredRequesterID(flags, request.Op, safeRequestID)
+		requesterID, hasRequester, commandErr := resolveRequesterID(flags, request.Op, safeRequestID, hasToken)
 		if commandErr != nil {
 			return lease.WireRequest{}, commandErr
 		}
@@ -187,9 +392,12 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 		if !validName(id) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_resource_id"}
 		}
-		data["resource_id"], data["requester_id"] = id, requesterID
+		data["resource_id"] = id
+		if hasRequester {
+			data["requester_id"] = requesterID
+		}
 	case "resource-recover":
-		requesterID, commandErr := requiredRequesterID(flags, request.Op, safeRequestID)
+		requesterID, hasRequester, commandErr := resolveRequesterID(flags, request.Op, safeRequestID, hasToken)
 		if commandErr != nil {
 			return lease.WireRequest{}, commandErr
 		}
@@ -200,7 +408,10 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 		if !flags.bools["--confirm-stopped"] {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
 		}
-		data["resource_id"], data["confirm_stopped"], data["requester_id"] = id, true, requesterID
+		data["resource_id"], data["confirm_stopped"] = id, true
+		if hasRequester {
+			data["requester_id"] = requesterID
+		}
 	case "lease-request":
 		tag := flags.values["--tag"]
 		if !validName(tag) {
@@ -237,14 +448,24 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request_id"}
 		}
 		request.RequestID = requestID
-		requesterID := flags.values["--requester-id"]
-		if !lease.ValidRequesterID(requesterID) {
-			return lease.WireRequest{}, &commandError{op: request.Op, requestID: safeRequestID, code: "invalid_requester_id"}
+		requesterID, hasRequester, commandErr := resolveRequesterID(flags, request.Op, safeRequestID, hasToken)
+		if commandErr != nil {
+			return lease.WireRequest{}, commandErr
 		}
 		data["tag"], data["duration_ns"], data["wait_mode"] = tag, duration, waitMode
-		data["requester_id"] = requesterID
+		if hasRequester {
+			data["requester_id"] = requesterID
+		}
 		if waitTimeout != nil {
 			data["wait_timeout_ns"] = *waitTimeout
+		}
+		for flag, key := range map[string]string{"--notify-webhook": "notify_webhook", "--notify-sanctuary-holder": "notify_sanctuary_holder", "--notify-sanctuary-supervisor": "notify_sanctuary_supervisor", "--notify-callback": "notify_callback"} {
+			if value, present := flags.values[flag]; present {
+				if value == "" {
+					return lease.WireRequest{}, &commandError{op: request.Op, requestID: safeRequestID, code: "invalid_request"}
+				}
+				data[key] = value
+			}
 		}
 	case "lease-key":
 		requestID := flags.values["--request-id"]
@@ -258,6 +479,121 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_lease_id"}
 		}
 		data["lease_id"] = id
+	case "lease-renew":
+		id := flags.values["--id"]
+		if !validLeaseID(id) {
+			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_lease_id"}
+		}
+		duration, err := ParseDuration(flags.values["--duration"])
+		if err != nil {
+			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_duration"}
+		}
+		data["lease_id"], data["duration_ns"] = id, duration
+		if requester, ok := flags.values["--requester-id"]; ok {
+			if !lease.ValidRequesterID(requester) {
+				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_requester_id"}
+			}
+			data["requester_id"] = requester
+		}
+	case "lease-evict":
+		id := flags.values["--id"]
+		if !validLeaseID(id) {
+			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_lease_id"}
+		}
+		requester, hasRequester, commandErr := resolveRequesterID(flags, request.Op, "", hasToken)
+		if commandErr != nil {
+			return lease.WireRequest{}, commandErr
+		}
+		data["lease_id"] = id
+		if hasRequester {
+			data["requester_id"] = requester
+		}
+		if reason, ok := flags.values["--reason"]; ok {
+			if len(reason) < 1 || len(reason) > 128 {
+				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+			}
+			data["reason"] = reason
+		}
+	case "pool-configure":
+		tag := flags.values["--tag"]
+		if !validName(tag) {
+			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_tag"}
+		}
+		requester, hasRequester, commandErr := resolveRequesterID(flags, request.Op, "", hasToken)
+		if commandErr != nil {
+			return lease.WireRequest{}, commandErr
+		}
+		data["tag"] = tag
+		if hasRequester {
+			data["requester_id"] = requester
+		}
+		for flag, key := range map[string]string{"--max-lease": "max_lease_ns", "--max-total-lease": "max_total_lease_ns", "--max-wait": "max_wait_ns"} {
+			if raw, ok := flags.values[flag]; ok {
+				duration, err := ParseDuration(raw)
+				if err != nil {
+					return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+				}
+				data[key] = duration
+			}
+		}
+		for flag, key := range map[string]string{"--priority": "priority", "--max-active": "max_active"} {
+			if raw, ok := flags.values[flag]; ok {
+				value, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil || value < 0 || key == "max_active" && value < 1 {
+					return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+				}
+				data[key] = value
+			}
+		}
+		for flag, key := range map[string]string{"--default-webhook": "default_webhook_url", "--default-supervisor": "default_sanctuary_supervisor", "--default-callback": "default_callback_name"} {
+			if value, ok := flags.values[flag]; ok {
+				data[key] = value
+			}
+		}
+	case "eviction-list":
+		limit := int64(20)
+		if raw, ok := flags.values["--limit"]; ok {
+			value, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || value < 1 || value > 100 {
+				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+			}
+			limit = value
+		}
+		data["limit"] = limit
+		if id, ok := flags.values["--lease-id"]; ok {
+			if !validLeaseID(id) {
+				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_lease_id"}
+			}
+			data["lease_id"] = id
+		}
+	case "rbac-mutate":
+		requester, hasRequester, commandErr := resolveRequesterID(flags, request.Op, "", hasToken)
+		if commandErr != nil {
+			return lease.WireRequest{}, commandErr
+		}
+		subject := flags.values["--subject"]
+		role := flags.values["--role"]
+		scope := flags.values["--scope"]
+		if !pantheon.ValidateSubjectPattern(subject) || !pantheon.ValidateRole(pantheon.Role(role)) || !pantheon.ValidateScope(scope) {
+			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+		}
+		data["subject"], data["role"], data["scope"] = subject, role, scope
+		if hasRequester {
+			data["requester_id"] = requester
+		}
+	case "rbac-list":
+		if subject, ok := flags.values["--subject"]; ok {
+			if !pantheon.ValidateSubjectPattern(subject) {
+				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+			}
+			data["subject"] = subject
+		}
+		if scope, ok := flags.values["--scope"]; ok {
+			if !pantheon.ValidateScope(scope) {
+				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
+			}
+			data["scope"] = scope
+		}
 	case "lease-status":
 		requestID, hasRequestID := flags.values["--request-id"]
 		leaseID, hasLeaseID := flags.values["--id"]
@@ -317,19 +653,25 @@ func buildRequest(args []string) (lease.WireRequest, *commandError) {
 
 func requestsCallerID(mode string) bool {
 	switch mode {
-	case "lease-request", "resource-add", "resource-one", "resource-recover":
+	case "lease-request", "resource-add", "resource-one", "resource-recover", "pool-configure", "lease-evict", "rbac-mutate":
 		return true
 	default:
 		return false
 	}
 }
 
-func requiredRequesterID(flags parsedFlags, op, requestID string) (string, *commandError) {
+func resolveRequesterID(flags parsedFlags, op, requestID string, hasToken bool) (string, bool, *commandError) {
 	requesterID, ok := flags.values["--requester-id"]
-	if !ok || !lease.ValidRequesterID(requesterID) {
-		return "", &commandError{op: op, requestID: requestID, code: "invalid_requester_id"}
+	if !ok {
+		if hasToken {
+			return "", false, nil
+		}
+		return "", false, &commandError{op: op, requestID: requestID, code: "invalid_requester_id"}
 	}
-	return requesterID, nil
+	if !lease.ValidRequesterID(requesterID) {
+		return "", false, &commandError{op: op, requestID: requestID, code: "invalid_requester_id"}
+	}
+	return requesterID, true, nil
 }
 
 func parseFlags(args, valueNames, boolNames []string) (parsedFlags, error) {
@@ -544,12 +886,14 @@ func exitStatus(code string) int {
 		return 2
 	case "unknown_tag", "unknown_resource", "unknown_lease", "unknown_request":
 		return 3
-	case "request_timed_out", "request_cancelled", "lease_released", "lease_expired":
+	case "request_timed_out", "request_cancelled", "lease_released", "lease_expired", "lease_evicted":
 		return 4
 	case "duration_exceeds_max", "wait_exceeds_max", "adapter_required", "pool_disabled", "queue_sequence_exhausted", "request_id_conflict", "duplicate_resource_id", "pool_mode_mismatch", "invalid_transition", "request_not_cancellable":
 		return 5
 	case "no_wait_busy":
 		return 75
+	case "unauthenticated", "forbidden":
+		return 6
 	case "client_interrupted":
 		return 130
 	case "socket_path_too_long":

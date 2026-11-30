@@ -3,7 +3,7 @@ package lease
 import (
 	"sync"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 type TerminalEvent struct {
@@ -78,6 +78,9 @@ func (s *Store) publishEvents(events []TerminalEvent) {
 		}
 	}
 	n.mu.Unlock()
+	if s.evictionDispatch != nil {
+		s.evictionDispatch()
+	}
 }
 
 func (s *Store) subscribeRequest(requestID string) (*requestSubscription, error) {
@@ -143,7 +146,7 @@ func terminalEvent(tx *sqlite.Tx, requestID string) (*TerminalEvent, bool, error
 	}
 	name, toState := "", ""
 	switch request.State {
-	case "leased", "released", "expired":
+	case "leased", "released", "expired", "evicted":
 		name, toState = "lease.granted", "leased"
 	case "timed_out":
 		name, toState = "request.timed_out", "timed_out"

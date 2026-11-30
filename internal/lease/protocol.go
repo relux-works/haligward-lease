@@ -2,12 +2,15 @@ package lease
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"regexp"
 	"strconv"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/relux-works/archon-lease/internal/pantheon"
 )
 
 var (
@@ -179,6 +182,10 @@ func scanValue(decoder *json.Decoder) error {
 }
 
 func (s *Server) handleJSON(raw []byte) (Response, bool) {
+	return s.handleAuthenticatedJSON(context.Background(), raw, "", false)
+}
+
+func (s *Server) handleAuthenticatedJSON(ctx context.Context, raw []byte, httpBearer string, isHTTP bool) (Response, bool) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
 		return response("protocol", "", "error", "invalid_json", emptyData()), true
@@ -189,6 +196,31 @@ func (s *Server) handleJSON(raw []byte) (Response, bool) {
 		responseOp = opName
 	}
 	responseID := earlyResponseID(top, opName)
+
+	var authed *pantheon.PantheonIdentity
+	if isHTTP {
+		id, err := s.authenticateToken(ctx, httpBearer)
+		if err != nil {
+			return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
+		}
+		authed = &id
+	} else {
+		rawAuth, hasAuth := top["auth_token"]
+		if hasAuth {
+			tokenStr, ok := jsonStringValue(rawAuth)
+			if !ok || tokenStr == "" {
+				return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
+			}
+			id, err := s.authenticateToken(ctx, tokenStr)
+			if err != nil {
+				return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
+			}
+			authed = &id
+		} else if s.config.RBACEnforce {
+			return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
+		}
+	}
+
 	var version int64
 	if !parseIntField(top["version"], &version) {
 		return response(responseOp, responseID, "error", "invalid_request", emptyData()), false
@@ -218,7 +250,7 @@ func (s *Server) handleJSON(raw []byte) (Response, bool) {
 	} else if len(top["request_id"]) != 0 {
 		return response(opName, "", "error", "invalid_request", emptyData()), false
 	}
-	allowedTopLevelKeys := []string{"version", "type", "op", "data"}
+	allowedTopLevelKeys := []string{"version", "type", "op", "data", "auth_token"}
 	allowedTopLevelKeys = append(allowedTopLevelKeys, optionalRequestKey(opName)...)
 	if !onlyKeys(top, allowedTopLevelKeys...) || len(top["type"]) == 0 || len(top["data"]) == 0 {
 		return response(opName, responseID, "error", "invalid_request", emptyData()), false
@@ -232,11 +264,50 @@ func (s *Server) handleJSON(raw []byte) (Response, bool) {
 		return response(opName, responseID, "error", "invalid_request", emptyData()), false
 	}
 
+	if authed != nil {
+		if opAcceptsRequesterID(opName) {
+			if rawCaller, present := rawData["requester_id"]; present {
+				caller, ok := jsonStringValue(rawCaller)
+				if ok && caller != authed.Subject {
+					return response(opName, responseID, "error", "forbidden", emptyData()), false
+				}
+			} else {
+				rawData["requester_id"] = mustJSON(authed.Subject)
+			}
+		}
+		if opName == "lease.acquire" {
+			if len(rawData["notify_sanctuary_holder"]) == 0 && authed.Execution != "" && validHookNameOrClear(authed.Execution) {
+				rawData["notify_sanctuary_holder"] = mustJSON(authed.Execution)
+			}
+			if len(rawData["notify_sanctuary_supervisor"]) == 0 && authed.Supervisor != "" && validHookNameOrClear(authed.Supervisor) {
+				rawData["notify_sanctuary_supervisor"] = mustJSON(authed.Supervisor)
+			}
+		}
+		allowed, authErrCode := s.authorizeIdentity(*authed, opName, requestID, rawData)
+		if authErrCode != "" {
+			return response(opName, responseID, "error", authErrCode, emptyData()), false
+		}
+		if !allowed {
+			return response(opName, responseID, "error", "forbidden", emptyData()), false
+		}
+	}
+
 	state, data, code, responseID, malformed := s.dispatch(opName, requestID, rawData)
 	if malformed {
 		return response(opName, responseID, "error", code, emptyData()), false
 	}
 	return response(opName, responseID, state, code, data), false
+}
+
+func opAcceptsRequesterID(op string) bool {
+	switch op {
+	case "lease.acquire", "lease.renew", "lease.evict",
+		"resource.add", "resource.disable", "resource.enable", "resource.recover",
+		"pool.configure", "rbac.grant", "rbac.revoke":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage) (string, map[string]any, string, string, bool) {
@@ -275,7 +346,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 	}
 	switch op {
 	case "lease.acquire":
-		if !hasOnlyRequiredOptional(data, []string{"tag", "duration_ns", "wait_mode"}, []string{"wait_timeout_ns", "requester_id"}) {
+		if !hasOnlyRequiredOptional(data, []string{"tag", "duration_ns", "wait_mode"}, []string{"wait_timeout_ns", "requester_id", "notify_webhook", "notify_sanctuary_holder", "notify_sanctuary_supervisor", "notify_callback"}) {
 			return invalid("invalid_request", true)
 		}
 		if len(data["requester_id"]) == 0 {
@@ -333,6 +404,29 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 			return invalid("invalid_wait_timeout", true)
 		}
 		input.RequestID = requestID
+		for _, field := range []struct {
+			name     string
+			target   **string
+			validate func(string) bool
+		}{
+			{"notify_webhook", &input.NotifyWebhook, validWebhookURL},
+			{"notify_sanctuary_holder", &input.NotifySanctuaryHolder, func(v string) bool { return validHookNameOrClear(v) && v != "" }},
+			{"notify_sanctuary_supervisor", &input.NotifySanctuarySupervisor, func(v string) bool { return validHookNameOrClear(v) && v != "" }},
+			{"notify_callback", &input.NotifyCallback, func(v string) bool { return validHookNameOrClear(v) && v != "" }},
+		} {
+			if raw := data[field.name]; len(raw) != 0 {
+				value, ok := jsonStringValue(raw)
+				if !ok || !field.validate(value) {
+					return invalid("invalid_request", true)
+				}
+				if field.name == "notify_callback" {
+					if _, registered := s.config.Callbacks[value]; !registered {
+						return invalid("invalid_request", true)
+					}
+				}
+				*field.target = &value
+			}
+		}
 		state, result, code := s.store.Acquire(input)
 		return state, result, code, responseID, false
 	case "resource.add":
@@ -412,6 +506,65 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		}
 		state, result, code := s.store.SetResource(op, id, true, requesterID)
 		return state, result, code, "", false
+	case "pool.configure":
+		requesterID, validCaller := requestCallerID(data)
+		if !validCaller {
+			return invalid("invalid_requester_id", false)
+		}
+		allowed := []string{"requester_id", "tag", "max_lease_ns", "max_total_lease_ns", "max_wait_ns", "priority", "max_active", "default_webhook_url", "default_sanctuary_supervisor", "default_callback_name"}
+		if !onlyKeys(data, allowed...) || len(data) < 2 {
+			return invalid("invalid_request", false)
+		}
+		input := PoolPolicyInput{RequesterID: requesterID}
+		var valid bool
+		input.Tag, valid = jsonStringValue(data["tag"])
+		if !valid || !tagIDPattern.MatchString(input.Tag) {
+			return invalid("invalid_tag", false)
+		}
+		for _, field := range []struct {
+			name   string
+			target **int64
+		}{
+			{"max_lease_ns", &input.MaxLeaseNS}, {"max_total_lease_ns", &input.MaxTotalLeaseNS}, {"max_wait_ns", &input.MaxWaitNS}, {"priority", &input.Priority},
+		} {
+			if raw := data[field.name]; len(raw) != 0 {
+				value := int64(0)
+				if !parseIntField(raw, &value) {
+					return invalid("invalid_request", false)
+				}
+				*field.target = &value
+			}
+		}
+		if raw, ok := data["max_active"]; ok {
+			var value *int64
+			if string(raw) != "null" {
+				parsed := int64(0)
+				if !parseIntField(raw, &parsed) || parsed <= 0 {
+					return invalid("invalid_request", false)
+				}
+				value = &parsed
+			}
+			input.MaxActive = &value
+		}
+		for _, field := range []struct {
+			name     string
+			target   **string
+			validate func(string) bool
+		}{
+			{"default_webhook_url", &input.DefaultWebhookURL, func(v string) bool { return v == "" || validWebhookURL(v) }},
+			{"default_sanctuary_supervisor", &input.DefaultSanctuarySupervisor, validHookNameOrClear},
+			{"default_callback_name", &input.DefaultCallbackName, validHookNameOrClear},
+		} {
+			if raw := data[field.name]; len(raw) != 0 {
+				value, ok := jsonStringValue(raw)
+				if !ok || !field.validate(value) {
+					return invalid("invalid_request", false)
+				}
+				*field.target = &value
+			}
+		}
+		state, result, code := s.store.ConfigurePool(input)
+		return state, result, code, "", false
 	case "lease.release":
 		if !onlyKeys(data, "lease_id") || len(data) != 1 {
 			return invalid("invalid_request", false)
@@ -424,6 +577,66 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 			return invalid("invalid_lease_id", false)
 		}
 		state, result, code := s.store.Release(id)
+		return state, result, code, "", false
+	case "lease.renew":
+		if !hasOnlyRequiredOptional(data, []string{"lease_id", "duration_ns"}, []string{"requester_id"}) {
+			return invalid("invalid_request", false)
+		}
+		id, valid := jsonStringValue(data["lease_id"])
+		var duration int64
+		if !valid || !leaseIDPattern.MatchString(id) || !parseIntField(data["duration_ns"], &duration) || duration <= 0 {
+			return invalid("invalid_request", false)
+		}
+		var requester *string
+		if raw := data["requester_id"]; len(raw) != 0 {
+			value, ok := jsonStringValue(raw)
+			if !ok || !ValidRequesterID(value) {
+				return invalid("invalid_requester_id", false)
+			}
+			requester = &value
+		}
+		state, result, code := s.store.Renew(id, duration, requester)
+		return state, result, code, "", false
+	case "lease.evict":
+		if !hasOnlyRequiredOptional(data, []string{"lease_id", "requester_id"}, []string{"reason"}) {
+			return invalid("invalid_request", false)
+		}
+		id, valid := jsonStringValue(data["lease_id"])
+		requester, callerOK := requestCallerID(data)
+		if !valid || !leaseIDPattern.MatchString(id) || !callerOK {
+			return invalid("invalid_request", false)
+		}
+		reason := ""
+		if raw := data["reason"]; len(raw) != 0 {
+			var ok bool
+			reason, ok = jsonStringValue(raw)
+			if !ok || !validPrintableReason(reason) {
+				return invalid("invalid_request", false)
+			}
+		}
+		state, result, code := s.store.Evict(id, requester, reason)
+		return state, result, code, "", false
+	case "eviction.list":
+		if !onlyKeys(data, "lease_id", "limit") || len(data) > 2 {
+			return invalid("invalid_request", false)
+		}
+		leaseID := ""
+		if raw := data["lease_id"]; len(raw) != 0 {
+			var ok bool
+			leaseID, ok = jsonStringValue(raw)
+			if !ok || !leaseIDPattern.MatchString(leaseID) {
+				return invalid("invalid_request", false)
+			}
+		}
+		limit := int64(20)
+		if raw := data["limit"]; len(raw) != 0 && (!parseIntField(raw, &limit) || limit < 1 || limit > 100) {
+			return invalid("invalid_request", false)
+		}
+		result, code := s.store.EvictionList(leaseID, limit)
+		state := "ok"
+		if code != "" {
+			state = "error"
+		}
 		return state, result, code, "", false
 	case "service.status":
 		if len(data) != 0 {
@@ -493,6 +706,51 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		}
 		state, result, code := s.store.Cancel(requestID)
 		return state, result, code, responseID, false
+	case "rbac.grant", "rbac.revoke":
+		requesterID, validCaller := requestCallerID(data)
+		if !validCaller {
+			return invalid("invalid_requester_id", false)
+		}
+		if !onlyKeys(data, "subject", "role", "scope", "requester_id") || len(data) != 4 {
+			return invalid("invalid_request", false)
+		}
+		subject, okSub := jsonStringValue(data["subject"])
+		role, okRole := jsonStringValue(data["role"])
+		scope, okScope := jsonStringValue(data["scope"])
+		if !okSub || !okRole || !okScope || !pantheon.ValidateSubjectPattern(subject) || !pantheon.ValidateRole(pantheon.Role(role)) || !pantheon.ValidateScope(scope) {
+			return invalid("invalid_request", false)
+		}
+		if op == "rbac.grant" {
+			state, result, code := s.store.GrantRBAC(subject, role, scope, requesterID)
+			return state, result, code, "", false
+		}
+		state, result, code := s.store.RevokeRBAC(subject, role, scope, requesterID)
+		return state, result, code, "", false
+	case "rbac.list":
+		if !onlyKeys(data, "subject", "scope") || len(data) > 2 {
+			return invalid("invalid_request", false)
+		}
+		subject, scope := "", ""
+		if raw := data["subject"]; len(raw) != 0 {
+			var ok bool
+			subject, ok = jsonStringValue(raw)
+			if !ok || !pantheon.ValidateSubjectPattern(subject) {
+				return invalid("invalid_request", false)
+			}
+		}
+		if raw := data["scope"]; len(raw) != 0 {
+			var ok bool
+			scope, ok = jsonStringValue(raw)
+			if !ok || !pantheon.ValidateScope(scope) {
+				return invalid("invalid_request", false)
+			}
+		}
+		result, code := s.store.RBACList(subject, scope)
+		state := "ok"
+		if code != "" {
+			state = "error"
+		}
+		return state, result, code, "", false
 	case "lease.status":
 		return invalid("invalid_request", false)
 	default:
@@ -502,7 +760,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 
 func knownOperation(op string) bool {
 	switch op {
-	case "lease.acquire", "lease.wait", "lease.cancel", "lease.release", "lease.status", "resource.add", "resource.disable", "resource.enable", "resource.recover", "service.status", "queue.status", "audit.list":
+	case "lease.acquire", "lease.wait", "lease.cancel", "lease.release", "lease.renew", "lease.evict", "eviction.list", "lease.status", "resource.add", "resource.disable", "resource.enable", "resource.recover", "service.status", "queue.status", "audit.list", "pool.configure", "rbac.grant", "rbac.revoke", "rbac.list":
 		return true
 	default:
 		return false
@@ -519,7 +777,7 @@ func earlyResponseID(top map[string]json.RawMessage, op string) string {
 	case isKeyOperation(op):
 		rawID = top["request_id"]
 	case op == "lease.status":
-		if !onlyKeys(top, "version", "type", "op", "data") {
+		if !onlyKeys(top, "version", "type", "op", "data", "auth_token") {
 			return ""
 		}
 		messageType, validType := jsonStringValue(top["type"])

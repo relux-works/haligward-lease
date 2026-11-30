@@ -7,16 +7,20 @@ import (
 	"math"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 type AcquireInput struct {
-	RequestID     string
-	RequesterID   string
-	Tag           string
-	DurationNS    int64
-	WaitMode      string
-	WaitTimeoutNS *int64
+	RequestID                 string
+	RequesterID               string
+	Tag                       string
+	DurationNS                int64
+	WaitMode                  string
+	WaitTimeoutNS             *int64
+	NotifyWebhook             *string
+	NotifySanctuaryHolder     *string
+	NotifySanctuarySupervisor *string
+	NotifyCallback            *string
 }
 
 func (s *Store) withClockTransaction(fn func(*sqlite.Tx, Sample) error) error {
@@ -81,7 +85,11 @@ func (s *Store) Acquire(in AcquireInput) (string, map[string]any, string) {
 			if err != nil {
 				return err
 			}
-			if old.LegacyUnattributed || old.RequesterID == nil || *old.RequesterID != in.RequesterID || old.Tag != in.Tag || old.DurationNS != in.DurationNS || old.WaitMode != in.WaitMode || !equalIntPointer(old.WaitTimeout, in.WaitTimeoutNS) {
+			hooksMatch, err := leaseHooksMatch(tx, in.RequestID, in)
+			if err != nil {
+				return err
+			}
+			if old.LegacyUnattributed || old.RequesterID == nil || *old.RequesterID != in.RequesterID || old.Tag != in.Tag || old.DurationNS != in.DurationNS || old.WaitMode != in.WaitMode || !equalIntPointer(old.WaitTimeout, in.WaitTimeoutNS) || !hooksMatch {
 				state, code = "error", "request_id_conflict"
 				return nil
 			}
@@ -90,7 +98,7 @@ func (s *Store) Acquire(in AcquireInput) (string, map[string]any, string) {
 				state = "granted"
 			case "refused":
 				state, code = "error", stringValue(old.OutcomeCode)
-			case "released", "expired":
+			case "released", "expired", "evicted":
 				state, code = "error", stringValue(old.OutcomeCode)
 			case "queued":
 				state = "queued"
@@ -105,23 +113,19 @@ func (s *Store) Acquire(in AcquireInput) (string, map[string]any, string) {
 		}
 		var class *string
 		maxDuration := maxLeaseNS
+		maxWait := maxWaitNS
 		if len(pools) == 1 {
 			class = nullableString(pools[0], "class")
-			if class != nil {
-				if !ValidLeaseClass(*class) {
-					return sqlite.ErrStorage
-				}
-				policy, err := loadLeaseClassPolicy(tx, *class)
-				if err != nil {
-					return err
-				}
-				maxDuration = policy.maxLeaseNS
+			policy, err := effectivePoolPolicy(tx, in.Tag, class)
+			if err != nil {
+				return err
 			}
+			maxDuration, maxWait = policy.maxLeaseNS, policy.maxWaitNS
 		}
 		if in.DurationNS > maxDuration {
 			return s.refuse(tx, in, sample, "duration_exceeds_max", &state, &code, &data)
 		}
-		if in.WaitMode == "wait" && *in.WaitTimeoutNS > maxWaitNS {
+		if in.WaitMode == "wait" && *in.WaitTimeoutNS > maxWait {
 			return s.refuse(tx, in, sample, "wait_exceeds_max", &state, &code, &data)
 		}
 		if len(pools) == 0 {
@@ -137,11 +141,15 @@ func (s *Store) Acquire(in AcquireInput) (string, map[string]any, string) {
 				return err
 			}
 		}
+		canGrantPool, err := poolCanGrant(tx, in.Tag, class)
+		if err != nil {
+			return err
+		}
 		resources, err := tx.Query("SELECT id FROM resources WHERE tag=? AND state='available' ORDER BY id COLLATE BINARY LIMIT 1", in.Tag)
 		if err != nil {
 			return err
 		}
-		if len(resources) == 0 || !canGrantClass {
+		if len(resources) == 0 || !canGrantClass || !canGrantPool {
 			if len(resources) == 0 {
 				totalRows, err := tx.Query("SELECT COUNT(*) AS total,SUM(CASE WHEN state='disabled' THEN 1 ELSE 0 END) AS disabled FROM resources WHERE tag=?", in.Tag)
 				if err != nil || len(totalRows) != 1 {
@@ -165,6 +173,9 @@ func (s *Store) Acquire(in AcquireInput) (string, map[string]any, string) {
 		}
 		request := RequestRecord{RequestID: in.RequestID, RequesterID: stringPtr(in.RequesterID), Tag: in.Tag, Class: class, DurationNS: in.DurationNS, WaitMode: in.WaitMode, WaitTimeout: in.WaitTimeoutNS}
 		if err := grantRequest(tx, sample, request, resource, "lease.acquire", nil); err != nil {
+			return err
+		}
+		if err := saveLeaseHooks(tx, in, sample); err != nil {
 			return err
 		}
 		data, err = requestResult(tx, in.RequestID)
@@ -197,6 +208,9 @@ func (s *Store) refuse(tx *sqlite.Tx, in AcquireInput, sample Sample, refusal st
 		class = nullableSQLString(nullableString(pools[0], "class"))
 	}
 	if _, err := tx.Exec("INSERT INTO requests(request_id,requester_id,legacy_unattributed,tag,class,duration_ns,wait_mode,wait_timeout_ns,queue_sequence,class_queue_sequence,queued_at,wait_deadline_at,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns,state,outcome_code,created_at,updated_at) VALUES(?,?,0,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'refused',?,?,?)", in.RequestID, in.RequesterID, in.Tag, class, in.DurationNS, in.WaitMode, waitTimeout, refusal, at, at); err != nil {
+		return err
+	}
+	if err := saveLeaseHooks(tx, in, sample); err != nil {
 		return err
 	}
 	if err := insertAudit(tx, sample, "lease.acquire", &in.RequestID, &in.RequestID, refusal, nil, stringPtr("refused")); err != nil {
@@ -487,6 +501,18 @@ func (s *Store) QueueStatus(tag string) (map[string]any, string) {
 		if !validUUID(bootID) || bootID != sample.BootSessionID {
 			return errCorrupt
 		}
+		poolRows, err := tx.Query("SELECT class FROM pools WHERE tag=?", tag)
+		if err != nil {
+			return err
+		}
+		var class *string
+		if len(poolRows) == 1 {
+			class = nullableString(poolRows[0], "class")
+		}
+		policy, err := effectivePoolPolicy(tx, tag, class)
+		if err != nil {
+			return err
+		}
 		rows, err := tx.Query(`SELECT queue_sequence,queued_at,wait_timeout_ns,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns
 FROM requests WHERE tag=? AND state='queued'`, tag)
 		if err != nil {
@@ -501,7 +527,7 @@ FROM requests WHERE tag=? AND state='queued'`, tag)
 			queueBootID := nullableString(row, "queue_boot_session_id")
 			started := nullableInt(row, "queue_started_monotonic_ns")
 			deadline := nullableInt(row, "wait_deadline_monotonic_ns")
-			if sequence == nil || *sequence < 1 || queuedAt == nil || waitTimeout == nil || *waitTimeout <= 0 || *waitTimeout > maxWaitNS || queueBootID == nil || !validUUID(*queueBootID) || *queueBootID != bootID || started == nil || *started < 0 || *started > sample.MonotonicNS || deadline == nil || *deadline <= *started || *deadline-*started != *waitTimeout {
+			if sequence == nil || *sequence < 1 || queuedAt == nil || waitTimeout == nil || *waitTimeout <= 0 || *waitTimeout > policy.maxWaitNS || queueBootID == nil || !validUUID(*queueBootID) || *queueBootID != bootID || started == nil || *started < 0 || *started > sample.MonotonicNS || deadline == nil || *deadline <= *started || *deadline-*started != *waitTimeout {
 				return errCorrupt
 			}
 			parsedAt, err := time.Parse(dateLayout, *queuedAt)
@@ -535,6 +561,9 @@ func (s *Store) ClassQueueStatus(class string) (map[string]any, string) {
 	}
 	var data map[string]any
 	err := s.db.View(func(tx *sqlite.Tx) error {
+		if _, err := loadLeaseClassPolicy(tx, class); err != nil {
+			return err
+		}
 		settings, err := tx.Query("SELECT boot_session_id FROM settings WHERE singleton_id=1")
 		if err != nil || len(settings) != 1 {
 			return sqlite.ErrStorage
@@ -547,12 +576,7 @@ func (s *Store) ClassQueueStatus(class string) (map[string]any, string) {
 		if !validUUID(bootID) || bootID != sample.BootSessionID || sample.MonotonicNS < 0 {
 			return errCorrupt
 		}
-		policy, err := loadLeaseClassPolicy(tx, class)
-		if err != nil {
-			return err
-		}
-
-		activeRows, err := tx.Query(`SELECT l.holder_id,l.legacy_unattributed AS lease_legacy,l.state,l.granted_at,l.hard_end_at,l.duration_ns,l.boot_session_id,l.granted_monotonic_ns,l.hard_end_monotonic_ns,r.requester_id,r.legacy_unattributed AS request_legacy
+		activeRows, err := tx.Query(`SELECT l.holder_id,l.legacy_unattributed AS lease_legacy,l.state,l.granted_at,l.hard_end_at,l.duration_ns,l.boot_session_id,l.granted_monotonic_ns,l.hard_end_monotonic_ns,r.requester_id,r.legacy_unattributed AS request_legacy,r.tag
 FROM leases l JOIN requests r ON r.request_id=l.request_id
 WHERE r.class=? AND l.state='active'
 ORDER BY l.granted_at COLLATE BINARY,COALESCE(l.holder_id,'') COLLATE BINARY`, class)
@@ -561,6 +585,10 @@ ORDER BY l.granted_at COLLATE BINARY,COALESCE(l.holder_id,'') COLLATE BINARY`, c
 		}
 		active := make([]ClassActiveLease, 0, len(activeRows))
 		for _, row := range activeRows {
+			effective, err := effectivePoolPolicy(tx, rowString(row, "tag"), stringPtr(class))
+			if err != nil {
+				return err
+			}
 			holderID := nullableString(row, "holder_id")
 			requesterID := nullableString(row, "requester_id")
 			legacyLease := rowInt(row, "lease_legacy") == 1
@@ -570,13 +598,13 @@ ORDER BY l.granted_at COLLATE BINARY,COALESCE(l.holder_id,'') COLLATE BINARY`, c
 			grantedMono := rowInt(row, "granted_monotonic_ns")
 			hardEndMono := rowInt(row, "hard_end_monotonic_ns")
 			duration := rowInt(row, "duration_ns")
-			if rowString(row, "state") != "active" || legacyLease != legacyRequest || !sameStringPointer(holderID, requesterID) || !validStatusIdentity(holderID, legacyLease) || !validStatusTimestamp(grantedAt) || !validStatusTimestamp(hardEndAt) || !timeMustBeAfter(hardEndAt, grantedAt) || duration <= 0 || duration > policy.maxLeaseNS || rowString(row, "boot_session_id") != bootID || grantedMono < 0 || hardEndMono <= grantedMono || hardEndMono-grantedMono != duration {
+			if rowString(row, "state") != "active" || legacyLease != legacyRequest || !sameStringPointer(holderID, requesterID) || !validStatusIdentity(holderID, legacyLease) || !validStatusTimestamp(grantedAt) || !validStatusTimestamp(hardEndAt) || !timeMustBeAfter(hardEndAt, grantedAt) || duration <= 0 || duration > effective.maxTotalLeaseNS || rowString(row, "boot_session_id") != bootID || grantedMono < 0 || hardEndMono <= grantedMono || hardEndMono-grantedMono != duration {
 				return errCorrupt
 			}
 			active = append(active, ClassActiveLease{HolderID: holderID, State: "active", GrantedAt: grantedAt, HardEndAt: hardEndAt})
 		}
 
-		queuedRows, err := tx.Query(`SELECT requester_id,legacy_unattributed,class_queue_sequence,queue_sequence,queued_at,wait_timeout_ns,wait_deadline_at,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns
+		queuedRows, err := tx.Query(`SELECT requester_id,legacy_unattributed,class_queue_sequence,queue_sequence,queued_at,wait_timeout_ns,wait_deadline_at,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns,tag
 FROM requests WHERE class=? AND state='queued'
 ORDER BY class_queue_sequence,request_id COLLATE BINARY`, class)
 		if err != nil {
@@ -595,7 +623,11 @@ ORDER BY class_queue_sequence,request_id COLLATE BINARY`, class)
 			queueBootID := nullableString(row, "queue_boot_session_id")
 			started := nullableInt(row, "queue_started_monotonic_ns")
 			deadline := nullableInt(row, "wait_deadline_monotonic_ns")
-			if classSequence == nil || *classSequence < 1 || sequence == nil || *sequence < 1 || queuedAt == nil || !validStatusTimestamp(*queuedAt) || waitTimeout == nil || *waitTimeout <= 0 || *waitTimeout > maxWaitNS || waitDeadlineAt == nil || !validStatusTimestamp(*waitDeadlineAt) || queueBootID == nil || !validUUID(*queueBootID) || *queueBootID != bootID || started == nil || *started < 0 || *started > sample.MonotonicNS || deadline == nil || *deadline <= *started || *deadline-*started != *waitTimeout || !validStatusIdentity(requesterID, legacy) {
+			effective, err := effectivePoolPolicy(tx, rowString(row, "tag"), stringPtr(class))
+			if err != nil {
+				return err
+			}
+			if classSequence == nil || *classSequence < 1 || sequence == nil || *sequence < 1 || queuedAt == nil || !validStatusTimestamp(*queuedAt) || waitTimeout == nil || *waitTimeout <= 0 || *waitTimeout > effective.maxWaitNS || waitDeadlineAt == nil || !validStatusTimestamp(*waitDeadlineAt) || queueBootID == nil || !validUUID(*queueBootID) || *queueBootID != bootID || started == nil || *started < 0 || *started > sample.MonotonicNS || deadline == nil || *deadline <= *started || *deadline-*started != *waitTimeout || !validStatusIdentity(requesterID, legacy) {
 				return errCorrupt
 			}
 			if *deadline <= sample.MonotonicNS {
@@ -671,7 +703,7 @@ func (s *Store) ServiceStatus() (map[string]any, string) {
 			}
 			poolStatus = append(poolStatus, PoolStatus{Tag: rowString(pool, "tag"), Mode: rowString(pool, "mode"), Resources: items})
 		}
-		countRows, err := tx.Query("SELECT SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN state IN ('released','expired','cancelled','timed_out','refused') THEN 1 ELSE 0 END) AS terminal FROM requests")
+		countRows, err := tx.Query("SELECT SUM(CASE WHEN state='queued' THEN 1 ELSE 0 END) AS queued,SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN state IN ('released','expired','evicted','cancelled','timed_out','refused') THEN 1 ELSE 0 END) AS terminal FROM requests")
 		if err != nil || len(countRows) != 1 {
 			return sqlite.ErrStorage
 		}
@@ -730,6 +762,9 @@ func (s *Store) applyDue(tx *sqlite.Tx, sample Sample, operation string, events 
 				cause = "boot_change"
 			}
 			if err := endLease(tx, sample, lease, resource, "expired", operation, cause); err != nil {
+				return err
+			}
+			if err := enqueueEvictionDeliveries(tx, sample, lease, "expiry", ""); err != nil {
 				return err
 			}
 		}
@@ -823,6 +858,8 @@ func endLease(tx *sqlite.Tx, sample Sample, lease LeaseRecord, resource Resource
 	resultCode := "lease_released"
 	if terminal == "expired" {
 		requestState, resultCode = "expired", "lease_expired"
+	} else if terminal == "evicted" {
+		requestState, resultCode = "evicted", "lease_evicted"
 	}
 	if _, err := tx.Exec("UPDATE leases SET state=?,ended_at=?,ended_resource_state=?,ended_fencing_token=? WHERE id=? AND state='active'", terminal, at, resourceState, lease.FencingToken, lease.ID); err != nil {
 		return err
@@ -1000,6 +1037,32 @@ func equalIntPointer(a, b *int64) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
+}
+
+func hasLeaseHooks(in AcquireInput) bool {
+	return in.NotifyWebhook != nil || in.NotifySanctuaryHolder != nil || in.NotifySanctuarySupervisor != nil || in.NotifyCallback != nil
+}
+
+func saveLeaseHooks(tx *sqlite.Tx, in AcquireInput, sample Sample) error {
+	if !hasLeaseHooks(in) {
+		return nil
+	}
+	_, err := tx.Exec(`INSERT INTO lease_hooks(request_id,webhook_url,sanctuary_holder,sanctuary_supervisor,callback_name,created_at) VALUES(?,?,?,?,?,?)`, in.RequestID, nullableSQLString(in.NotifyWebhook), nullableSQLString(in.NotifySanctuaryHolder), nullableSQLString(in.NotifySanctuarySupervisor), nullableSQLString(in.NotifyCallback), timestamp(sample.Wall))
+	return err
+}
+
+func leaseHooksMatch(tx *sqlite.Tx, requestID string, in AcquireInput) (bool, error) {
+	rows, err := tx.Query("SELECT webhook_url,sanctuary_holder,sanctuary_supervisor,callback_name FROM lease_hooks WHERE request_id=?", requestID)
+	if err != nil {
+		return false, err
+	}
+	if len(rows) == 0 {
+		return !hasLeaseHooks(in), nil
+	}
+	if len(rows) != 1 {
+		return false, sqlite.ErrStorage
+	}
+	return sameStringPointer(nullableString(rows[0], "webhook_url"), in.NotifyWebhook) && sameStringPointer(nullableString(rows[0], "sanctuary_holder"), in.NotifySanctuaryHolder) && sameStringPointer(nullableString(rows[0], "sanctuary_supervisor"), in.NotifySanctuarySupervisor) && sameStringPointer(nullableString(rows[0], "callback_name"), in.NotifyCallback), nil
 }
 
 func newID() (string, error) {

@@ -1,5 +1,7 @@
 package lease
 
+import "strings"
+
 const settingsV2SQL = `CREATE TABLE settings (
   singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
   schema_version INTEGER NOT NULL CHECK(schema_version=2),
@@ -96,7 +98,7 @@ CREATE TABLE audit (
 PRAGMA user_version=2;
 `
 
-const schemaSQL = `
+const schemaV3SQL = `
 CREATE TABLE settings (
   singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
   schema_version INTEGER NOT NULL CHECK(schema_version=3),
@@ -206,3 +208,66 @@ CREATE TABLE audit (
 );
 PRAGMA user_version=3;
 `
+
+// schemaV4SQL preserves the canonical v3 definition above and applies only the
+// state and audit extensions required by v4 before adding its four tables.
+var schemaV4SQL = buildSchemaV4SQL()
+
+func buildSchemaV4SQL() string {
+	schema := strings.NewReplacer(
+		"schema_version INTEGER NOT NULL CHECK(schema_version=3)", "schema_version INTEGER NOT NULL CHECK(schema_version=4)",
+		"('queued','leased','released','expired','cancelled','timed_out','refused')", "('queued','leased','released','expired','evicted','cancelled','timed_out','refused')",
+		"state TEXT NOT NULL CHECK(state IN ('active','released','expired'))", "state TEXT NOT NULL CHECK(state IN ('active','released','expired','evicted'))",
+		"CHECK((state='active' AND ended_at IS NULL AND ended_resource_state IS NULL AND ended_fencing_token IS NULL) OR (state IN ('released','expired') AND ended_at IS NOT NULL AND ended_resource_state IS NOT NULL AND ended_fencing_token IS NOT NULL))", "CHECK((state='active' AND ended_at IS NULL AND ended_resource_state IS NULL AND ended_fencing_token IS NULL) OR (state IN ('released','expired','evicted') AND ended_at IS NOT NULL AND ended_resource_state IS NOT NULL AND ended_fencing_token IS NOT NULL))",
+		"actor_component TEXT CHECK(actor_component IS NULL OR actor_component='scheduler')", "actor_component TEXT CHECK(actor_component IS NULL OR actor_component IN ('scheduler','evictor'))",
+		"('grant','promotion','expiry','timeout','exhaustion','boot_change')", "('grant','promotion','expiry','timeout','exhaustion','boot_change','eviction')",
+		"('request','lease','resource')", "('request','lease','resource','pool','rbac')",
+		"actor_kind='system' AND actor_component='scheduler'", "actor_kind='system' AND actor_component IN ('scheduler','evictor')",
+		"PRAGMA user_version=3;", "PRAGMA user_version=4;",
+	).Replace(schemaV3SQL)
+	return schema + `
+CREATE TABLE pool_policies (
+  tag TEXT PRIMARY KEY COLLATE BINARY REFERENCES pools(tag),
+  max_lease_ns INTEGER NOT NULL CHECK(max_lease_ns>0),
+  max_total_lease_ns INTEGER NOT NULL CHECK(max_total_lease_ns>=max_lease_ns),
+  max_wait_ns INTEGER NOT NULL CHECK(max_wait_ns>0),
+  priority INTEGER NOT NULL CHECK(priority>=0),
+  max_active INTEGER CHECK(max_active IS NULL OR max_active>=1),
+  default_webhook_url TEXT,
+  default_sanctuary_supervisor TEXT,
+  default_callback_name TEXT,
+  updated_by TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE lease_hooks (
+  request_id TEXT PRIMARY KEY COLLATE BINARY REFERENCES requests(request_id),
+  webhook_url TEXT,
+  sanctuary_holder TEXT,
+  sanctuary_supervisor TEXT,
+  callback_name TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE eviction_deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  lease_id TEXT NOT NULL REFERENCES leases(id),
+  request_id TEXT NOT NULL REFERENCES requests(request_id),
+  trigger TEXT NOT NULL CHECK(trigger IN ('expiry','eviction')),
+  channel TEXT NOT NULL CHECK(channel IN ('webhook','sanctuary_holder','sanctuary_supervisor','callback')),
+  target TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','delivered','failed')),
+  attempts INTEGER NOT NULL CHECK(attempts>=0),
+  last_error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX eviction_deliveries_lease_id ON eviction_deliveries(lease_id);
+CREATE TABLE rbac_grants (
+  subject TEXT NOT NULL COLLATE BINARY,
+  role TEXT NOT NULL CHECK(role IN ('admin','consumer','watcher')),
+  scope TEXT NOT NULL COLLATE BINARY,
+  granted_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (subject, role, scope)
+);
+`
+}

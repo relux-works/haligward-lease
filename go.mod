@@ -1,3 +1,3 @@
-module github.com/relux-works/swarma-lease
+module github.com/relux-works/archon-lease
 
-go 1.25.14
+go 1.25.5

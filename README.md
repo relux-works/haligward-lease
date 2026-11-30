@@ -1,49 +1,117 @@
-# Swarma Lease
+# Archon Lease
 
-Swarma Lease is a local service for registering shared resources and granting one resource per lease. Each resource has a stable ID and a tag that places it in a pool. Requests have a bounded duration; unclassified pools use per-tag FIFO, while Go tests and JVM builds use class-wide FIFO with build-before-Go priority. See the [MVP contract](docs/contract.md) for the state model, refusal behavior, defaults, and implementation slices.
+Archon Lease (`archon-lease`) is a durable lease service for shared resources. It grants one resource per lease, supports FIFO wait queues, enforces monotonic hard deadlines and fencing tokens, and records caller and scheduler actions in an append-only audit log. Pools can set their own lease, wait, priority, and concurrency limits. Active leases can be renewed or force-evicted, with asynchronous webhook, Sanctuary, and allowlisted callback notifications.
 
-## Status
+The local service uses a permission-checked Unix socket. An optional HTTP/JSON listener exposes the same dispatcher for cross-machine clients and supports TLS and mutual TLS. SQLite is the source of truth. The schema migrates transactionally from versions 1, 2, and 3 to version 4; unknown future versions fail closed.
 
-The service includes manual-pool leasing, FIFO waits up to four hours, class-wide Go and JVM build limits, build-before-Go queue priority, lease hard ends, same-boot and reboot recovery, the local-socket protocol, tag and class queue status, service status, and history. Lease requests and resource mutations require an opaque caller ID. Audit rows identify direct caller actions separately from scheduler transitions; scheduler rows inherit caller and request IDs when a v3 request caused them, and pre-v3-derived rows stay explicitly unattributed. Existing databases migrate transactionally from schema versions 1 and 2 to version 3 at startup. Command execution follows in a later slice.
+## Build, verify, and run
 
-## Tools and commands
+The repository requires Go 1.25.5 or newer and CGO with the system SQLite library available.
 
-Contributor entry points:
+```sh
+gofmt -w cmd internal
+go vet ./...
+CGO_ENABLED=1 go test -race -count=1 ./...
+go build -o .temp/bin/archon-lease ./cmd/archon-lease
+```
 
-| Tool or entry point | Use | Command | Output |
-| --- | --- | --- | --- |
-| Go toolchain and system SQLite library | Format, vet, race-test, and build the CGO-backed service | `gofmt -w cmd/swarma-lease/*.go internal/cli/*.go internal/lease/*.go internal/sqlite/*.go`<br>`go vet ./...`<br>`go test -race -count=1 ./...`<br>`mkdir -p .temp/bin`<br>`go build -o .temp/bin/swarma-lease ./cmd/swarma-lease` | Validation output is written to the terminal; the executable is `.temp/bin/swarma-lease`. The SQLite library and headers must be available from the platform toolchain. |
-| GitHub Actions | Check pull requests and pushes to `main` on Ubuntu and macOS | Runs from `.github/workflows/ci.yml`; the hosted job checks formatting, runs `go vet ./...`, and runs `go test -race -count=1 ./...`. | Hosted job results stay in the GitHub Actions run; the workflow uses GitHub-hosted runners. |
-| Swarma Lease CLI | Start the service, generate its per-user LaunchAgent plist, and manage resources and leases | `.temp/bin/swarma-lease serve`<br>`.temp/bin/swarma-lease launch-agent`<br>`.temp/bin/swarma-lease resource add --tag qa.pool --id qa-01 --mode manual --requester-id example-caller --json`<br>`.temp/bin/swarma-lease resource add --tag mac.jvm-build --id jvm-build-01 --mode manual --class jvm-build --requester-id example-caller --json`<br>`.temp/bin/swarma-lease resource disable --id qa-01 --requester-id example-caller --json`<br>`.temp/bin/swarma-lease resource enable --id qa-01 --requester-id example-caller --json`<br>`.temp/bin/swarma-lease resource recover --id qa-01 --confirm-stopped --requester-id example-caller --json`<br>`.temp/bin/swarma-lease lease request --tag qa.pool --duration 20m --no-wait --requester-id example-caller --json`<br>`.temp/bin/swarma-lease lease request --tag qa.pool --duration 20m --wait --wait-timeout 4h --request-id req-01 --requester-id example-caller --json`<br>`.temp/bin/swarma-lease lease wait --request-id req-01 --json`<br>`.temp/bin/swarma-lease lease cancel --request-id req-01 --json`<br>`.temp/bin/swarma-lease lease release --id <lease-id> --json`<br>`.temp/bin/swarma-lease queue status --tag qa.pool --json`<br>`.temp/bin/swarma-lease queue status --class go-test --json` | Management commands return one JSON object on stdout. `launch-agent` emits a per-user XML plist to stdout. Tag status reports only the tag, queue count, and oldest qualifying queue timestamp. Class status adds the active lease and queued requester rows without internal IDs or payloads. Blocking commands print only the final result. Service state remains under `~/.swarma-lease/`. |
-| macOS shell tools (`install`, `plutil`, and `launchctl`) | Install the stable binary, validate the generated plist, and manage the per-user LaunchAgent | `mkdir -p "$HOME/Library/Application Support/swarma-lease/bin" "$HOME/Library/LaunchAgents"`<br>`install -m 0755 .temp/bin/swarma-lease "$HOME/Library/Application Support/swarma-lease/bin/swarma-lease"`<br>`.temp/bin/swarma-lease launch-agent > "$HOME/Library/LaunchAgents/works.relux.swarma-lease.plist"`<br>`plutil -lint "$HOME/Library/LaunchAgents/works.relux.swarma-lease.plist"`<br>`launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/works.relux.swarma-lease.plist"`<br>`launchctl print "gui/$(id -u)/works.relux.swarma-lease"`<br>`launchctl bootout "gui/$(id -u)/works.relux.swarma-lease"` | The binary is installed under the account's Application Support directory, the rendered plist is stored under `~/Library/LaunchAgents/`, and `plutil` reports syntax validity. `launchctl` acts on the exact per-user service. |
-| SQLite database | Persist single-host lease state | Managed by the Go service; no standalone command is required. | `~/.swarma-lease/leases.sqlite`, its WAL files, `service.lock`, and `service.sock`. SQLite is the only source of truth. |
+Start the local Unix-socket service:
 
-Build artifacts are kept under the ignored `.temp/` directory; runtime state stays under the effective user's system-account home. The service checks every state-directory and custom socket-parent component without following symlinks. On macOS, custom paths rooted under system symlinks such as `/tmp` or `/var` are refused; the default account-home path is resolved from the system account record. Socket paths that exceed the platform Unix-domain address capacity are refused before state creation with `socket_path_too_long`. The command adapter remains out of scope for this slice.
+```sh
+.temp/bin/archon-lease serve
+```
+
+The service stores state under `~/.archon-lease/`. When that directory does not exist but `~/.swarma-lease/` does, it uses the existing legacy directory. The account home is resolved from the system account record. The socket is `service.sock` inside the selected state directory.
+
+## CLI
+
+Management commands print one JSON response to stdout. Use `--json` on commands that take flags.
+
+```sh
+.temp/bin/archon-lease resource add --tag qa.pool --id qa-01 --mode manual --requester-id example-caller --json
+.temp/bin/archon-lease lease request --tag qa.pool --duration 20m --no-wait --requester-id example-caller --json
+.temp/bin/archon-lease lease request --tag qa.pool --duration 20m --wait --wait-timeout 4h --requester-id example-caller --json
+.temp/bin/archon-lease lease renew --id <lease-id> --duration 10m --requester-id example-caller --json
+.temp/bin/archon-lease lease evict --id <lease-id> --requester-id administrator --reason preemption --json
+.temp/bin/archon-lease pool configure --tag qa.pool --requester-id administrator --max-lease 30m --max-total-lease 2h --max-wait 4h --priority 1 --max-active 2 --json
+.temp/bin/archon-lease eviction list --limit 20 --json
+.temp/bin/archon-lease queue status --tag qa.pool --json
+.temp/bin/archon-lease service status --json
+.temp/bin/archon-lease history --limit 20 --json
+```
+
+Use `--url https://lease.example:8443` and optional `--token <token>` to select HTTP transport. The environment variables `ARCHON_LEASE_URL` and `ARCHON_LEASE_TOKEN` provide defaults. `lease request` accepts `--notify-webhook`, `--notify-sanctuary-holder`, `--notify-sanctuary-supervisor`, and `--notify-callback` to configure active-lease notifications.
+
+`serve` accepts `--listen`, `--state-dir`, `--socket`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--webhook-secret-file`, `--sanctuary-bin`, repeatable `--callback name=/absolute/path`, `--hmac-secret-file`, repeatable `--ed25519-pub [kid=]/path/pub.pem`, repeatable `--issuer`, `--rbac-enforce`, and repeatable `--bootstrap-admin <subject>` (also `ARCHON_LEASE_BOOTSTRAP_ADMIN`). With no flags, it remains a local Unix-socket service.
+
+## Pantheon Identity Binding & Per-Identity RBAC
+
+Cross-machine HTTP endpoints (except `GET /healthz`) fail closed (`401 unauthenticated`) unless authenticated with a signed Pantheon Identity Envelope (`Authorization: Bearer <token>`, RFC 7515/7519 compact JWS with `typ: "pantheon+jwt"`, supporting `EdDSA` Ed25519 key rotation via `kid` and `HS256` HMAC-SHA256 behind the pluggable `pantheon.IdentityVerifier` interface ready for unified Pantheon SSO). Unix sockets support local same-UID compatibility by default, and enforce Pantheon tokens when `--rbac-enforce` is passed or when `auth_token` is supplied.
+
+Three RBAC roles are enforced globally (`*`) or per resource scope (`tag:<tag>`, `prefix:<prefix>`, or role-profile subject matchers `role:<profile>`):
+
+- **`admin`** (e.g. `sysadmin-lead`): register/configure/disable/enable/recover resource pools, manage RBAC grants (`rbac grant|revoke|list`), force-evict stuck leases (`lease evict`), and release/cancel/renew across holders.
+- **`consumer`** (agents & human developers): request, wait, heartbeat/renew, cancel, and release own leases (ownership isolated per verified `sub`).
+- **`watcher`** (read-only observers): inspect `service status`, `queue status`, `lease status`, `history`, and `eviction list`; denied (`403 forbidden`, CLI exit `6`) on all mutations.
+
+```sh
+archon-lease token keygen --priv-out /etc/archon-lease/pantheon.key.pem --pub-out /etc/archon-lease/pantheon.pub.pem --json
+archon-lease token issue --sub sysadmin-lead --kind agent --role-profile ap-role-sysadmin --execution sysadmin-lead --supervisor cto --kid k1 --ed25519-key /etc/archon-lease/pantheon.key.pem --ttl 12h --json
+archon-lease token verify --token "$ARCHON_LEASE_TOKEN" --ed25519-pub k1=/etc/archon-lease/pantheon.pub.pem --json
+archon-lease rbac grant --subject build-runner-agent --role consumer --scope prefix:build-host. --url https://lease.example:8443 --token "$ADMIN_TOKEN" --json
+archon-lease rbac grant --subject archon-pulse --role watcher --scope '*' --url https://lease.example:8443 --token "$ADMIN_TOKEN" --json
+archon-lease rbac list --url https://lease.example:8443 --token "$ADMIN_TOKEN" --json
+```
+
+For example, enable HTTPS with mutual TLS, Pantheon Ed25519 verification, bootstrap admin, and a callback allowlist:
+
+```sh
+.temp/bin/archon-lease serve \
+  --listen 127.0.0.1:8443 \
+  --tls-cert /etc/archon-lease/server.crt \
+  --tls-key /etc/archon-lease/server.key \
+  --tls-client-ca /etc/archon-lease/clients.pem \
+  --ed25519-pub k1=/etc/archon-lease/pantheon.pub.pem \
+  --bootstrap-admin sysadmin-lead \
+  --rbac-enforce \
+  --callback cleanup=/usr/local/bin/cleanup-hook
+```
+
+## HTTP API
+
+`GET /healthz` returns service health. `POST /v1/rpc` accepts the same version 1 JSON request envelope as the Unix socket. The REST routes include `/v1/status`, `/v1/queues`, `/v1/audit`, `/v1/evictions`, `/v1/leases/acquire`, lease renew/release/evict/status, request wait/cancel/status, resource add/enable/disable/recover, and pool policy configuration. Queued HTTP requests wait for a terminal result; disconnecting the client leaves the durable queued request intact.
+
+Webhook notices are JSON POSTs signed with HMAC-SHA256 when a webhook secret file is configured. Sanctuary notifications run through the configured executable without a shell. Callback commands are selected only from the server's absolute-path allowlist.
 
 ## macOS LaunchAgent
 
-The generator writes a plist for the current effective user's system-account home, with an absolute executable path under `~/Library/Application Support/swarma-lease/bin/`. Install the built binary there, then render and validate the plist:
+The LaunchAgent label is `works.relux.archon-lease`. Install the new binary at `~/Library/Application Support/archon-lease/bin/archon-lease`, then write the generated plist to `~/Library/LaunchAgents/works.relux.archon-lease.plist`:
 
 ```sh
-mkdir -p "$HOME/Library/Application Support/swarma-lease/bin" "$HOME/Library/LaunchAgents"
-install -m 0755 .temp/bin/swarma-lease "$HOME/Library/Application Support/swarma-lease/bin/swarma-lease"
-.temp/bin/swarma-lease launch-agent > "$HOME/Library/LaunchAgents/works.relux.swarma-lease.plist"
-plutil -lint "$HOME/Library/LaunchAgents/works.relux.swarma-lease.plist"
+mkdir -p "$HOME/Library/Application Support/archon-lease/bin" "$HOME/Library/LaunchAgents"
+install -m 0755 .temp/bin/archon-lease "$HOME/Library/Application Support/archon-lease/bin/archon-lease"
+.temp/bin/archon-lease launch-agent > "$HOME/Library/LaunchAgents/works.relux.archon-lease.plist"
+plutil -lint "$HOME/Library/LaunchAgents/works.relux.archon-lease.plist"
 ```
 
-To include the isolated startup/crash-restart check in the race suite on macOS, run:
+The old `cmd/swarma-lease` executable remains as a compatibility entry point. Both binaries use the same service state and protocol.
 
-```sh
-SWARMA_LEASE_LAUNCHD_TEST=1 \
-SWARMA_LEASE_LAUNCHD_TEST_DOMAIN="user/$(id -u)" \
-go test -race -count=1 ./...
-```
+## Tools and outputs
 
-The fixture uses a unique label and temporary state in `user/<current UID>`; it refuses the GUI domain and foreign-user domains. The test loads the service, crashes it, checks restart, and unloads that exact fixture label.
+| Tool or entry point | Use | Exact commands / entry point | Output |
+| --- | --- | --- | --- |
+| Go toolchain and CGO SQLite library | Format, vet, test, and build | `gofmt -w cmd internal`; `go vet ./...`; `CGO_ENABLED=1 go test -race -count=1 ./...`; `go build -o .temp/bin/archon-lease ./cmd/archon-lease` | Diagnostics go to the terminal; the binary is `.temp/bin/archon-lease`; scratch artifacts belong in ignored `.temp/`. |
+| Archon Lease CLI | Run the service and manage resources, leases, policies, queues, and delivery records | `.temp/bin/archon-lease serve`; command examples above | JSON responses go to stdout; service logs go to stderr; persistent state is in the selected state directory. |
+| HTTP/JSON API | Use the service from another machine or application | Configure with `serve --listen`; call `/healthz`, `/v1/rpc`, or the REST routes above | JSON responses are returned over HTTP; TLS keys and webhook secrets are read from configured files. |
+| SQLite | Persist lease state, pool policies, hooks, delivery attempts, RBAC grant records, and audit history | Managed by the service; database path is `<state-dir>/leases.sqlite` | SQLite database and its lock/socket files stay in the state directory. |
+| macOS `install`, `plutil`, and `launchctl` | Install, validate, and manage the per-user LaunchAgent | Commands in the LaunchAgent section | Binary under Application Support; plist under `~/Library/LaunchAgents/`; `plutil` reports plist validity. |
+| GitHub Actions | Check pushes and pull requests | `.github/workflows/ci.yml` | Hosted formatting, vet, and race-test results stay in the workflow run. |
 
-The agent starts `serve` at load and keeps it alive. It uses the service's existing `~/.swarma-lease/` state directory; it does not create a second database. Do not load it while another service process is using that directory. Keep the current service and its operating procedure in place until cutover authorization is explicitly announced, then use the existing procedure to stop the old process before loading the agent.
+## State and durability
 
-Schema v3 is not readable by a pre-v3 binary. To return to a pre-v3 release after migration, stop the service and restore the complete state-directory backup captured before the migration, then use the matching older binary and service procedure. To roll back between v3-capable releases, use a binary that supports schema v3 and preserve a backup of the current state directory.
+The service checks state-directory and custom socket-parent components without following symlinks. Socket paths that exceed the platform limit are rejected before state creation. Lease deadlines use a boot-scoped monotonic clock; wall timestamps are descriptive. Fencing tokens increase on each grant and resources at the signed integer limit are disabled. Audit entries keep the existing 17-field JSON allowlist.
+
+Schema v4 adds pool policies, per-request notification hooks, delivery records, and the `rbac_grants` integration table. The older `swarma-lease` state directory is used only as the compatibility fallback described above.
 
 ## License
 

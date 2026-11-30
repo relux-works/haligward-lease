@@ -2,7 +2,10 @@ package lease
 
 import (
 	"encoding/json"
+	"net/http"
 	"time"
+
+	"github.com/relux-works/archon-lease/internal/pantheon"
 )
 
 const (
@@ -10,7 +13,8 @@ const (
 	maxWaitNS         = int64(4 * time.Hour)
 	schemaV1Version   = int64(1)
 	schemaV2Version   = int64(2)
-	schemaVersion     = int64(3)
+	schemaV3Version   = int64(3)
+	schemaVersion     = int64(4)
 	schemaV1MaxWaitNS = int64(30 * time.Minute)
 	dateLayout        = "2006-01-02T15:04:05.000000000Z"
 )
@@ -31,9 +35,36 @@ func mappedLeaseClass(tag string) *string {
 }
 
 type Config struct {
-	StateDir   string
-	SocketPath string
-	Clock      Clock
+	StateDir          string
+	SocketPath        string
+	Clock             Clock
+	HTTPListenAddr    string
+	TLSCertFile       string
+	TLSKeyFile        string
+	TLSClientCAFile   string
+	WebhookSecret     []byte
+	SanctuaryBin      string
+	SanctuaryNotifier SanctuaryNotifier
+	Callbacks         map[string][]string
+	HookTimeout       time.Duration
+	HTTPClient        *http.Client
+	IdentityVerifier  pantheon.IdentityVerifier
+	RBACEnforce       bool
+	BootstrapAdmins   []string
+}
+
+type PoolPolicyRecord struct {
+	Tag                        string  `json:"tag"`
+	MaxLeaseNS                 int64   `json:"max_lease_ns"`
+	MaxTotalLeaseNS            int64   `json:"max_total_lease_ns"`
+	MaxWaitNS                  int64   `json:"max_wait_ns"`
+	Priority                   int64   `json:"priority"`
+	MaxActive                  *int64  `json:"max_active"`
+	DefaultWebhookURL          *string `json:"default_webhook_url"`
+	DefaultSanctuarySupervisor *string `json:"default_sanctuary_supervisor"`
+	DefaultCallbackName        *string `json:"default_callback_name"`
+	UpdatedBy                  string  `json:"updated_by"`
+	UpdatedAt                  string  `json:"updated_at"`
 }
 
 type Response struct {

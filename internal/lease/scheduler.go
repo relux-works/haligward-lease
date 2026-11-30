@@ -4,7 +4,7 @@ import (
 	"math"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 type leaseClassPolicy struct {
@@ -51,6 +51,21 @@ func classCanGrant(tx *sqlite.Tx, class string) (bool, error) {
 	return !blocked, nil
 }
 
+func poolCanGrant(tx *sqlite.Tx, tag string, class *string) (bool, error) {
+	policy, err := effectivePoolPolicy(tx, tag, class)
+	if err != nil {
+		return false, err
+	}
+	if policy.maxActive == nil {
+		return true, nil
+	}
+	rows, err := tx.Query("SELECT COUNT(*) AS n FROM leases l JOIN resources r ON r.id=l.resource_id WHERE r.tag=? AND l.state='active'", tag)
+	if err != nil || len(rows) != 1 {
+		return false, sqlite.ErrStorage
+	}
+	return rowInt(rows[0], "n") < *policy.maxActive, nil
+}
+
 func hasClassQueue(tx *sqlite.Tx, class string) (bool, error) {
 	rows, err := tx.Query("SELECT request_id FROM requests WHERE class=? AND state='queued' LIMIT 1", class)
 	if err != nil {
@@ -70,13 +85,24 @@ func (s *Store) scheduleTx(tx *sqlite.Tx, sample Sample, operation string, event
 }
 
 func (s *Store) scheduleQueued(tx *sqlite.Tx, sample Sample, events *[]TerminalEvent) error {
-	tags, err := tx.Query("SELECT DISTINCT r.tag FROM requests r JOIN pools p ON p.tag=r.tag WHERE r.state='queued' AND p.class IS NULL ORDER BY r.tag COLLATE BINARY")
+	tags, err := tx.Query("SELECT DISTINCT r.tag,COALESCE(pp.priority,0) AS priority FROM requests r JOIN pools p ON p.tag=r.tag LEFT JOIN pool_policies pp ON pp.tag=r.tag WHERE r.state='queued' AND p.class IS NULL ORDER BY priority DESC,r.tag COLLATE BINARY")
 	if err != nil {
 		return err
 	}
 	for _, tagRow := range tags {
 		tag := rowString(tagRow, "tag")
 		for {
+			pool, err := tx.Query("SELECT class FROM pools WHERE tag=?", tag)
+			if err != nil || len(pool) != 1 {
+				return sqlite.ErrStorage
+			}
+			canGrant, err := poolCanGrant(tx, tag, nullableString(pool[0], "class"))
+			if err != nil {
+				return err
+			}
+			if !canGrant {
+				break
+			}
 			requests, err := tx.Query("SELECT request_id FROM requests WHERE tag=? AND state='queued' ORDER BY queue_sequence LIMIT 1", tag)
 			if err != nil {
 				return err
@@ -141,6 +167,17 @@ func (s *Store) scheduleQueued(tx *sqlite.Tx, sample Sample, events *[]TerminalE
 				return err
 			}
 			if len(requests) == 0 {
+				break
+			}
+			poolRows, err := tx.Query("SELECT class FROM pools WHERE tag=?", rowString(requests[0], "tag"))
+			if err != nil || len(poolRows) != 1 {
+				return sqlite.ErrStorage
+			}
+			canGrantPool, err := poolCanGrant(tx, rowString(requests[0], "tag"), nullableString(poolRows[0], "class"))
+			if err != nil {
+				return err
+			}
+			if !canGrantPool {
 				break
 			}
 			classSequence := nullableInt(requests[0], "class_queue_sequence")
@@ -259,7 +296,7 @@ func (s *Store) Wait(requestID string) (string, map[string]any, string) {
 			state = "queued"
 		case "leased":
 			state = "granted"
-		case "refused", "released", "expired", "cancelled", "timed_out":
+		case "refused", "released", "expired", "evicted", "cancelled", "timed_out":
 			state, code = "error", stringValue(request.OutcomeCode)
 		default:
 			return sqlite.ErrStorage
@@ -300,7 +337,7 @@ func (s *Store) Cancel(requestID string) (string, map[string]any, string) {
 				state, code = "error", "request_cancelled"
 			case "timed_out", "refused":
 				state, code = "error", stringValue(request.OutcomeCode)
-			case "leased", "released", "expired":
+			case "leased", "released", "expired", "evicted":
 				state, code = "error", "request_not_cancellable"
 			default:
 				return sqlite.ErrStorage
@@ -378,6 +415,9 @@ func (s *Store) enqueueRequest(tx *sqlite.Tx, in AcquireInput, sample Sample, st
 	}
 	if _, err := tx.Exec(`INSERT INTO requests(request_id,requester_id,legacy_unattributed,tag,class,duration_ns,wait_mode,wait_timeout_ns,queue_sequence,class_queue_sequence,queued_at,wait_deadline_at,queue_boot_session_id,queue_started_monotonic_ns,wait_deadline_monotonic_ns,state,outcome_code,created_at,updated_at)
 VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, ?, ?)`, in.RequestID, in.RequesterID, in.Tag, nullableSQLString(class), in.DurationNS, in.WaitMode, *in.WaitTimeoutNS, sequence, classSequence, queuedAt, waitDeadlineAt, sample.BootSessionID, sample.MonotonicNS, deadline, queuedAt, queuedAt); err != nil {
+		return err
+	}
+	if err := saveLeaseHooks(tx, in, sample); err != nil {
 		return err
 	}
 	if err := insertAudit(tx, sample, "lease.acquire", &in.RequestID, &in.RequestID, "ok", nil, stringPtr("queued")); err != nil {

@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/swarma-lease/internal/lease"
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/lease"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
 
 type result struct {

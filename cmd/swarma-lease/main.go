@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/relux-works/swarma-lease/internal/cli"
+	"github.com/relux-works/archon-lease/internal/cli"
 )
 
 func main() {

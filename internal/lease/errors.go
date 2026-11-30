@@ -3,8 +3,10 @@ package lease
 import (
 	"errors"
 
-	"github.com/relux-works/swarma-lease/internal/sqlite"
+	"github.com/relux-works/archon-lease/internal/sqlite"
 )
+
+var errInvalidRequest = errors.New("invalid_request")
 
 // ErrorCode maps internal startup/runtime failures to the stable public code set.
 func ErrorCode(err error) string {
@@ -20,6 +22,8 @@ func ErrorCode(err error) string {
 		return "permissions_invalid"
 	case errors.Is(err, errCorrupt):
 		return "state_corrupt"
+	case errors.Is(err, errInvalidRequest):
+		return "invalid_request"
 	case errors.Is(err, errIncompatible):
 		return "state_incompatible"
 	case errors.Is(err, sqlite.ErrOutcomeUnknown):

@@ -9,14 +9,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/relux-works/swarma-lease/internal/lease"
+	"github.com/relux-works/archon-lease/internal/lease"
 )
 
 // TestLaunchAgentDefinitionUsesStableAbsoluteBinary proves the generated per-user agent uses the stable binary path, the default service command, and both requested launch policies.
 func TestLaunchAgentDefinitionUsesStableAbsoluteBinary(t *testing.T) {
 	home := filepath.Join(string(os.PathSeparator), "Users", "launch-agent-test")
 	definition := launchAgentDefinitionForHome(home)
-	wantBinary := filepath.Join(home, "Library", "Application Support", "swarma-lease", "bin", "swarma-lease")
+	wantBinary := filepath.Join(home, "Library", "Application Support", "archon-lease", "bin", "archon-lease")
 	if !filepath.IsAbs(definition.Arguments[0]) || definition.Arguments[0] != wantBinary {
 		t.Fatalf("program path = %q, want absolute %q", definition.Arguments[0], wantBinary)
 	}
@@ -50,7 +50,7 @@ func TestLaunchAgentDefinitionUsesStableAbsoluteBinary(t *testing.T) {
 func TestRenderLaunchAgentBackgroundSessionLimitIsOptIn(t *testing.T) {
 	definition := launchAgentDefinition{
 		Label:     launchAgentLabel,
-		Arguments: []string{"/Users/test/Library/Application Support/swarma-lease/bin/swarma-lease", "serve"},
+		Arguments: []string{"/Users/test/Library/Application Support/archon-lease/bin/archon-lease", "serve"},
 	}
 	defaultOutput, err := renderLaunchAgent(definition)
 	if err != nil {
@@ -103,7 +103,7 @@ func TestLaunchAgentCommandUsesSystemAccountHome(t *testing.T) {
 	if code := Run([]string{"launch-agent"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("launch-agent exit=%d stderr=%q", code, stderr.String())
 	}
-	wantBinary := filepath.Join(home, "Library", "Application Support", "swarma-lease", "bin", "swarma-lease")
+	wantBinary := filepath.Join(home, "Library", "Application Support", "archon-lease", "bin", "archon-lease")
 	if !strings.Contains(stdout.String(), "<string>"+wantBinary+"</string>") {
 		t.Fatalf("generated plist does not use system-account path %q", wantBinary)
 	}
@@ -113,7 +113,7 @@ func TestLaunchAgentCommandUsesSystemAccountHome(t *testing.T) {
 func TestRenderLaunchAgentEscapesXMLAndRejectsInvalidText(t *testing.T) {
 	definition := launchAgentDefinition{
 		Label:     launchAgentLabel,
-		Arguments: []string{"/Users/A&B <User>/Library/Application Support/swarma-lease/bin/swarma-lease", "serve"},
+		Arguments: []string{"/Users/A&B <User>/Library/Application Support/archon-lease/bin/archon-lease", "serve"},
 		Environment: map[string]string{
 			"VALID_KEY": "left&<right>",
 		},
@@ -140,8 +140,8 @@ func TestRenderLaunchAgentEscapesXMLAndRejectsInvalidText(t *testing.T) {
 	}
 
 	for _, invalid := range []launchAgentDefinition{
-		{Label: launchAgentLabel, Arguments: []string{"/Users/test/\x00/bin/swarma-lease", "serve"}},
-		{Label: launchAgentLabel, Arguments: []string{"/Users/test/bin/swarma-lease", "serve"}, Environment: map[string]string{"VALID_KEY": "bad\x01value"}},
+		{Label: launchAgentLabel, Arguments: []string{"/Users/test/\x00/bin/archon-lease", "serve"}},
+		{Label: launchAgentLabel, Arguments: []string{"/Users/test/bin/archon-lease", "serve"}, Environment: map[string]string{"VALID_KEY": "bad\x01value"}},
 	} {
 		if _, err := renderLaunchAgent(invalid); err == nil {
 			t.Errorf("invalid XML text was accepted: %#v", invalid)
@@ -155,7 +155,7 @@ func TestLaunchAgentCommandRejectsExtraArguments(t *testing.T) {
 	if code := Run([]string{"launch-agent", "--write"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("launch-agent with extra argument exit=%d, want 2", code)
 	}
-	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "usage: swarma-lease launch-agent") {
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "usage: archon-lease launch-agent") {
 		t.Fatalf("rejected invocation stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }
@@ -164,14 +164,14 @@ func TestLaunchAgentCommandRejectsExtraArguments(t *testing.T) {
 func TestRenderLaunchAgentRejectsUnsafeDefinitions(t *testing.T) {
 	valid := launchAgentDefinition{
 		Label:     launchAgentLabel,
-		Arguments: []string{"/Users/test/Library/Application Support/swarma-lease/bin/swarma-lease", "serve"},
+		Arguments: []string{"/Users/test/Library/Application Support/archon-lease/bin/archon-lease", "serve"},
 	}
 	if _, err := renderLaunchAgent(valid); err != nil {
 		t.Fatalf("valid definition was rejected: %v", err)
 	}
 	invalid := []launchAgentDefinition{
-		{Label: launchAgentLabel, Arguments: []string{"relative/swarma-lease", "serve"}},
-		{Label: "../swarma-lease", Arguments: valid.Arguments},
+		{Label: launchAgentLabel, Arguments: []string{"relative/archon-lease", "serve"}},
+		{Label: "../archon-lease", Arguments: valid.Arguments},
 		{Label: launchAgentLabel, Arguments: valid.Arguments, Environment: map[string]string{"BAD=KEY": "value"}},
 	}
 	for index, definition := range invalid {

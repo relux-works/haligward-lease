@@ -15,6 +15,7 @@ type WireRequest struct {
 	Type      string `json:"type"`
 	Op        string `json:"op"`
 	RequestID string `json:"request_id,omitempty"`
+	AuthToken string `json:"auth_token,omitempty"`
 	Data      any    `json:"data"`
 }
 
@@ -118,6 +119,8 @@ func ExchangeContext(ctx context.Context, socketPath string, request WireRequest
 			return response(request.Op, responseID, "error", "lease_released", event.Data), "lease_released"
 		case "expired":
 			return response(request.Op, responseID, "error", "lease_expired", event.Data), "lease_expired"
+		case "evicted":
+			return response(request.Op, responseID, "error", "lease_evicted", event.Data), "lease_evicted"
 		default:
 			return response(request.Op, responseID, "error", "result_unknown", emptyData()), "result_unknown"
 		}
