@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/authstub"
 )
 
 type spec002Fixture struct {
@@ -34,9 +34,9 @@ func startSpec002Fixture(t *testing.T, rbacEnforce bool, bootstrapAdmins []strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret := []byte("pantheon-spec002-hmac-secret-32-bytes")
+	secret := []byte("authstub-spec002-hmac-secret-32-bytes")
 	clock := newControlledLeaseClock(hardEndBaseSample())
-	verifier, err := pantheon.NewMultiKeyJWSVerifier(pantheon.VerifierConfig{
+	verifier, err := authstub.NewMultiKeyJWSVerifier(authstub.VerifierConfig{
 		HMACSecret:  secret,
 		Ed25519Keys: map[string]ed25519.PublicKey{"k1": pub},
 		Now: func() time.Time {
@@ -87,7 +87,7 @@ func (f *spec002Fixture) nowWall() time.Time {
 	return s.Wall
 }
 
-func (f *spec002Fixture) signEd(t *testing.T, id pantheon.PantheonIdentity) string {
+func (f *spec002Fixture) signEd(t *testing.T, id authstub.Identity) string {
 	t.Helper()
 	now := f.nowWall()
 	if id.IssuedAt == 0 {
@@ -96,14 +96,14 @@ func (f *spec002Fixture) signEd(t *testing.T, id pantheon.PantheonIdentity) stri
 	if id.ExpiresAt == 0 {
 		id.ExpiresAt = now.Add(time.Hour).Unix()
 	}
-	tok, err := pantheon.SignEdDSA(id, f.edPriv, "k1")
+	tok, err := authstub.SignEdDSA(id, f.edPriv, "k1")
 	if err != nil {
 		t.Fatalf("sign EdDSA token: %v", err)
 	}
 	return tok
 }
 
-func (f *spec002Fixture) signHS(t *testing.T, id pantheon.PantheonIdentity) string {
+func (f *spec002Fixture) signHS(t *testing.T, id authstub.Identity) string {
 	t.Helper()
 	now := f.nowWall()
 	if id.IssuedAt == 0 {
@@ -112,7 +112,7 @@ func (f *spec002Fixture) signHS(t *testing.T, id pantheon.PantheonIdentity) stri
 	if id.ExpiresAt == 0 {
 		id.ExpiresAt = now.Add(time.Hour).Unix()
 	}
-	tok, err := pantheon.SignHS256(id, f.hmacSecret, "")
+	tok, err := authstub.SignHS256(id, f.hmacSecret, "")
 	if err != nil {
 		t.Fatalf("sign HS256 token: %v", err)
 	}
@@ -161,8 +161,8 @@ func TestC2HTTPAuthenticationAndUnixModes(t *testing.T) {
 	}
 
 	// Expired token fails closed with 401 unauthenticated.
-	expiredToken := f.signEd(t, pantheon.PantheonIdentity{
-		Subject: "sysadmin-lead", Kind: pantheon.KindAgent,
+	expiredToken := f.signEd(t, authstub.Identity{
+		Subject: "sysadmin-lead", Kind: authstub.KindAgent,
 		IssuedAt:  f.nowWall().Add(-2 * time.Hour).Unix(),
 		ExpiresAt: f.nowWall().Add(-time.Hour).Unix(),
 	})
@@ -178,7 +178,7 @@ func TestC2HTTPAuthenticationAndUnixModes(t *testing.T) {
 	}
 
 	// Valid admin token works over BOTH Unix socket and HTTP, and binds requester_id automatically when omitted.
-	adminTok := f.signEd(t, pantheon.PantheonIdentity{Subject: "sysadmin-lead", Kind: pantheon.KindAgent, RoleProfile: "ap-role-sysadmin"})
+	adminTok := f.signEd(t, authstub.Identity{Subject: "sysadmin-lead", Kind: authstub.KindAgent, RoleProfile: "ap-role-sysadmin"})
 	unixOK, _ := Exchange(f.socketPath, WireRequest{
 		Version: 1, Type: "request", Op: "resource.add", AuthToken: adminTok,
 		Data: map[string]any{"tag": "lab-host.usb-reader-a", "resource_id": "usb-reader-a", "mode": "manual"},
@@ -212,30 +212,30 @@ func TestC2HTTPAuthenticationAndUnixModes(t *testing.T) {
 	}
 }
 
-// TestC2RBACRolesScopesOwnershipAndSelfLockout proves admin/consumer/watcher enforcement across global, exact-tag, prefix, and role-profile scopes, consumer ownership isolation, blocking HTTP wait promotion, auto-populated Pantheon sanctuary hooks, self-lockout protection, and token privacy.
+// TestC2RBACRolesScopesOwnershipAndSelfLockout proves admin/consumer/watcher enforcement across global, exact-tag, prefix, and role-profile scopes, consumer ownership isolation, blocking HTTP wait promotion, auto-populated identity hooks, self-lockout protection, and token privacy.
 func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 	f := startSpec002Fixture(t, true, []string{"sysadmin-lead"})
 
-	adminTok := f.signEd(t, pantheon.PantheonIdentity{
-		Subject: "sysadmin-lead", Kind: pantheon.KindAgent, RoleProfile: "ap-role-sysadmin", Execution: "sysadmin-lead", Supervisor: "cto", Host: "lab-host",
+	adminTok := f.signEd(t, authstub.Identity{
+		Subject: "sysadmin-lead", Kind: authstub.KindAgent, RoleProfile: "ap-role-sysadmin", Execution: "sysadmin-lead", Supervisor: "cto", Host: "lab-host",
 	})
-	roleAdminTok := f.signHS(t, pantheon.PantheonIdentity{
-		Subject: "backup-sysadmin", Kind: pantheon.KindAgent, RoleProfile: "ap-role-sysadmin",
+	roleAdminTok := f.signHS(t, authstub.Identity{
+		Subject: "backup-sysadmin", Kind: authstub.KindAgent, RoleProfile: "ap-role-sysadmin",
 	})
-	aliceTok := f.signEd(t, pantheon.PantheonIdentity{
-		Subject: "pantheon:human:alice", Kind: pantheon.KindHuman, Host: "build-host",
+	aliceTok := f.signEd(t, authstub.Identity{
+		Subject: "human:alice", Kind: authstub.KindHuman, Host: "build-host",
 	})
-	runnerTok := f.signHS(t, pantheon.PantheonIdentity{
-		Subject: "build-runner-agent", Kind: pantheon.KindAgent, Execution: "build-runner-agent", Supervisor: "haligward-lease-lead", Host: "build-host",
+	runnerTok := f.signHS(t, authstub.Identity{
+		Subject: "build-runner-agent", Kind: authstub.KindAgent, Execution: "build-runner-agent", Supervisor: "haligward-lease-lead", Host: "build-host",
 	})
-	hwTok := f.signEd(t, pantheon.PantheonIdentity{
-		Subject: "hardware-lead", Kind: pantheon.KindAgent, RoleProfile: "ap-role-tech-lead", Execution: "hardware-lead", Supervisor: "cto", Host: "lab-host",
+	hwTok := f.signEd(t, authstub.Identity{
+		Subject: "hardware-lead", Kind: authstub.KindAgent, RoleProfile: "ap-role-tech-lead", Execution: "hardware-lead", Supervisor: "cto", Host: "lab-host",
 	})
-	watcherTok := f.signHS(t, pantheon.PantheonIdentity{
-		Subject: "haligward-pulse", Kind: pantheon.KindService, Host: "lab-host",
+	watcherTok := f.signHS(t, authstub.Identity{
+		Subject: "haligward-pulse", Kind: authstub.KindService, Host: "lab-host",
 	})
-	strangerTok := f.signEd(t, pantheon.PantheonIdentity{
-		Subject: "unprivileged-agent", Kind: pantheon.KindAgent,
+	strangerTok := f.signEd(t, authstub.Identity{
+		Subject: "unprivileged-agent", Kind: authstub.KindAgent,
 	})
 
 	rpc := func(tok string, req WireRequest) Response {
@@ -263,7 +263,7 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 
 	// Grant roles: prefix:build-host. to alice & codex; exact tag:lab-host.usb-reader-a to hardware-lead; global watcher to haligward-pulse; role:ap-role-sysadmin global admin.
 	for _, g := range []struct{ sub, role, scope string }{
-		{"pantheon:human:alice", "consumer", "prefix:build-host."},
+		{"human:alice", "consumer", "prefix:build-host."},
 		{"build-runner-agent", "consumer", "prefix:build-host."},
 		{"hardware-lead", "consumer", "tag:lab-host.usb-reader-a"},
 		{"haligward-pulse", "watcher", "*"},
@@ -327,8 +327,8 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 		t.Fatalf("alice acquire build-host.go-test = %#v, want granted", aliceGrant)
 	}
 	aliceLeaseID := aliceGrant.Data["lease"].(map[string]any)["id"].(string)
-	if aliceGrant.Data["lease"].(map[string]any)["holder_id"] != "pantheon:human:alice" {
-		t.Fatalf("alice holder_id = %#v, want bound Pantheon sub", aliceGrant.Data["lease"])
+	if aliceGrant.Data["lease"].(map[string]any)["holder_id"] != "human:alice" {
+		t.Fatalf("alice holder_id = %#v, want verified subject", aliceGrant.Data["lease"])
 	}
 	if got := rpc(aliceTok, WireRequest{Version: 1, Type: "request", Op: "lease.acquire", RequestID: "alice-bh2", Data: map[string]any{"tag": "build-host2.go-test", "duration_ns": int64(time.Minute), "wait_mode": "no_wait"}}); got.Code != "forbidden" {
 		t.Fatalf("alice acquire build-host2.go-test = %#v, want forbidden (prefix boundary)", got)
@@ -387,7 +387,7 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 		t.Fatal("blocking HTTP waiter did not receive promoted grant")
 	}
 
-	// Auto-populated Pantheon Sanctuary hooks (execution + supervisor) on exact-tag USB hardware lock!
+	// Auto-populated Sanctuary hooks use the verified execution and supervisor claims.
 	if got := rpc(hwTok, WireRequest{Version: 1, Type: "request", Op: "lease.acquire", RequestID: "hw-reader-b", Data: map[string]any{"tag": "lab-host.usb-reader-b", "duration_ns": int64(time.Minute), "wait_mode": "no_wait"}}); got.Code != "forbidden" {
 		t.Fatalf("hardware-lead acquire lab-host.usb-reader-b = %#v, want forbidden", got)
 	}
@@ -446,7 +446,7 @@ func TestC2RBACRolesScopesOwnershipAndSelfLockout(t *testing.T) {
 	encodedAudit, _ := json.Marshal(rows)
 	for _, tok := range []string{adminTok, aliceTok, runnerTok, hwTok, watcherTok} {
 		if strings.Contains(string(encodedAudit), tok) {
-			t.Fatalf("audit table leaked raw Pantheon token!")
+			t.Fatalf("audit table leaked raw identity token!")
 		}
 	}
 }

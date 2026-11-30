@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/authstub"
 )
 
 const (
@@ -48,7 +48,7 @@ type Config struct {
 	Callbacks         map[string][]string
 	HookTimeout       time.Duration
 	HTTPClient        *http.Client
-	IdentityVerifier  pantheon.IdentityVerifier
+	IdentityVerifier  authstub.IdentityVerifier
 	RBACEnforce       bool
 	BootstrapAdmins   []string
 }

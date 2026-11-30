@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/authstub"
 	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
@@ -162,13 +162,13 @@ func TestC1EvictionPromotesWaiter(t *testing.T) {
 func TestC1HTTPDualTransportAndProtocolErrors(t *testing.T) {
 	root := shortTestDir(t)
 	hmacSecret := []byte("conformance-spec001-hmac-secret-key-32b")
-	verifier, err := pantheon.NewMultiKeyJWSVerifier(pantheon.VerifierConfig{HMACSecret: hmacSecret})
+	verifier, err := authstub.NewMultiKeyJWSVerifier(authstub.VerifierConfig{HMACSecret: hmacSecret})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	adminToken, err := pantheon.SignHS256(pantheon.PantheonIdentity{
-		Subject: "http-client", Kind: pantheon.KindAgent, RoleProfile: "ap-role-sysadmin",
+	adminToken, err := authstub.SignHS256(authstub.Identity{
+		Subject: "http-client", Kind: authstub.KindAgent, RoleProfile: "ap-role-sysadmin",
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
 	}, hmacSecret, "")
 	if err != nil {

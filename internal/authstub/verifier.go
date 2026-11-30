@@ -1,4 +1,4 @@
-package pantheon
+package authstub
 
 import (
 	"context"
@@ -10,10 +10,10 @@ import (
 
 // IdentityVerifier authenticates a raw bearer token and returns the verified
 // identity. Implementations must fail closed and must not echo token
-// material or secrets in errors. A unified Pantheon SSO backend can satisfy
-// this interface without changes to callers.
+// material or secrets in errors. The temporary local JWS implementation can
+// be replaced by seallink-sso without changes to callers.
 type IdentityVerifier interface {
-	Verify(ctx context.Context, rawToken string) (PantheonIdentity, error)
+	Verify(ctx context.Context, rawToken string) (Identity, error)
 }
 
 // VerifierConfig configures a MultiKeyJWSVerifier.
@@ -24,14 +24,16 @@ type VerifierConfig struct {
 	// Ed25519Keys maps key IDs to public keys. The empty key ID names the
 	// default key, used only by tokens that carry no "kid".
 	Ed25519Keys map[string]ed25519.PublicKey
-	// AllowedIssuers defaults to the Haligward and legacy Archon issuers when empty.
+	// AllowedIssuers defaults to DefaultIssuer when empty. Configure explicit
+	// issuers to accept identities from another provider.
 	AllowedIssuers []string
 	// Now defaults to time.Now.
 	Now func() time.Time
 }
 
-// MultiKeyJWSVerifier verifies HS256 and EdDSA Pantheon tokens against a
-// fixed key set. It is safe for concurrent use.
+// MultiKeyJWSVerifier verifies temporary stub tokens (typ
+// "lease-auth-stub+jwt") with HS256 and EdDSA against a fixed key set. It is
+// safe for concurrent use.
 type MultiKeyJWSVerifier struct {
 	hmacSecret []byte
 	edKeys     map[string]ed25519.PublicKey
@@ -69,7 +71,7 @@ func NewMultiKeyJWSVerifier(cfg VerifierConfig) (*MultiKeyJWSVerifier, error) {
 	}
 	issuers := cfg.AllowedIssuers
 	if len(issuers) == 0 {
-		issuers = []string{DefaultIssuer, LegacyArchonIssuer}
+		issuers = []string{DefaultIssuer}
 	}
 	for _, iss := range issuers {
 		if !ValidateIssuer(iss) {
@@ -84,46 +86,46 @@ func NewMultiKeyJWSVerifier(cfg VerifierConfig) (*MultiKeyJWSVerifier, error) {
 }
 
 // Verify authenticates rawToken. Every failure wraps ErrUnauthenticated.
-func (v *MultiKeyJWSVerifier) Verify(ctx context.Context, rawToken string) (PantheonIdentity, error) {
+func (v *MultiKeyJWSVerifier) Verify(ctx context.Context, rawToken string) (Identity, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return PantheonIdentity{}, unauthenticated("verification cancelled")
+			return Identity{}, unauthenticated("verification cancelled")
 		}
 	}
 	tok, err := parseCompact(rawToken)
 	if err != nil {
-		return PantheonIdentity{}, err
+		return Identity{}, err
 	}
 	switch tok.header.Alg {
 	case AlgHS256:
 		if len(v.hmacSecret) == 0 {
-			return PantheonIdentity{}, unauthenticated("algorithm not enabled")
+			return Identity{}, unauthenticated("algorithm not enabled")
 		}
 		if len(tok.signature) != sha256.Size {
-			return PantheonIdentity{}, unauthenticated("invalid signature")
+			return Identity{}, unauthenticated("invalid signature")
 		}
 		mac := hmac.New(sha256.New, v.hmacSecret)
 		mac.Write([]byte(tok.signingInput))
 		if !hmac.Equal(mac.Sum(nil), tok.signature) {
-			return PantheonIdentity{}, unauthenticated("invalid signature")
+			return Identity{}, unauthenticated("invalid signature")
 		}
 	case AlgEdDSA:
 		key, ok := v.edKeys[tok.header.Kid]
 		if !ok {
-			return PantheonIdentity{}, unauthenticated("unknown key id")
+			return Identity{}, unauthenticated("unknown key id")
 		}
 		if len(tok.signature) != ed25519.SignatureSize ||
 			!ed25519.Verify(key, []byte(tok.signingInput), tok.signature) {
-			return PantheonIdentity{}, unauthenticated("invalid signature")
+			return Identity{}, unauthenticated("invalid signature")
 		}
 	default:
-		return PantheonIdentity{}, unauthenticated("unsupported algorithm")
+		return Identity{}, unauthenticated("unsupported algorithm")
 	}
 	if !v.issuers[tok.identity.Issuer] {
-		return PantheonIdentity{}, unauthenticated("issuer not allowed")
+		return Identity{}, unauthenticated("issuer not allowed")
 	}
 	if err := tok.identity.ValidateClaims(v.now()); err != nil {
-		return PantheonIdentity{}, err
+		return Identity{}, err
 	}
 	return tok.identity, nil
 }

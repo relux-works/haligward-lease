@@ -44,9 +44,9 @@ Use `--url https://lease.example:8443` and optional `--token <token>` to select 
 
 `serve` accepts `--listen`, `--state-dir`, `--socket`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--webhook-secret-file`, `--sanctuary-bin`, repeatable `--callback name=/absolute/path`, `--hmac-secret-file`, repeatable `--ed25519-pub [kid=]/path/pub.pem`, repeatable `--issuer`, `--rbac-enforce`, and repeatable `--bootstrap-admin <subject>` (environment precedence: `HALIGWARD_LEASE_BOOTSTRAP_ADMIN`, then `ARCHON_LEASE_BOOTSTRAP_ADMIN`, then `SWARMA_LEASE_BOOTSTRAP_ADMIN`; explicit flags add subjects). With no flags, it remains a local Unix-socket service.
 
-## Pantheon Identity Binding & Per-Identity RBAC
+## Identity Binding & Per-Identity RBAC
 
-Cross-machine HTTP endpoints (except `GET /healthz`) fail closed (`401 unauthenticated`) unless authenticated with a signed Pantheon Identity Envelope (`Authorization: Bearer <token>`, RFC 7515/7519 compact JWS with `typ: "pantheon+jwt"`, supporting `EdDSA` Ed25519 key rotation via `kid` and `HS256` HMAC-SHA256 behind the pluggable `pantheon.IdentityVerifier` interface ready for unified Pantheon SSO). Unix sockets support local same-UID compatibility by default, and enforce Pantheon tokens when `--rbac-enforce` is passed or when `auth_token` is supplied.
+Cross-machine HTTP endpoints (except `GET /healthz`) fail closed (`401 unauthenticated`) unless authenticated with a signed compact JWS (`Authorization: Bearer <token>`, `typ: "lease-auth-stub+jwt"`, supporting `EdDSA` Ed25519 key rotation via `kid` and `HS256` HMAC-SHA256). The temporary local identity stub lives in `internal/authstub` behind the pluggable `authstub.IdentityVerifier` interface and is ready for future `seallink-sso` integration. Its default issuer is `haligward-lease-auth-stub`; repeat `--issuer` to configure a custom issuer. Unix sockets support local same-UID compatibility by default, and enforce identity tokens when `--rbac-enforce` is passed or when `auth_token` is supplied.
 
 Three RBAC roles are enforced globally (`*`) or per resource scope (`tag:<tag>`, `prefix:<prefix>`, or role-profile subject matchers `role:<profile>`):
 
@@ -55,15 +55,15 @@ Three RBAC roles are enforced globally (`*`) or per resource scope (`tag:<tag>`,
 - **`watcher`** (read-only observers): inspect `service status`, `queue status`, `lease status`, `history`, and `eviction list`; denied (`403 forbidden`, CLI exit `6`) on all mutations.
 
 ```sh
-haligward-lease token keygen --priv-out /etc/haligward-lease/pantheon.key.pem --pub-out /etc/haligward-lease/pantheon.pub.pem --json
-haligward-lease token issue --sub sysadmin-lead --kind agent --role-profile ap-role-sysadmin --execution sysadmin-lead --supervisor cto --kid k1 --ed25519-key /etc/haligward-lease/pantheon.key.pem --ttl 12h --json
-haligward-lease token verify --token "$HALIGWARD_LEASE_TOKEN" --ed25519-pub k1=/etc/haligward-lease/pantheon.pub.pem --json
+haligward-lease token keygen --priv-out /etc/haligward-lease/authstub.key.pem --pub-out /etc/haligward-lease/authstub.pub.pem --json
+haligward-lease token issue --sub sysadmin-lead --kind agent --role-profile ap-role-sysadmin --execution sysadmin-lead --supervisor cto --kid k1 --ed25519-key /etc/haligward-lease/authstub.key.pem --ttl 12h --json
+haligward-lease token verify --token "$HALIGWARD_LEASE_TOKEN" --ed25519-pub k1=/etc/haligward-lease/authstub.pub.pem --json
 haligward-lease rbac grant --subject build-runner-agent --role consumer --scope prefix:build-host. --url https://lease.example:8443 --token "$ADMIN_TOKEN" --json
 haligward-lease rbac grant --subject haligward-pulse --role watcher --scope '*' --url https://lease.example:8443 --token "$ADMIN_TOKEN" --json
 haligward-lease rbac list --url https://lease.example:8443 --token "$ADMIN_TOKEN" --json
 ```
 
-For example, enable HTTPS with mutual TLS, Pantheon Ed25519 verification, bootstrap admin, and a callback allowlist:
+For example, enable HTTPS with mutual TLS, Ed25519 identity verification, bootstrap admin, and a callback allowlist:
 
 ```sh
 .temp/bin/haligward-lease serve \
@@ -71,7 +71,7 @@ For example, enable HTTPS with mutual TLS, Pantheon Ed25519 verification, bootst
   --tls-cert /etc/haligward-lease/server.crt \
   --tls-key /etc/haligward-lease/server.key \
   --tls-client-ca /etc/haligward-lease/clients.pem \
-  --ed25519-pub k1=/etc/haligward-lease/pantheon.pub.pem \
+  --ed25519-pub k1=/etc/haligward-lease/authstub.pub.pem \
   --bootstrap-admin sysadmin-lead \
   --rbac-enforce \
   --callback cleanup=/usr/local/bin/cleanup-hook
@@ -83,7 +83,7 @@ For example, enable HTTPS with mutual TLS, Pantheon Ed25519 verification, bootst
 
 Webhook notices are JSON POSTs signed with HMAC-SHA256 when a webhook secret file is configured. The service sends `X-Haligward-Lease-Event` and `X-Haligward-Lease-Signature` and duplicates those values in `X-Archon-Lease-Event` and `X-Archon-Lease-Signature` during migration. Sanctuary notifications use `haligward-sanctuary` when available, falling back to `archon-sanctuary`, and run without a shell. Callback commands are selected only from the server's absolute-path allowlist.
 
-Newly issued Pantheon identity tokens use issuer `haligward-pantheon`. Verifiers accept `archon-pantheon` by default during migration; an explicit `--issuer` list restricts accepted issuers.
+The temporary local JWS identity stub in `internal/authstub` uses `typ: "lease-auth-stub+jwt"` and defaults to issuer `haligward-lease-auth-stub`. It sits behind `authstub.IdentityVerifier` for future `seallink-sso` integration. Explicit `--issuer` values allow custom identity providers. The service enforces the `admin`, `consumer`, and `watcher` RBAC roles.
 
 ## macOS LaunchAgent
 

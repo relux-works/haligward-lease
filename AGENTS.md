@@ -14,8 +14,8 @@ This is the public repository for [Haligward Lease](https://github.com/relux-wor
 
 Haligward Lease is a cross-machine resource leasing service. It exposes a local Unix socket and an HTTP/JSON API for clients on other machines. Pool policies must remain dynamic and support per-pool lease, wait, priority, and concurrency limits. Expiry and preemption actively trigger eviction hooks, including webhooks, Sanctuary notifications, and allowlisted callbacks.
 
-Every authenticated mutation and lease reservation is bound to a Haligward Pantheon identity. Enforce the `admin`, `consumer`, and `watcher` RBAC roles. Newly issued identity tokens use the Haligward Pantheon issuer; documented legacy compatibility remains supported during migration.
+Every authenticated mutation and lease reservation is bound to an identity verified through the pluggable `authstub.IdentityVerifier` interface. The temporary local JWS stub in `internal/authstub` uses `typ: "lease-auth-stub+jwt"` and default issuer `haligward-lease-auth-stub`; it is ready for future `seallink-sso` integration. Enforce the `admin`, `consumer`, and `watcher` RBAC roles.
 
 ## Backwards-compatibility invariants
 
-Preserve the documented precedence of `HALIGWARD_LEASE_*`, `ARCHON_LEASE_*`, and `SWARMA_LEASE_*` environment variables; state-directory migration from `.haligward-lease` through `.archon-lease` to `.swarma-lease`; legacy CLI entry points; accepted legacy Pantheon issuer behavior; and compatibility webhook headers. Changes to these behaviors require corresponding tests and documentation.
+Preserve environment-variable precedence `HALIGWARD_LEASE_*` > `ARCHON_LEASE_*` > `SWARMA_LEASE_*`; state-directory migration `~/.haligward-lease` > `~/.archon-lease` > `~/.swarma-lease`; the `cmd/archon-lease` and `cmd/swarma-lease` CLI entry points; webhook headers `X-Haligward-Lease-*` and `X-Archon-Lease-*`; and Sanctuary lookup `haligward-sanctuary` > `archon-sanctuary`. Changes to these behaviors require corresponding tests and documentation.

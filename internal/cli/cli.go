@@ -19,8 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/relux-works/haligward-lease/internal/authstub"
 	"github.com/relux-works/haligward-lease/internal/lease"
-	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 type commandError struct {
@@ -583,7 +583,7 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 		subject := flags.values["--subject"]
 		role := flags.values["--role"]
 		scope := flags.values["--scope"]
-		if !pantheon.ValidateSubjectPattern(subject) || !pantheon.ValidateRole(pantheon.Role(role)) || !pantheon.ValidateScope(scope) {
+		if !authstub.ValidateSubjectPattern(subject) || !authstub.ValidateRole(authstub.Role(role)) || !authstub.ValidateScope(scope) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
 		}
 		data["subject"], data["role"], data["scope"] = subject, role, scope
@@ -592,13 +592,13 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 		}
 	case "rbac-list":
 		if subject, ok := flags.values["--subject"]; ok {
-			if !pantheon.ValidateSubjectPattern(subject) {
+			if !authstub.ValidateSubjectPattern(subject) {
 				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
 			}
 			data["subject"] = subject
 		}
 		if scope, ok := flags.values["--scope"]; ok {
-			if !pantheon.ValidateScope(scope) {
+			if !authstub.ValidateScope(scope) {
 				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
 			}
 			data["scope"] = scope

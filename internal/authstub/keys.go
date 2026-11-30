@@ -1,4 +1,4 @@
-package pantheon
+package authstub
 
 import (
 	"bytes"

@@ -1,4 +1,4 @@
-package pantheon
+package authstub
 
 import (
 	"bytes"
@@ -63,7 +63,7 @@ func invalidKey(reason string) error {
 // compactToken is a syntactically valid, not yet verified, compact JWS.
 type compactToken struct {
 	header       jwsHeader
-	identity     PantheonIdentity
+	identity     Identity
 	signingInput string
 	signature    []byte
 }
@@ -205,7 +205,7 @@ func checkObjectKeys(data []byte, allowed map[string]bool) error {
 	return nil
 }
 
-func encodeSigningInput(h jwsHeader, id PantheonIdentity) (string, error) {
+func encodeSigningInput(h jwsHeader, id Identity) (string, error) {
 	hb, err := json.Marshal(h)
 	if err != nil {
 		return "", invalidKey("cannot encode header")
@@ -217,7 +217,7 @@ func encodeSigningInput(h jwsHeader, id PantheonIdentity) (string, error) {
 	return b64.EncodeToString(hb) + "." + b64.EncodeToString(pb), nil
 }
 
-func prepareSign(id PantheonIdentity, kid string) (PantheonIdentity, error) {
+func prepareSign(id Identity, kid string) (Identity, error) {
 	if id.Issuer == "" {
 		id.Issuer = DefaultIssuer
 	}
@@ -234,7 +234,7 @@ func prepareSign(id PantheonIdentity, kid string) (PantheonIdentity, error) {
 
 // SignHS256 signs id as a compact JWS with HMAC-SHA256. An empty issuer
 // defaults to DefaultIssuer. The secret must be at least MinHMACSecretBytes.
-func SignHS256(id PantheonIdentity, secret []byte, kid string) (string, error) {
+func SignHS256(id Identity, secret []byte, kid string) (string, error) {
 	if len(secret) < MinHMACSecretBytes {
 		return "", invalidKey("hmac secret too short")
 	}
@@ -253,7 +253,7 @@ func SignHS256(id PantheonIdentity, secret []byte, kid string) (string, error) {
 
 // SignEdDSA signs id as a compact JWS with Ed25519. An empty issuer defaults
 // to DefaultIssuer.
-func SignEdDSA(id PantheonIdentity, priv ed25519.PrivateKey, kid string) (string, error) {
+func SignEdDSA(id Identity, priv ed25519.PrivateKey, kid string) (string, error) {
 	if len(priv) != ed25519.PrivateKeySize {
 		return "", invalidKey("ed25519 private key has wrong size")
 	}

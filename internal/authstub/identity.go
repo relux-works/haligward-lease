@@ -1,10 +1,11 @@
-// Package pantheon implements the Pantheon Identity Envelope (a compact JWS
-// carrying a PantheonIdentity, signed with EdDSA or HS256) and the three-role
-// RBAC policy engine (admin, consumer, watcher) used by Haligward Lease.
+// Package authstub implements a temporary local JWS identity stub using
+// typ "lease-auth-stub+jwt", signed with EdDSA or HS256, and the three-role
+// RBAC policy engine used by Haligward Lease. It sits behind IdentityVerifier
+// until seallink-sso replaces it.
 //
 // The package depends only on the Go standard library and fails closed: any
 // malformed, ambiguous or unverifiable input is rejected.
-package pantheon
+package authstub
 
 import (
 	"errors"
@@ -16,11 +17,9 @@ import (
 const (
 	// DefaultIssuer is the issuer used when a signer or verifier is not told
 	// otherwise.
-	DefaultIssuer = "haligward-pantheon"
-	// LegacyArchonIssuer remains accepted by default verifiers during migration.
-	LegacyArchonIssuer = "archon-pantheon"
+	DefaultIssuer = "haligward-lease-auth-stub"
 	// TokenType is the mandatory JWS header "typ" value.
-	TokenType = "pantheon+jwt"
+	TokenType = "lease-auth-stub+jwt"
 	// MaxClockSkew is the tolerated clock difference for "exp" and "iat".
 	MaxClockSkew = 30 * time.Second
 )
@@ -42,8 +41,8 @@ const (
 	KindService PrincipalKind = "service"
 )
 
-// PantheonIdentity is the claim set carried by a Pantheon identity token.
-type PantheonIdentity struct {
+// Identity is the claim set carried by the temporary local JWS identity stub.
+type Identity struct {
 	Issuer      string        `json:"iss"`
 	Subject     string        `json:"sub"`
 	Kind        PrincipalKind `json:"kind"`
@@ -145,7 +144,7 @@ func claimError(field string) error {
 }
 
 // validateStatic validates every claim that does not depend on the clock.
-func (id PantheonIdentity) validateStatic() error {
+func (id Identity) validateStatic() error {
 	switch {
 	case !ValidateIssuer(id.Issuer):
 		return claimError("iss")
@@ -174,7 +173,7 @@ func (id PantheonIdentity) validateStatic() error {
 // ValidateClaims validates every claim and the token lifetime against now,
 // tolerating MaxClockSkew in both directions. Failures wrap
 // ErrUnauthenticated and never include claim values.
-func (id PantheonIdentity) ValidateClaims(now time.Time) error {
+func (id Identity) ValidateClaims(now time.Time) error {
 	if err := id.validateStatic(); err != nil {
 		return err
 	}

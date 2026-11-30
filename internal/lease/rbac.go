@@ -6,12 +6,12 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/authstub"
 	"github.com/relux-works/haligward-lease/internal/sqlite"
 )
 
 // EnsureBootstrapAdmins idempotently seeds global admin grants for the named
-// Pantheon subjects (e.g. "sysadmin-lead" or "role:ap-role-sysadmin").
+// Identity subjects (e.g. "sysadmin-lead" or "role:ap-role-sysadmin").
 func (s *Store) EnsureBootstrapAdmins(subjects []string) error {
 	cleaned := make([]string, 0, len(subjects))
 	for _, raw := range subjects {
@@ -20,7 +20,7 @@ func (s *Store) EnsureBootstrapAdmins(subjects []string) error {
 			if sub == "" {
 				continue
 			}
-			if !pantheon.ValidateSubjectPattern(sub) {
+			if !authstub.ValidateSubjectPattern(sub) {
 				return errInvalidRequest
 			}
 			cleaned = append(cleaned, sub)
@@ -34,7 +34,7 @@ func (s *Store) EnsureBootstrapAdmins(subjects []string) error {
 		for _, sub := range cleaned {
 			if _, err := tx.Exec(
 				`INSERT OR IGNORE INTO rbac_grants(subject,role,scope,granted_by,created_at) VALUES(?,?,?,?,?)`,
-				sub, string(pantheon.RoleAdmin), pantheon.ScopeGlobal, "bootstrap", at,
+				sub, string(authstub.RoleAdmin), authstub.ScopeGlobal, "bootstrap", at,
 			); err != nil {
 				return err
 			}
@@ -43,16 +43,16 @@ func (s *Store) EnsureBootstrapAdmins(subjects []string) error {
 	})
 }
 
-func loadAllRBACGrants(tx *sqlite.Tx) ([]pantheon.Grant, error) {
+func loadAllRBACGrants(tx *sqlite.Tx) ([]authstub.Grant, error) {
 	rows, err := tx.Query(`SELECT subject,role,scope,granted_by,created_at FROM rbac_grants ORDER BY subject COLLATE BINARY,scope COLLATE BINARY,role COLLATE BINARY`)
 	if err != nil {
 		return nil, err
 	}
-	grants := make([]pantheon.Grant, 0, len(rows))
+	grants := make([]authstub.Grant, 0, len(rows))
 	for _, row := range rows {
-		grants = append(grants, pantheon.Grant{
+		grants = append(grants, authstub.Grant{
 			Subject:   rowString(row, "subject"),
-			Role:      pantheon.Role(rowString(row, "role")),
+			Role:      authstub.Role(rowString(row, "role")),
 			Scope:     rowString(row, "scope"),
 			GrantedBy: rowString(row, "granted_by"),
 			CreatedAt: rowString(row, "created_at"),
@@ -62,22 +62,22 @@ func loadAllRBACGrants(tx *sqlite.Tx) ([]pantheon.Grant, error) {
 }
 
 func (s *Store) GrantRBAC(subject, role, scope, grantedBy string) (string, map[string]any, string) {
-	if !pantheon.ValidateSubjectPattern(subject) || !pantheon.ValidateRole(pantheon.Role(role)) || !pantheon.ValidateScope(scope) {
+	if !authstub.ValidateSubjectPattern(subject) || !authstub.ValidateRole(authstub.Role(role)) || !authstub.ValidateScope(scope) {
 		return "error", emptyData(), "invalid_request"
 	}
 	if !ValidRequesterID(grantedBy) {
 		return "error", emptyData(), "invalid_requester_id"
 	}
-	var grant pantheon.Grant
+	var grant authstub.Grant
 	err := s.withClockTransaction(func(tx *sqlite.Tx, sample Sample) error {
 		existing, err := tx.Query(`SELECT subject,role,scope,granted_by,created_at FROM rbac_grants WHERE subject=? AND role=? AND scope=?`, subject, role, scope)
 		if err != nil {
 			return err
 		}
 		if len(existing) == 1 {
-			grant = pantheon.Grant{
+			grant = authstub.Grant{
 				Subject:   rowString(existing[0], "subject"),
-				Role:      pantheon.Role(rowString(existing[0], "role")),
+				Role:      authstub.Role(rowString(existing[0], "role")),
 				Scope:     rowString(existing[0], "scope"),
 				GrantedBy: rowString(existing[0], "granted_by"),
 				CreatedAt: rowString(existing[0], "created_at"),
@@ -94,9 +94,9 @@ func (s *Store) GrantRBAC(subject, role, scope, grantedBy string) (string, map[s
 		if err := insertAuditForCaller(tx, sample, "rbac.grant", grantedBy, &subject, "ok", nil, stringPtr(role)); err != nil {
 			return err
 		}
-		grant = pantheon.Grant{
+		grant = authstub.Grant{
 			Subject:   subject,
-			Role:      pantheon.Role(role),
+			Role:      authstub.Role(role),
 			Scope:     scope,
 			GrantedBy: grantedBy,
 			CreatedAt: at,
@@ -110,7 +110,7 @@ func (s *Store) GrantRBAC(subject, role, scope, grantedBy string) (string, map[s
 }
 
 func (s *Store) RevokeRBAC(subject, role, scope, revokedBy string) (string, map[string]any, string) {
-	if !pantheon.ValidateSubjectPattern(subject) || !pantheon.ValidateRole(pantheon.Role(role)) || !pantheon.ValidateScope(scope) {
+	if !authstub.ValidateSubjectPattern(subject) || !authstub.ValidateRole(authstub.Role(role)) || !authstub.ValidateScope(scope) {
 		return "error", emptyData(), "invalid_request"
 	}
 	if !ValidRequesterID(revokedBy) {
@@ -129,7 +129,7 @@ func (s *Store) RevokeRBAC(subject, role, scope, revokedBy string) (string, map[
 			return nil
 		}
 		// Self-lockout protection (AL-RBAC-004): never remove the final global admin grant.
-		if role == string(pantheon.RoleAdmin) && scope == pantheon.ScopeGlobal {
+		if role == string(authstub.RoleAdmin) && scope == authstub.ScopeGlobal {
 			countRows, err := tx.Query(`SELECT COUNT(*) AS n FROM rbac_grants WHERE role='admin' AND scope='*'`)
 			if err != nil || len(countRows) != 1 {
 				return sqlite.ErrStorage
@@ -156,13 +156,13 @@ func (s *Store) RevokeRBAC(subject, role, scope, revokedBy string) (string, map[
 }
 
 func (s *Store) RBACList(subject, scope string) (map[string]any, string) {
-	if subject != "" && !pantheon.ValidateSubjectPattern(subject) {
+	if subject != "" && !authstub.ValidateSubjectPattern(subject) {
 		return emptyData(), "invalid_request"
 	}
-	if scope != "" && !pantheon.ValidateScope(scope) {
+	if scope != "" && !authstub.ValidateScope(scope) {
 		return emptyData(), "invalid_request"
 	}
-	var grants []pantheon.Grant
+	var grants []authstub.Grant
 	err := s.db.View(func(tx *sqlite.Tx) error {
 		query := `SELECT subject,role,scope,granted_by,created_at FROM rbac_grants`
 		var clauses []string
@@ -183,11 +183,11 @@ func (s *Store) RBACList(subject, scope string) (map[string]any, string) {
 		if err != nil {
 			return err
 		}
-		grants = make([]pantheon.Grant, 0, len(rows))
+		grants = make([]authstub.Grant, 0, len(rows))
 		for _, row := range rows {
-			grants = append(grants, pantheon.Grant{
+			grants = append(grants, authstub.Grant{
 				Subject:   rowString(row, "subject"),
-				Role:      pantheon.Role(rowString(row, "role")),
+				Role:      authstub.Role(rowString(row, "role")),
 				Scope:     rowString(row, "scope"),
 				GrantedBy: rowString(row, "granted_by"),
 				CreatedAt: rowString(row, "created_at"),
@@ -322,15 +322,15 @@ func (s *Store) resolveAuthorizationTarget(op, requestID string, data map[string
 	return targetTag, ownerSub, found, err
 }
 
-func (s *Server) authenticateToken(ctx context.Context, rawToken string) (pantheon.PantheonIdentity, error) {
+func (s *Server) authenticateToken(ctx context.Context, rawToken string) (authstub.Identity, error) {
 	if s.config.IdentityVerifier == nil || rawToken == "" {
-		return pantheon.PantheonIdentity{}, pantheon.ErrUnauthenticated
+		return authstub.Identity{}, authstub.ErrUnauthenticated
 	}
 	return s.config.IdentityVerifier.Verify(ctx, rawToken)
 }
 
-func (s *Server) authorizeIdentity(id pantheon.PantheonIdentity, op, requestID string, data map[string]json.RawMessage) (bool, string) {
-	var grants []pantheon.Grant
+func (s *Server) authorizeIdentity(id authstub.Identity, op, requestID string, data map[string]json.RawMessage) (bool, string) {
+	var grants []authstub.Grant
 	if err := s.store.db.View(func(tx *sqlite.Tx) error {
 		var err error
 		grants, err = loadAllRBACGrants(tx)
@@ -344,22 +344,22 @@ func (s *Server) authorizeIdentity(id pantheon.PantheonIdentity, op, requestID s
 		return false, storageCode(err)
 	}
 
-	action := pantheon.Action(op)
+	action := authstub.Action(op)
 	if !found {
 		// Target object does not exist (or input failed syntax check). Avoid
 		// leaking object existence to unauthorized callers: only allow through
 		// to normal syntax/unknown_* handling if the caller has global authority
 		// for this operation's role tier.
-		globalRole, ok := pantheon.EffectiveRole(id, grants, "")
+		globalRole, ok := authstub.EffectiveRole(id, grants, "")
 		if !ok {
 			return false, ""
 		}
 		switch action {
-		case pantheon.ActionResourceDisable, pantheon.ActionResourceEnable, pantheon.ActionResourceRecover, pantheon.ActionLeaseEvict:
-			return globalRole == pantheon.RoleAdmin, ""
-		case pantheon.ActionLeaseWait, pantheon.ActionLeaseCancel, pantheon.ActionLeaseRenew, pantheon.ActionLeaseRelease:
-			return globalRole == pantheon.RoleAdmin || globalRole == pantheon.RoleConsumer, ""
-		case pantheon.ActionLeaseStatus, pantheon.ActionEvictionList:
+		case authstub.ActionResourceDisable, authstub.ActionResourceEnable, authstub.ActionResourceRecover, authstub.ActionLeaseEvict:
+			return globalRole == authstub.RoleAdmin, ""
+		case authstub.ActionLeaseWait, authstub.ActionLeaseCancel, authstub.ActionLeaseRenew, authstub.ActionLeaseRelease:
+			return globalRole == authstub.RoleAdmin || globalRole == authstub.RoleConsumer, ""
+		case authstub.ActionLeaseStatus, authstub.ActionEvictionList:
 			return true, ""
 		default:
 			// For syntax-invalid tag on tag-bearing ops (acquire/add/configure),
@@ -368,40 +368,40 @@ func (s *Server) authorizeIdentity(id pantheon.PantheonIdentity, op, requestID s
 			return hasAnyGrantAtLeast(id, grants, requiredRoleForAction(action)), ""
 		}
 	}
-	return pantheon.Authorize(id, grants, action, targetTag, ownerSub), ""
+	return authstub.Authorize(id, grants, action, targetTag, ownerSub), ""
 }
 
-func requiredRoleForAction(action pantheon.Action) pantheon.Role {
+func requiredRoleForAction(action authstub.Action) authstub.Role {
 	switch action {
-	case pantheon.ActionResourceAdd, pantheon.ActionResourceDisable, pantheon.ActionResourceEnable,
-		pantheon.ActionResourceRecover, pantheon.ActionPoolConfigure, pantheon.ActionLeaseEvict,
-		pantheon.ActionRBACGrant, pantheon.ActionRBACRevoke, pantheon.ActionRBACList:
-		return pantheon.RoleAdmin
-	case pantheon.ActionLeaseAcquire, pantheon.ActionLeaseWait, pantheon.ActionLeaseRenew,
-		pantheon.ActionLeaseCancel, pantheon.ActionLeaseRelease:
-		return pantheon.RoleConsumer
+	case authstub.ActionResourceAdd, authstub.ActionResourceDisable, authstub.ActionResourceEnable,
+		authstub.ActionResourceRecover, authstub.ActionPoolConfigure, authstub.ActionLeaseEvict,
+		authstub.ActionRBACGrant, authstub.ActionRBACRevoke, authstub.ActionRBACList:
+		return authstub.RoleAdmin
+	case authstub.ActionLeaseAcquire, authstub.ActionLeaseWait, authstub.ActionLeaseRenew,
+		authstub.ActionLeaseCancel, authstub.ActionLeaseRelease:
+		return authstub.RoleConsumer
 	default:
-		return pantheon.RoleWatcher
+		return authstub.RoleWatcher
 	}
 }
 
-func hasAnyGrantAtLeast(id pantheon.PantheonIdentity, grants []pantheon.Grant, minRole pantheon.Role) bool {
+func hasAnyGrantAtLeast(id authstub.Identity, grants []authstub.Grant, minRole authstub.Role) bool {
 	minRank := rbacRoleRank(minRole)
 	for _, g := range grants {
-		if pantheon.SubjectMatches(g.Subject, id) && pantheon.ValidateScope(g.Scope) && rbacRoleRank(g.Role) >= minRank {
+		if authstub.SubjectMatches(g.Subject, id) && authstub.ValidateScope(g.Scope) && rbacRoleRank(g.Role) >= minRank {
 			return true
 		}
 	}
 	return false
 }
 
-func rbacRoleRank(r pantheon.Role) int {
+func rbacRoleRank(r authstub.Role) int {
 	switch r {
-	case pantheon.RoleAdmin:
+	case authstub.RoleAdmin:
 		return 3
-	case pantheon.RoleConsumer:
+	case authstub.RoleConsumer:
 		return 2
-	case pantheon.RoleWatcher:
+	case authstub.RoleWatcher:
 		return 1
 	default:
 		return 0
@@ -410,11 +410,11 @@ func rbacRoleRank(r pantheon.Role) int {
 
 func parseBearerToken(header string) (string, error) {
 	if header == "" {
-		return "", pantheon.ErrUnauthenticated
+		return "", authstub.ErrUnauthenticated
 	}
 	scheme, token, ok := strings.Cut(header, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", pantheon.ErrUnauthenticated
+		return "", authstub.ErrUnauthenticated
 	}
 	token = strings.TrimSpace(token)
 	if token == "" || strings.ContainsAny(token, " \t\r\n") {

@@ -24,10 +24,10 @@ func TestC2TokenAndRBACCLIEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
-	privPath := filepath.Join(root, "pantheon.key.pem")
-	pubPath := filepath.Join(root, "pantheon.pub.pem")
+	privPath := filepath.Join(root, "authstub.key.pem")
+	pubPath := filepath.Join(root, "authstub.pub.pem")
 	hmacPath := filepath.Join(root, "hmac.secret")
-	const rawSecret = "super-secret-pantheon-hmac-key-do-not-leak"
+	const rawSecret = "test-authstub-hmac-secret-32-bytes"
 	if err := os.WriteFile(hmacPath, []byte(rawSecret+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestC2TokenAndRBACCLIEndToEnd(t *testing.T) {
 		t.Fatalf("wrong-key token verify = (%d, %#v, raw=%q)", code, badVer, rawBad)
 	}
 
-	// 2. Parse serve config flags and start real HTTP+Unix server with Pantheon verifier & bootstrap admin.
+	// 2. Parse serve config flags and start real HTTP+Unix server with identity verifier & bootstrap admin.
 	cfg, err := parseServeConfig([]string{
 		"--listen", "127.0.0.1:0",
 		"--state-dir", filepath.Join(root, "state"),

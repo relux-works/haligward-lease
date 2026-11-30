@@ -7,8 +7,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/relux-works/haligward-lease/internal/authstub"
 	"github.com/relux-works/haligward-lease/internal/lease"
-	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
 func runToken(args []string, stdout, stderr io.Writer) int {
@@ -38,7 +38,7 @@ func runTokenKeygen(args []string, stdout io.Writer) int {
 	if !okPriv || !okPub || privOut == "" || pubOut == "" {
 		return writeCLIError(stdout, "token.keygen", "", "invalid_request")
 	}
-	privPEM, pubPEM, err := pantheon.GenerateEd25519KeypairPEM()
+	privPEM, pubPEM, err := authstub.GenerateEd25519KeypairPEM()
 	if err != nil {
 		return writeCLIError(stdout, "token.keygen", "", "storage_unavailable")
 	}
@@ -53,7 +53,7 @@ func runTokenKeygen(args []string, stdout io.Writer) int {
 		Type:    "response",
 		Op:      "token.keygen",
 		State:   "generated",
-		Data:    map[string]any{"alg": pantheon.AlgEdDSA},
+		Data:    map[string]any{"alg": authstub.AlgEdDSA},
 	})
 }
 
@@ -67,8 +67,8 @@ func runTokenIssue(args []string, stdout io.Writer) int {
 		return writeCLIError(stdout, "token.issue", "", "invalid_request")
 	}
 	sub := flags.values["--sub"]
-	kind := pantheon.PrincipalKind(flags.values["--kind"])
-	if !pantheon.ValidateSubject(sub) || !pantheon.ValidateKind(kind) {
+	kind := authstub.PrincipalKind(flags.values["--kind"])
+	if !authstub.ValidateSubject(sub) || !authstub.ValidateKind(kind) {
 		return writeCLIError(stdout, "token.issue", "", "invalid_request")
 	}
 	hmacFile, hasHMAC := flags.values["--hmac-secret-file"]
@@ -87,9 +87,9 @@ func runTokenIssue(args []string, stdout io.Writer) int {
 	now := time.Now().UTC()
 	issuer := flags.values["--issuer"]
 	if issuer == "" {
-		issuer = pantheon.DefaultIssuer
+		issuer = authstub.DefaultIssuer
 	}
-	id := pantheon.PantheonIdentity{
+	id := authstub.Identity{
 		Issuer:      issuer,
 		Subject:     sub,
 		Kind:        kind,
@@ -104,17 +104,17 @@ func runTokenIssue(args []string, stdout io.Writer) int {
 	kid := flags.values["--kid"]
 	var token string
 	if hasHMAC {
-		secret, loadErr := pantheon.LoadHMACSecretFile(hmacFile)
+		secret, loadErr := authstub.LoadHMACSecretFile(hmacFile)
 		if loadErr != nil {
 			return writeCLIError(stdout, "token.issue", "", "invalid_request")
 		}
-		token, err = pantheon.SignHS256(id, secret, kid)
+		token, err = authstub.SignHS256(id, secret, kid)
 	} else {
-		priv, loadErr := pantheon.LoadEd25519PrivateKeyPEM(edKeyFile)
+		priv, loadErr := authstub.LoadEd25519PrivateKeyPEM(edKeyFile)
 		if loadErr != nil {
 			return writeCLIError(stdout, "token.issue", "", "invalid_request")
 		}
-		token, err = pantheon.SignEdDSA(id, priv, kid)
+		token, err = authstub.SignEdDSA(id, priv, kid)
 	}
 	if err != nil {
 		return writeCLIError(stdout, "token.issue", "", "invalid_request")
@@ -188,23 +188,23 @@ func runTokenVerify(args []string, stdout io.Writer) int {
 	})
 }
 
-func buildIdentityVerifier(hmacFile string, edPubEntries, issuers []string) (*pantheon.MultiKeyJWSVerifier, error) {
+func buildIdentityVerifier(hmacFile string, edPubEntries, issuers []string) (*authstub.MultiKeyJWSVerifier, error) {
 	var secret []byte
 	var err error
 	if hmacFile != "" {
-		secret, err = pantheon.LoadHMACSecretFile(hmacFile)
+		secret, err = authstub.LoadHMACSecretFile(hmacFile)
 		if err != nil {
 			return nil, err
 		}
 	}
 	var edKeys map[string]ed25519.PublicKey
 	if len(edPubEntries) > 0 {
-		edKeys, err = pantheon.LoadEd25519PublicKeyMap(edPubEntries)
+		edKeys, err = authstub.LoadEd25519PublicKeyMap(edPubEntries)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return pantheon.NewMultiKeyJWSVerifier(pantheon.VerifierConfig{
+	return authstub.NewMultiKeyJWSVerifier(authstub.VerifierConfig{
 		HMACSecret:     secret,
 		Ed25519Keys:    edKeys,
 		AllowedIssuers: issuers,

@@ -10,7 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/relux-works/haligward-lease/internal/pantheon"
+	"github.com/relux-works/haligward-lease/internal/authstub"
 )
 
 var (
@@ -197,7 +197,7 @@ func (s *Server) handleAuthenticatedJSON(ctx context.Context, raw []byte, httpBe
 	}
 	responseID := earlyResponseID(top, opName)
 
-	var authed *pantheon.PantheonIdentity
+	var authed *authstub.Identity
 	if isHTTP {
 		id, err := s.authenticateToken(ctx, httpBearer)
 		if err != nil {
@@ -717,7 +717,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		subject, okSub := jsonStringValue(data["subject"])
 		role, okRole := jsonStringValue(data["role"])
 		scope, okScope := jsonStringValue(data["scope"])
-		if !okSub || !okRole || !okScope || !pantheon.ValidateSubjectPattern(subject) || !pantheon.ValidateRole(pantheon.Role(role)) || !pantheon.ValidateScope(scope) {
+		if !okSub || !okRole || !okScope || !authstub.ValidateSubjectPattern(subject) || !authstub.ValidateRole(authstub.Role(role)) || !authstub.ValidateScope(scope) {
 			return invalid("invalid_request", false)
 		}
 		if op == "rbac.grant" {
@@ -734,14 +734,14 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		if raw := data["subject"]; len(raw) != 0 {
 			var ok bool
 			subject, ok = jsonStringValue(raw)
-			if !ok || !pantheon.ValidateSubjectPattern(subject) {
+			if !ok || !authstub.ValidateSubjectPattern(subject) {
 				return invalid("invalid_request", false)
 			}
 		}
 		if raw := data["scope"]; len(raw) != 0 {
 			var ok bool
 			scope, ok = jsonStringValue(raw)
-			if !ok || !pantheon.ValidateScope(scope) {
+			if !ok || !authstub.ValidateScope(scope) {
 				return invalid("invalid_request", false)
 			}
 		}

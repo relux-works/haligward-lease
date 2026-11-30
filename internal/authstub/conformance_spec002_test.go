@@ -1,4 +1,4 @@
-package pantheon
+package authstub
 
 import (
 	"context"
@@ -22,15 +22,15 @@ import (
 
 var (
 	testNow    = time.Unix(1_800_000_000, 0)
-	testSecret = []byte("pantheon-test-hmac-secret-0123456789")
+	testSecret = []byte("authstub-test-hmac-secret-0123456789")
 )
 
 func fixedNow() time.Time { return testNow }
 
-func baseIdentity() PantheonIdentity {
-	return PantheonIdentity{
+func baseIdentity() Identity {
+	return Identity{
 		Issuer:      DefaultIssuer,
-		Subject:     "pantheon:agent:build-runner-agent",
+		Subject:     "agent:build-runner-agent",
 		Kind:        KindAgent,
 		RoleProfile: "ap-role-tech-lead",
 		Execution:   "exec-01",
@@ -80,7 +80,7 @@ func rawEdDSA(header, payload string, priv ed25519.PrivateKey) string {
 	return input + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte(input)))
 }
 
-func payloadJSON(t *testing.T, id PantheonIdentity) string {
+func payloadJSON(t *testing.T, id Identity) string {
 	t.Helper()
 	b, err := json.Marshal(id)
 	if err != nil {
@@ -89,7 +89,25 @@ func payloadJSON(t *testing.T, id PantheonIdentity) string {
 	return string(b)
 }
 
-const hsHeader = `{"alg":"HS256","typ":"pantheon+jwt"}`
+const hsHeader = `{"alg":"HS256","typ":"lease-auth-stub+jwt"}`
+
+func TestJWSHeaderTypeIsStubSpecific(t *testing.T) {
+	id := baseIdentity()
+	good, err := SignHS256(id, testSecret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := mustVerifier(t, VerifierConfig{HMACSecret: testSecret})
+	if _, err := verifier.Verify(context.Background(), good); err != nil {
+		t.Fatalf("accepted stub token rejected: %v", err)
+	}
+
+	legacyType := "pan" + "theon+jwt"
+	legacy := rawHS256(`{"alg":"HS256","typ":"`+legacyType+`"}`, payloadJSON(t, id), testSecret)
+	if _, err := verifier.Verify(context.Background(), legacy); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("legacy token type was not rejected as unauthenticated: %v", err)
+	}
+}
 
 func requireUnauthenticated(t *testing.T, err error, reason string) {
 	t.Helper()
@@ -148,8 +166,8 @@ func TestC2_01_SignVerifyRoundTrip(t *testing.T) {
 	}
 }
 
-func minimalIdentity() PantheonIdentity {
-	return PantheonIdentity{
+func minimalIdentity() Identity {
+	return Identity{
 		Subject:   "alice",
 		Kind:      KindHuman,
 		IssuedAt:  testNow.Unix(),
@@ -199,7 +217,7 @@ func TestC2_01_VerifierRejections(t *testing.T) {
 	parts := strings.Split(good, ".")
 	goodPayload := payloadJSON(t, baseIdentity())
 
-	withID := func(mut func(*PantheonIdentity)) string {
+	withID := func(mut func(*Identity)) string {
 		id := baseIdentity()
 		mut(&id)
 		return rawHS256(hsHeader, payloadJSON(t, id), testSecret)
@@ -228,24 +246,24 @@ func TestC2_01_VerifierRejections(t *testing.T) {
 		{"non-canonical-trailing-bits", nonCanonical(good), "encoding"},
 		{"empty-signature", parts[0] + "." + parts[1] + ".", "encoding"},
 
-		{"alg-none", enc(`{"alg":"none","typ":"pantheon+jwt"}`) + "." + parts[1] + "." + parts[2], "unsupported algorithm"},
-		{"alg-empty", rawHS256(`{"alg":"","typ":"pantheon+jwt"}`, goodPayload, testSecret), "unsupported algorithm"},
-		{"alg-rs256", rawHS256(`{"alg":"RS256","typ":"pantheon+jwt"}`, goodPayload, testSecret), "unsupported algorithm"},
-		{"alg-lowercase-hs256", rawHS256(`{"alg":"hs256","typ":"pantheon+jwt"}`, goodPayload, testSecret), "unsupported algorithm"},
+		{"alg-none", enc(`{"alg":"none","typ":"lease-auth-stub+jwt"}`) + "." + parts[1] + "." + parts[2], "unsupported algorithm"},
+		{"alg-empty", rawHS256(`{"alg":"","typ":"lease-auth-stub+jwt"}`, goodPayload, testSecret), "unsupported algorithm"},
+		{"alg-rs256", rawHS256(`{"alg":"RS256","typ":"lease-auth-stub+jwt"}`, goodPayload, testSecret), "unsupported algorithm"},
+		{"alg-lowercase-hs256", rawHS256(`{"alg":"hs256","typ":"lease-auth-stub+jwt"}`, goodPayload, testSecret), "unsupported algorithm"},
 		{"typ-jwt", rawHS256(`{"alg":"HS256","typ":"JWT"}`, goodPayload, testSecret), "unsupported token type"},
 		{"typ-missing", rawHS256(`{"alg":"HS256"}`, goodPayload, testSecret), "unsupported token type"},
-		{"header-unknown-crit", rawHS256(`{"alg":"HS256","typ":"pantheon+jwt","crit":"x"}`, goodPayload, testSecret), "malformed token header"},
-		{"header-duplicate-alg", rawHS256(`{"alg":"none","alg":"HS256","typ":"pantheon+jwt"}`, goodPayload, testSecret), "malformed token header"},
-		{"header-case-variant-key", rawHS256(`{"ALG":"HS256","typ":"pantheon+jwt"}`, goodPayload, testSecret), "malformed token header"},
-		{"header-bad-kid", rawHS256(`{"alg":"HS256","typ":"pantheon+jwt","kid":"../k"}`, goodPayload, testSecret), "malformed key id"},
+		{"header-unknown-crit", rawHS256(`{"alg":"HS256","typ":"lease-auth-stub+jwt","crit":"x"}`, goodPayload, testSecret), "malformed token header"},
+		{"header-duplicate-alg", rawHS256(`{"alg":"none","alg":"HS256","typ":"lease-auth-stub+jwt"}`, goodPayload, testSecret), "malformed token header"},
+		{"header-case-variant-key", rawHS256(`{"ALG":"HS256","typ":"lease-auth-stub+jwt"}`, goodPayload, testSecret), "malformed token header"},
+		{"header-bad-kid", rawHS256(`{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":"../k"}`, goodPayload, testSecret), "malformed key id"},
 
-		{"tampered-header", enc(`{"alg":"HS256","typ":"pantheon+jwt","kid":"x"}`) + "." + parts[1] + "." + parts[2], "invalid signature"},
+		{"tampered-header", enc(`{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":"x"}`) + "." + parts[1] + "." + parts[2], "invalid signature"},
 		{"tampered-payload", parts[0] + "." + enc(strings.Replace(goodPayload, "build-runner-agent", "sysadmin-lead", 1)) + "." + parts[2], "invalid signature"},
 		{"tampered-signature", flipSig(good), "invalid signature"},
 		{"truncated-signature", parts[0] + "." + parts[1] + "." + parts[2][:20], "invalid signature"},
 		{"wrong-hmac-secret", rawHS256(hsHeader, goodPayload, []byte("another-secret-0123456789abcdef")), "invalid signature"},
-		{"eddsa-unknown-kid", rawEdDSA(`{"alg":"EdDSA","typ":"pantheon+jwt","kid":"k2"}`, goodPayload, priv), "unknown key id"},
-		{"eddsa-wrong-key", rawEdDSA(`{"alg":"EdDSA","typ":"pantheon+jwt","kid":"k1"}`, goodPayload, otherPriv), "invalid signature"},
+		{"eddsa-unknown-kid", rawEdDSA(`{"alg":"EdDSA","typ":"lease-auth-stub+jwt","kid":"k2"}`, goodPayload, priv), "unknown key id"},
+		{"eddsa-wrong-key", rawEdDSA(`{"alg":"EdDSA","typ":"lease-auth-stub+jwt","kid":"k1"}`, goodPayload, otherPriv), "invalid signature"},
 		{"hs256-keyed-with-ed-pubkey", rawHS256(hsHeader, goodPayload, pub), "invalid signature"},
 
 		{"payload-trailing-garbage", rawHS256(hsHeader, goodPayload+"x", testSecret), "malformed token payload"},
@@ -253,40 +271,40 @@ func TestC2_01_VerifierRejections(t *testing.T) {
 		{"payload-duplicate-sub", rawHS256(hsHeader, strings.Replace(goodPayload, `{`, `{"sub":"sysadmin-lead",`, 1), testSecret), "malformed token payload"},
 		{"payload-case-variant-sub", rawHS256(hsHeader, strings.Replace(goodPayload, `"sub"`, `"Sub"`, 1), testSecret), "malformed token payload"},
 		{"payload-unknown-aud", rawHS256(hsHeader, strings.Replace(goodPayload, `{`, `{"aud":"x",`, 1), testSecret), "malformed token payload"},
-		{"payload-null-sub", rawHS256(hsHeader, strings.Replace(goodPayload, `"sub":"pantheon:agent:build-runner-agent"`, `"sub":null`, 1), testSecret), "malformed token payload"},
+		{"payload-null-sub", rawHS256(hsHeader, strings.Replace(goodPayload, `"sub":"agent:build-runner-agent"`, `"sub":null`, 1), testSecret), "malformed token payload"},
 		{"payload-array", rawHS256(hsHeader, `[]`, testSecret), "malformed token payload"},
 		{"payload-float-exp", rawHS256(hsHeader, strings.Replace(goodPayload, `"exp":1800000600`, `"exp":1800000600.0`, 1), testSecret), "malformed token payload"},
 		{"payload-string-exp", rawHS256(hsHeader, strings.Replace(goodPayload, `"exp":1800000600`, `"exp":"1800000600"`, 1), testSecret), "malformed token payload"},
 
-		{"expired-beyond-skew", withID(func(id *PantheonIdentity) { id.ExpiresAt = testNow.Unix() - 31 }), "token expired"},
-		{"iat-future-beyond-skew", withID(func(id *PantheonIdentity) {
+		{"expired-beyond-skew", withID(func(id *Identity) { id.ExpiresAt = testNow.Unix() - 31 }), "token expired"},
+		{"iat-future-beyond-skew", withID(func(id *Identity) {
 			id.IssuedAt = testNow.Unix() + 31
 			id.ExpiresAt = testNow.Unix() + 600
 		}), "issued in the future"},
-		{"exp-negative", withID(func(id *PantheonIdentity) { id.IssuedAt = 1; id.ExpiresAt = -1 }), "invalid claim exp"},
-		{"iat-zero", withID(func(id *PantheonIdentity) { id.IssuedAt = 0 }), "invalid claim iat"},
-		{"exp-equals-iat", withID(func(id *PantheonIdentity) { id.ExpiresAt = id.IssuedAt }), "invalid claim exp"},
-		{"unknown-issuer", withID(func(id *PantheonIdentity) { id.Issuer = "evil-pantheon" }), "issuer not allowed"},
-		{"sub-uppercase", withID(func(id *PantheonIdentity) { id.Subject = "Sysadmin-Lead" }), "invalid claim sub"},
-		{"sub-space", withID(func(id *PantheonIdentity) { id.Subject = "sysadmin lead" }), "invalid claim sub"},
-		{"sub-path-traversal", withID(func(id *PantheonIdentity) { id.Subject = "pantheon/../root" }), "invalid claim sub"},
-		{"sub-leading-dotdot", withID(func(id *PantheonIdentity) { id.Subject = "../etc/passwd" }), "invalid claim sub"},
-		{"sub-shell", withID(func(id *PantheonIdentity) { id.Subject = "a;rm" }), "invalid claim sub"},
-		{"sub-empty", withID(func(id *PantheonIdentity) { id.Subject = "" }), "invalid claim sub"},
-		{"sub-too-long", withID(func(id *PantheonIdentity) { id.Subject = strings.Repeat("a", 129) }), "invalid claim sub"},
-		{"kind-invalid", withID(func(id *PantheonIdentity) { id.Kind = "robot" }), "invalid claim kind"},
-		{"kind-case", withID(func(id *PantheonIdentity) { id.Kind = "Agent" }), "invalid claim kind"},
-		{"execution-invalid", withID(func(id *PantheonIdentity) { id.Execution = "Exec 1" }), "invalid claim execution"},
-		{"supervisor-invalid", withID(func(id *PantheonIdentity) { id.Supervisor = "Boss!" }), "invalid claim supervisor"},
-		{"role-profile-invalid", withID(func(id *PantheonIdentity) { id.RoleProfile = "ap role" }), "invalid claim role_profile"},
-		{"host-invalid", withID(func(id *PantheonIdentity) { id.Host = "host/evil" }), "invalid claim host"},
-		{"jti-invalid", withID(func(id *PantheonIdentity) { id.TokenID = "jti with space" }), "invalid claim jti"},
+		{"exp-negative", withID(func(id *Identity) { id.IssuedAt = 1; id.ExpiresAt = -1 }), "invalid claim exp"},
+		{"iat-zero", withID(func(id *Identity) { id.IssuedAt = 0 }), "invalid claim iat"},
+		{"exp-equals-iat", withID(func(id *Identity) { id.ExpiresAt = id.IssuedAt }), "invalid claim exp"},
+		{"unknown-issuer", withID(func(id *Identity) { id.Issuer = "evil-authstub" }), "issuer not allowed"},
+		{"sub-uppercase", withID(func(id *Identity) { id.Subject = "Sysadmin-Lead" }), "invalid claim sub"},
+		{"sub-space", withID(func(id *Identity) { id.Subject = "sysadmin lead" }), "invalid claim sub"},
+		{"sub-path-traversal", withID(func(id *Identity) { id.Subject = "subject/../root" }), "invalid claim sub"},
+		{"sub-leading-dotdot", withID(func(id *Identity) { id.Subject = "../etc/passwd" }), "invalid claim sub"},
+		{"sub-shell", withID(func(id *Identity) { id.Subject = "a;rm" }), "invalid claim sub"},
+		{"sub-empty", withID(func(id *Identity) { id.Subject = "" }), "invalid claim sub"},
+		{"sub-too-long", withID(func(id *Identity) { id.Subject = strings.Repeat("a", 129) }), "invalid claim sub"},
+		{"kind-invalid", withID(func(id *Identity) { id.Kind = "robot" }), "invalid claim kind"},
+		{"kind-case", withID(func(id *Identity) { id.Kind = "Agent" }), "invalid claim kind"},
+		{"execution-invalid", withID(func(id *Identity) { id.Execution = "Exec 1" }), "invalid claim execution"},
+		{"supervisor-invalid", withID(func(id *Identity) { id.Supervisor = "Boss!" }), "invalid claim supervisor"},
+		{"role-profile-invalid", withID(func(id *Identity) { id.RoleProfile = "ap role" }), "invalid claim role_profile"},
+		{"host-invalid", withID(func(id *Identity) { id.Host = "host/evil" }), "invalid claim host"},
+		{"jti-invalid", withID(func(id *Identity) { id.TokenID = "jti with space" }), "invalid claim jti"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := v.Verify(ctx, tc.token)
 			requireUnauthenticated(t, err, tc.reason)
-			if got != (PantheonIdentity{}) {
+			if got != (Identity{}) {
 				t.Fatalf("rejected token leaked claims: %+v", got)
 			}
 		})
@@ -310,9 +328,9 @@ func nonCanonical(tok string) string {
 // is rejected (covered in TestC2_01_VerifierRejections).
 func TestC2_01_ClockSkewBoundary(t *testing.T) {
 	v := mustVerifier(t, VerifierConfig{HMACSecret: testSecret})
-	for name, mut := range map[string]func(*PantheonIdentity){
-		"exp-30s-ago": func(id *PantheonIdentity) { id.ExpiresAt = testNow.Unix() - 30; id.IssuedAt = testNow.Unix() - 300 },
-		"iat-30s-ahead": func(id *PantheonIdentity) {
+	for name, mut := range map[string]func(*Identity){
+		"exp-30s-ago": func(id *Identity) { id.ExpiresAt = testNow.Unix() - 30; id.IssuedAt = testNow.Unix() - 300 },
+		"iat-30s-ahead": func(id *Identity) {
 			id.IssuedAt = testNow.Unix() + 30
 			id.ExpiresAt = testNow.Unix() + 300
 		},
@@ -359,9 +377,9 @@ func TestC2_01_AlgorithmRequiresConfiguredKey(t *testing.T) {
 // Claim: a custom issuer allowlist replaces the default: listed issuers
 // verify, the default issuer is then rejected.
 func TestC2_01_IssuerAllowlist(t *testing.T) {
-	v := mustVerifier(t, VerifierConfig{HMACSecret: testSecret, AllowedIssuers: []string{"pantheon-sso"}})
+	v := mustVerifier(t, VerifierConfig{HMACSecret: testSecret, AllowedIssuers: []string{"authstub-sso"}})
 	id := baseIdentity()
-	id.Issuer = "pantheon-sso"
+	id.Issuer = "authstub-sso"
 	tok, _ := SignHS256(id, testSecret, "")
 	if _, err := v.Verify(context.Background(), tok); err != nil {
 		t.Fatalf("allowed issuer rejected: %v", err)
@@ -420,45 +438,28 @@ func TestC2_01_SignerValidation(t *testing.T) {
 	}
 }
 
-// TestC2_DefaultAndExplicitIssuerAllowLists verifies migration compatibility and strict configured allowlists.
+// TestC2_DefaultAndExplicitIssuerAllowLists verifies the default issuer and explicit provider allowlists.
 func TestC2_DefaultAndExplicitIssuerAllowLists(t *testing.T) {
 	defaultVerifier := mustVerifier(t, VerifierConfig{HMACSecret: testSecret})
-	for _, issuer := range []string{DefaultIssuer, LegacyArchonIssuer} {
-		id := baseIdentity()
-		id.Issuer = issuer
-		tok, err := SignHS256(id, testSecret, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got, err := defaultVerifier.Verify(context.Background(), tok); err != nil || got.Issuer != issuer {
-			t.Errorf("default verifier rejected %q: identity=%+v err=%v", issuer, got, err)
-		}
-	}
-	unknown := baseIdentity()
-	unknown.Issuer = "evil-issuer"
-	tok, err := SignHS256(unknown, testSecret, "")
+	custom := baseIdentity()
+	custom.Issuer = "custom-sso"
+	tok, err := SignHS256(custom, testSecret, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := defaultVerifier.Verify(context.Background(), tok); !errors.Is(err, ErrUnauthenticated) {
-		t.Fatalf("default verifier accepted unknown issuer: %v", err)
+		t.Fatalf("default verifier accepted custom issuer: %v", err)
 	}
-	strict := mustVerifier(t, VerifierConfig{HMACSecret: testSecret, AllowedIssuers: []string{DefaultIssuer}})
-	legacy := baseIdentity()
-	legacy.Issuer = LegacyArchonIssuer
-	tok, err = SignHS256(legacy, testSecret, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := strict.Verify(context.Background(), tok); !errors.Is(err, ErrUnauthenticated) {
-		t.Fatalf("strict verifier accepted legacy issuer: %v", err)
+	customVerifier := mustVerifier(t, VerifierConfig{HMACSecret: testSecret, AllowedIssuers: []string{"custom-sso"}})
+	if got, err := customVerifier.Verify(context.Background(), tok); err != nil || got.Issuer != "custom-sso" {
+		t.Fatalf("explicit issuer allowlist rejected custom issuer: identity=%+v err=%v", got, err)
 	}
 }
 
 // Claim: the field validators accept the documented examples and reject
 // uppercase, whitespace, shell syntax, empty and over-long inputs.
 func TestC2_01_FieldValidators(t *testing.T) {
-	for _, s := range []string{"sysadmin-lead", "haligward-lease-lead", "pantheon:agent:build-runner-agent", "pantheon:human:alice", "a", strings.Repeat("a", 128)} {
+	for _, s := range []string{"sysadmin-lead", "haligward-lease-lead", "agent:build-runner-agent", "human:alice", "a", strings.Repeat("a", 128)} {
 		if !ValidateSubject(s) {
 			t.Errorf("ValidateSubject(%q) = false", s)
 		}
@@ -488,7 +489,7 @@ func TestC2_01_FieldValidators(t *testing.T) {
 			t.Errorf("ValidateKind(%q) = true", k)
 		}
 	}
-	for _, s := range []string{"haligward-pantheon", "archon-pantheon", "https://sso.example/realm"} {
+	for _, s := range []string{DefaultIssuer, "custom-sso", "https://sso.example/realm"} {
 		if !ValidateIssuer(s) {
 			t.Errorf("ValidateIssuer(%q) = false", s)
 		}
@@ -528,7 +529,7 @@ func TestC2_02_KeyRotation(t *testing.T) {
 	}
 
 	// A token claiming the new kid but signed by the old key is a forgery.
-	forged := rawEdDSA(`{"alg":"EdDSA","typ":"pantheon+jwt","kid":"2026-11"}`, payloadJSON(t, baseIdentity()), oldPriv)
+	forged := rawEdDSA(`{"alg":"EdDSA","typ":"lease-auth-stub+jwt","kid":"2026-11"}`, payloadJSON(t, baseIdentity()), oldPriv)
 	_, err = retired.Verify(context.Background(), forged)
 	requireUnauthenticated(t, err, "invalid signature")
 }
@@ -713,10 +714,10 @@ func TestC2_02_ErrorsDoNotLeakSecretsOrTokens(t *testing.T) {
 		good + "x", good[:len(good)-2], expTok, otherTok, evilTok, futureTok,
 		"TOKENSECRET." + parts[1] + "." + parts[2],
 		"", good + "." + good, strings.Repeat("A", MaxTokenBytes+1),
-		rawHS256(`{"alg":"none","typ":"pantheon+jwt"}`, payload, secret),
+		rawHS256(`{"alg":"none","typ":"lease-auth-stub+jwt"}`, payload, secret),
 		rawHS256(`{"alg":"HS256","typ":"JWT"}`, payload, secret),
-		rawHS256(`{"alg":"HS256","typ":"pantheon+jwt","kid":"LEAK/KID"}`, payload, secret),
-		rawEdDSA(`{"alg":"EdDSA","typ":"pantheon+jwt","kid":"leakkid"}`, payload, ed25519.NewKeyFromSeed(make([]byte, 32))),
+		rawHS256(`{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":"LEAK/KID"}`, payload, secret),
+		rawEdDSA(`{"alg":"EdDSA","typ":"lease-auth-stub+jwt","kid":"leakkid"}`, payload, ed25519.NewKeyFromSeed(make([]byte, 32))),
 		parts[0] + "." + enc(`{"sub":"LEAKSUB"}`) + "." + parts[2],
 		rawHS256(hsHeader, `{"LEAKKEY":1}`, secret),
 		rawHS256(hsHeader, strings.Replace(payloadJSON(t, baseIdentity()), "build-runner-agent", "LEAK SUB", 1), secret),
@@ -773,7 +774,7 @@ func TestC2_04_ValidateScopeAndSubjectPattern(t *testing.T) {
 			t.Errorf("ValidateScope(%q) = true", s)
 		}
 	}
-	for _, s := range []string{"sysadmin-lead", "role:ap-role-sysadmin", "pantheon:human:alice"} {
+	for _, s := range []string{"sysadmin-lead", "role:ap-role-sysadmin", "human:alice"} {
 		if !ValidateSubjectPattern(s) {
 			t.Errorf("ValidateSubjectPattern(%q) = false", s)
 		}
@@ -832,15 +833,15 @@ func TestC2_04_ScopeMatches(t *testing.T) {
 
 // Principals used by the RBAC matrix.
 var (
-	idSysadmin  = PantheonIdentity{Subject: "sysadmin-lead", Kind: KindAgent}
-	idRoleAdmin = PantheonIdentity{Subject: "pantheon:agent:ops-bot", Kind: KindAgent, RoleProfile: "ap-role-sysadmin"}
-	idCodex     = PantheonIdentity{Subject: "build-runner-agent", Kind: KindAgent, RoleProfile: "development_go_developer"}
-	idAlice     = PantheonIdentity{Subject: "alice", Kind: KindHuman}
-	idHardware  = PantheonIdentity{Subject: "hardware-lead", Kind: KindAgent}
-	idPulse     = PantheonIdentity{Subject: "haligward-pulse", Kind: KindService}
-	idTagAdmin  = PantheonIdentity{Subject: "hardware-admin", Kind: KindAgent}
-	idStranger  = PantheonIdentity{Subject: "stranger", Kind: KindAgent}
-	idRoleImpos = PantheonIdentity{Subject: "role:ap-role-sysadmin", Kind: KindAgent}
+	idSysadmin  = Identity{Subject: "sysadmin-lead", Kind: KindAgent}
+	idRoleAdmin = Identity{Subject: "agent:ops-bot", Kind: KindAgent, RoleProfile: "ap-role-sysadmin"}
+	idCodex     = Identity{Subject: "build-runner-agent", Kind: KindAgent, RoleProfile: "development_go_developer"}
+	idAlice     = Identity{Subject: "alice", Kind: KindHuman}
+	idHardware  = Identity{Subject: "hardware-lead", Kind: KindAgent}
+	idPulse     = Identity{Subject: "haligward-pulse", Kind: KindService}
+	idTagAdmin  = Identity{Subject: "hardware-admin", Kind: KindAgent}
+	idStranger  = Identity{Subject: "stranger", Kind: KindAgent}
+	idRoleImpos = Identity{Subject: "role:ap-role-sysadmin", Kind: KindAgent}
 )
 
 func matrixGrants() []Grant {
@@ -887,7 +888,7 @@ func TestC2_04_EffectiveRole(t *testing.T) {
 	g := matrixGrants()
 	cases := []struct {
 		name string
-		id   PantheonIdentity
+		id   Identity
 		tag  string
 		want Role
 	}{
@@ -931,7 +932,7 @@ func TestC2_05_AuthorizeMatrix(t *testing.T) {
 	)
 	type row struct {
 		name   string
-		id     PantheonIdentity
+		id     Identity
 		action Action
 		tag    string
 		owner  string
@@ -1012,7 +1013,7 @@ func TestC2_05_AuthorizeMatrix(t *testing.T) {
 		// Unknown action / malformed identity / impostor.
 		{"sysadmin unknown action", idSysadmin, Action("lease.steal"), wm, noOwner, false},
 		{"sysadmin empty action", idSysadmin, Action(""), wm, noOwner, false},
-		{"empty subject", PantheonIdentity{RoleProfile: "ap-role-sysadmin"}, ActionServiceStatus, "", noOwner, false},
+		{"empty subject", Identity{RoleProfile: "ap-role-sysadmin"}, ActionServiceStatus, "", noOwner, false},
 		{"role-subject impostor", idRoleImpos, ActionRBACGrant, "", noOwner, false},
 		{"stranger malformed grants", idStranger, ActionServiceStatus, "", noOwner, false},
 	}
@@ -1048,7 +1049,7 @@ func TestC2_05_WatcherDeniedAllMutations(t *testing.T) {
 func TestC2_05_ConsumerDeniedAdminOps(t *testing.T) {
 	g := matrixGrants()
 	for _, a := range adminOnlyActions {
-		for _, id := range []PantheonIdentity{idCodex, idAlice, idHardware} {
+		for _, id := range []Identity{idCodex, idAlice, idHardware} {
 			for _, tag := range []string{"", "build-host.go-test", "lab-host.usb-reader-a"} {
 				if Authorize(id, g, a, tag, id.Subject) {
 					t.Errorf("consumer %s allowed %s on %q", id.Subject, a, tag)
@@ -1069,7 +1070,7 @@ func TestC2_05_ConsumerDeniedAdminOps(t *testing.T) {
 // principal, including would-be admins.
 func TestC2_06_ZeroGrantDefaultDeny(t *testing.T) {
 	for _, grants := range [][]Grant{nil, {}} {
-		for _, id := range []PantheonIdentity{idSysadmin, idRoleAdmin, idCodex, idPulse} {
+		for _, id := range []Identity{idSysadmin, idRoleAdmin, idCodex, idPulse} {
 			for _, a := range allActions {
 				for _, tag := range []string{"", "build-host.go-test"} {
 					if Authorize(id, grants, a, tag, id.Subject) {

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relux-works/haligward-lease/internal/authstub"
 	"github.com/relux-works/haligward-lease/internal/lease"
-	"github.com/relux-works/haligward-lease/internal/pantheon"
 )
 
-// TestC1HTTPCLICommands proves the requested management and lease CLI commands work through explicit URL and environment transport against one live HTTP-enabled service authenticated via Pantheon tokens.
+// TestC1HTTPCLICommands proves the requested management and lease CLI commands work through explicit URL and environment transport against one live HTTP-enabled service authenticated with identity tokens.
 func TestC1HTTPCLICommands(t *testing.T) {
 	created, err := os.MkdirTemp("", "al-")
 	if err != nil {
@@ -26,20 +26,20 @@ func TestC1HTTPCLICommands(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 
 	secret := []byte("conformance-spec001-cli-secret-32bytes")
-	verifier, err := pantheon.NewMultiKeyJWSVerifier(pantheon.VerifierConfig{HMACSecret: secret})
+	verifier, err := authstub.NewMultiKeyJWSVerifier(authstub.VerifierConfig{HMACSecret: secret})
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	adminToken, err := pantheon.SignHS256(pantheon.PantheonIdentity{
-		Subject: "cli-admin", Kind: pantheon.KindAgent, RoleProfile: "ap-role-sysadmin",
+	adminToken, err := authstub.SignHS256(authstub.Identity{
+		Subject: "cli-admin", Kind: authstub.KindAgent, RoleProfile: "ap-role-sysadmin",
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
 	}, secret, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	userToken, err := pantheon.SignHS256(pantheon.PantheonIdentity{
-		Subject: "cli-user", Kind: pantheon.KindHuman,
+	userToken, err := authstub.SignHS256(authstub.Identity{
+		Subject: "cli-user", Kind: authstub.KindHuman,
 		IssuedAt: now.Unix(), ExpiresAt: now.Add(time.Hour).Unix(),
 	}, secret, "")
 	if err != nil {

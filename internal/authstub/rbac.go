@@ -1,4 +1,4 @@
-package pantheon
+package authstub
 
 import (
 	"regexp"
@@ -154,7 +154,7 @@ func ScopeMatches(scope, targetTag string) bool {
 
 // SubjectMatches reports whether grantSubject designates id, either by exact
 // subject or by "role:<profile>" matching id.RoleProfile.
-func SubjectMatches(grantSubject string, id PantheonIdentity) bool {
+func SubjectMatches(grantSubject string, id Identity) bool {
 	if !ValidateSubjectPattern(grantSubject) {
 		return false
 	}
@@ -166,7 +166,7 @@ func SubjectMatches(grantSubject string, id PantheonIdentity) bool {
 
 // EffectiveRole returns the highest role granted to id whose scope covers
 // targetTag. Malformed grants are ignored (fail closed).
-func EffectiveRole(id PantheonIdentity, grants []Grant, targetTag string) (Role, bool) {
+func EffectiveRole(id Identity, grants []Grant, targetTag string) (Role, bool) {
 	if !ValidateSubject(id.Subject) {
 		return "", false
 	}
@@ -185,7 +185,7 @@ func EffectiveRole(id PantheonIdentity, grants []Grant, targetTag string) (Role,
 // Authorize decides whether id may perform action on targetTag. ownerSub is
 // the subject owning the affected lease ("" when unknown or unattributed).
 // The decision is default-deny.
-func Authorize(id PantheonIdentity, grants []Grant, action Action, targetTag string, ownerSub string) bool {
+func Authorize(id Identity, grants []Grant, action Action, targetTag string, ownerSub string) bool {
 	if !ValidateSubject(id.Subject) {
 		return false
 	}
