@@ -71,13 +71,36 @@ func runWithTransport(args []string, stdout, stderr io.Writer, baseURL, token st
 		}
 		return runServeConfig(stderr, config)
 	}
+	if len(args) > 0 && args[0] == "auth" {
+		return runAuthCommand(args[1:], baseURL, token, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "sso" {
+		return runSSOCommand(args[1:], baseURL, token, stdout, stderr)
+	}
+	if isServiceLifecycleInvocation(args) {
+		return runServiceCommand(args[1:], baseURL, token, stdout, stderr, defaultLeaseServiceDeps())
+	}
 	args, baseURL, token, err := extractTransportFlags(args, baseURL, token)
 	if err != nil {
 		return writeCLIError(stdout, "cli", "", "invalid_request")
 	}
+	if len(args) > 0 && args[0] == "auth" {
+		return runAuthCommand(args[1:], baseURL, token, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "sso" {
+		return runSSOCommand(args[1:], baseURL, token, stdout, stderr)
+	}
+	if isServiceLifecycleInvocation(args) {
+		return runServiceCommand(args[1:], baseURL, token, stdout, stderr, defaultLeaseServiceDeps())
+	}
 	if baseURL != "" {
 		if !validHTTPBaseURL(baseURL) {
 			return writeCLIError(stdout, "cli", "", "invalid_request")
+		}
+		if token == "" {
+			if cachedTok, _, cerr := resolveActiveBearer(baseURL, "", "", stderr); cerr == nil && cachedTok != "" {
+				token = cachedTok
+			}
 		}
 		request, parseErr := buildRequestWithAuth(args, token != "")
 		if parseErr != nil {
@@ -186,14 +209,40 @@ func runServeConfig(stderr io.Writer, config lease.Config) int {
 }
 
 func parseServeConfig(args []string) (lease.Config, error) {
-	config := lease.Config{Callbacks: map[string][]string{}}
+	config := lease.Config{
+		Callbacks:         map[string][]string{},
+		AuthProvider:      firstNonEmptyEnv("HALIGWARD_LEASE_AUTH_PROVIDER"),
+		SealLinkServiceID: firstNonEmptyEnv("HALIGWARD_LEASE_SEALLINK_SERVICE_ID"),
+		SealLinkRegistry:  firstNonEmptyEnv("HALIGWARD_LEASE_SEALLINK_REGISTRY"),
+		SealLinkNetwork:   firstNonEmptyEnv("HALIGWARD_LEASE_SEALLINK_NETWORK"),
+		SealLinkGenesis:   firstNonEmptyEnv("HALIGWARD_LEASE_SEALLINK_GENESIS"),
+		SealLinkStateFile: firstNonEmptyEnv("HALIGWARD_LEASE_SEALLINK_STATE_FILE"),
+	}
+	if raw := firstNonEmptyEnv("HALIGWARD_LEASE_SUPERADMIN_TTL"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Second {
+			return lease.Config{}, errors.New("invalid superadmin ttl")
+		}
+		config.SuperadminTTL = d
+	}
+	if raw := firstNonEmptyEnv("HALIGWARD_LEASE_SESSION_TTL"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Second {
+			return lease.Config{}, errors.New("invalid session ttl")
+		}
+		config.SessionTTL = d
+	}
 	seen := map[string]bool{}
 	var hmacSecretFile string
 	var ed25519Pubs []string
 	var issuers []string
 	var bootstrapAdmins []string
+	var bootstrapSuperadmins []string
 	if envAdmins := firstNonEmptyEnv("HALIGWARD_LEASE_BOOTSTRAP_ADMIN", "ARCHON_LEASE_BOOTSTRAP_ADMIN", "SWARMA_LEASE_BOOTSTRAP_ADMIN"); envAdmins != "" {
 		bootstrapAdmins = append(bootstrapAdmins, envAdmins)
+	}
+	if envSuper := firstNonEmptyEnv("HALIGWARD_LEASE_SEALLINK_BOOTSTRAP_SUPERADMIN"); envSuper != "" {
+		bootstrapSuperadmins = append(bootstrapSuperadmins, envSuper)
 	}
 	for i := 0; i < len(args); i++ {
 		name, inline, hasInline := strings.Cut(args[i], "=")
@@ -205,7 +254,7 @@ func parseServeConfig(args []string) (lease.Config, error) {
 			config.RBACEnforce = true
 			continue
 		}
-		if name != "--callback" && name != "--listen" && name != "--state-dir" && name != "--socket" && name != "--tls-cert" && name != "--tls-key" && name != "--tls-client-ca" && name != "--webhook-secret-file" && name != "--sanctuary-bin" && name != "--hmac-secret-file" && name != "--ed25519-pub" && name != "--issuer" && name != "--bootstrap-admin" {
+		if name != "--callback" && name != "--listen" && name != "--state-dir" && name != "--socket" && name != "--tls-cert" && name != "--tls-key" && name != "--tls-client-ca" && name != "--webhook-secret-file" && name != "--sanctuary-bin" && name != "--hmac-secret-file" && name != "--ed25519-pub" && name != "--issuer" && name != "--bootstrap-admin" && name != "--auth-provider" && name != "--seallink-service-id" && name != "--seallink-registry" && name != "--seallink-network" && name != "--seallink-genesis" && name != "--seallink-bootstrap-superadmin" && name != "--seallink-state-file" && name != "--superadmin-ttl" && name != "--session-ttl" {
 			return lease.Config{}, errors.New("unknown serve flag")
 		}
 		value := inline
@@ -219,7 +268,7 @@ func parseServeConfig(args []string) (lease.Config, error) {
 		if value == "" {
 			return lease.Config{}, errors.New("empty serve flag value")
 		}
-		repeatable := name == "--callback" || name == "--ed25519-pub" || name == "--issuer" || name == "--bootstrap-admin"
+		repeatable := name == "--callback" || name == "--ed25519-pub" || name == "--issuer" || name == "--bootstrap-admin" || name == "--seallink-bootstrap-superadmin"
 		if !repeatable && seen[name] {
 			return lease.Config{}, errors.New("duplicate serve flag")
 		}
@@ -253,6 +302,32 @@ func parseServeConfig(args []string) (lease.Config, error) {
 			issuers = append(issuers, value)
 		case "--bootstrap-admin":
 			bootstrapAdmins = append(bootstrapAdmins, value)
+		case "--auth-provider":
+			config.AuthProvider = value
+		case "--seallink-service-id":
+			config.SealLinkServiceID = value
+		case "--seallink-registry":
+			config.SealLinkRegistry = value
+		case "--seallink-network":
+			config.SealLinkNetwork = value
+		case "--seallink-genesis":
+			config.SealLinkGenesis = value
+		case "--seallink-bootstrap-superadmin":
+			bootstrapSuperadmins = append(bootstrapSuperadmins, value)
+		case "--seallink-state-file":
+			config.SealLinkStateFile = value
+		case "--superadmin-ttl":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < time.Second {
+				return lease.Config{}, errors.New("invalid superadmin ttl")
+			}
+			config.SuperadminTTL = d
+		case "--session-ttl":
+			d, err := time.ParseDuration(value)
+			if err != nil || d < time.Second {
+				return lease.Config{}, errors.New("invalid session ttl")
+			}
+			config.SessionTTL = d
 		case "--callback":
 			key, path, ok := strings.Cut(value, "=")
 			if !ok || !validTagID(key) || !filepath.IsAbs(path) {
@@ -276,6 +351,9 @@ func parseServeConfig(args []string) (lease.Config, error) {
 	}
 	if len(bootstrapAdmins) > 0 {
 		config.BootstrapAdmins = bootstrapAdmins
+	}
+	if len(bootstrapSuperadmins) > 0 {
+		config.SealLinkBootstrapSuperadmins = bootstrapSuperadmins
 	}
 	return config, nil
 }

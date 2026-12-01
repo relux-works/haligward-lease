@@ -14,7 +14,7 @@ This is the public repository for [Haligward Lease](https://github.com/relux-wor
 
 Haligward Lease is a cross-machine resource leasing service. It exposes a local Unix socket and an HTTP/JSON API for clients on other machines. Pool policies must remain dynamic and support per-pool lease, wait, priority, and concurrency limits. Expiry and preemption actively trigger eviction hooks, including webhooks, Sanctuary notifications, and allowlisted callbacks.
 
-Every authenticated mutation and lease reservation is bound to an identity verified through the pluggable `authstub.IdentityVerifier` interface. The temporary local JWS stub in `internal/authstub` uses `typ: "lease-auth-stub+jwt"` and default issuer `haligward-lease-auth-stub`; it is ready for future `seallink-sso` integration. Enforce the `admin`, `consumer`, and `watcher` RBAC roles.
+Every authenticated mutation and lease reservation is bound to an identity verified through SealLink SSO (`github.com/relux-works/seallink-sso/pkg/seallinksso` + `pkg/rbacadmin`, default when `--seallink-service-id` is configured) or the opt-in local JWS stub in `internal/authstub` (`authstub.IdentityVerifier`, `typ: "lease-auth-stub+jwt"`, default issuer `haligward-lease-auth-stub`). Enforce `superadmin`/`admin`/`user`/`guest` SSO roles alongside the `admin`, `consumer`, and `watcher` pool RBAC roles.
 
 ## Backwards-compatibility invariants
 

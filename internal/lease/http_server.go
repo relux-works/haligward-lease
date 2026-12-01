@@ -55,17 +55,20 @@ func (s *Server) HTTPAddr() string {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
-		writeHTTPJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if s.handleSSORoute(w, r) {
 		return
 	}
-	// Fail-closed authentication on every HTTP route except GET /healthz (AL-ID-005).
+	// Fail-closed authentication on every HTTP route except public discovery/auth routes (AL-ID-005 / AL-SSO-006).
 	bearer, authErr := parseBearerToken(r.Header.Get("Authorization"))
 	if authErr != nil {
 		writeHTTPResponse(w, response("protocol", "", "error", "unauthenticated", emptyData()))
 		return
 	}
-	if _, verifyErr := s.authenticateToken(r.Context(), bearer); verifyErr != nil {
+	if _, verifyErr := s.authenticateCaller(r.Context(), bearer); verifyErr != nil {
+		if errors.Is(verifyErr, errForbidden) {
+			writeHTTPResponse(w, response("protocol", "", "error", "forbidden", emptyData()))
+			return
+		}
 		writeHTTPResponse(w, response("protocol", "", "error", "unauthenticated", emptyData()))
 		return
 	}

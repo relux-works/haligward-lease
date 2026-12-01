@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"regexp"
 	"strconv"
@@ -197,13 +198,17 @@ func (s *Server) handleAuthenticatedJSON(ctx context.Context, raw []byte, httpBe
 	}
 	responseID := earlyResponseID(top, opName)
 
-	var authed *authstub.Identity
+	var authedCaller *authCaller
 	if isHTTP {
-		id, err := s.authenticateToken(ctx, httpBearer)
+		caller, err := s.authenticateCaller(ctx, httpBearer)
 		if err != nil {
-			return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
+			code := "unauthenticated"
+			if errors.Is(err, errForbidden) {
+				code = "forbidden"
+			}
+			return response(responseOp, responseID, "error", code, emptyData()), false
 		}
-		authed = &id
+		authedCaller = &caller
 	} else {
 		rawAuth, hasAuth := top["auth_token"]
 		if hasAuth {
@@ -211,11 +216,15 @@ func (s *Server) handleAuthenticatedJSON(ctx context.Context, raw []byte, httpBe
 			if !ok || tokenStr == "" {
 				return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
 			}
-			id, err := s.authenticateToken(ctx, tokenStr)
+			caller, err := s.authenticateCaller(ctx, tokenStr)
 			if err != nil {
-				return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
+				code := "unauthenticated"
+				if errors.Is(err, errForbidden) {
+					code = "forbidden"
+				}
+				return response(responseOp, responseID, "error", code, emptyData()), false
 			}
-			authed = &id
+			authedCaller = &caller
 		} else if s.config.RBACEnforce {
 			return response(responseOp, responseID, "error", "unauthenticated", emptyData()), false
 		}
@@ -264,7 +273,8 @@ func (s *Server) handleAuthenticatedJSON(ctx context.Context, raw []byte, httpBe
 		return response(opName, responseID, "error", "invalid_request", emptyData()), false
 	}
 
-	if authed != nil {
+	if authedCaller != nil {
+		authed := &authedCaller.identity
 		if opAcceptsRequesterID(opName) {
 			if rawCaller, present := rawData["requester_id"]; present {
 				caller, ok := jsonStringValue(rawCaller)
@@ -283,7 +293,7 @@ func (s *Server) handleAuthenticatedJSON(ctx context.Context, raw []byte, httpBe
 				rawData["notify_sanctuary_supervisor"] = mustJSON(authed.Supervisor)
 			}
 		}
-		allowed, authErrCode := s.authorizeIdentity(*authed, opName, requestID, rawData)
+		allowed, authErrCode := s.authorizeCaller(*authedCaller, opName, requestID, rawData)
 		if authErrCode != "" {
 			return response(opName, responseID, "error", authErrCode, emptyData()), false
 		}

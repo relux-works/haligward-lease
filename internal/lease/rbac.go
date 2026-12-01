@@ -8,6 +8,7 @@ import (
 
 	"github.com/relux-works/haligward-lease/internal/authstub"
 	"github.com/relux-works/haligward-lease/internal/sqlite"
+	"github.com/relux-works/seallink-sso/pkg/rbacadmin"
 )
 
 // EnsureBootstrapAdmins idempotently seeds global admin grants for the named
@@ -329,7 +330,37 @@ func (s *Server) authenticateToken(ctx context.Context, rawToken string) (authst
 	return s.config.IdentityVerifier.Verify(ctx, rawToken)
 }
 
+func (s *Server) authorizeCaller(caller authCaller, op, requestID string, data map[string]json.RawMessage) (bool, string) {
+	if !caller.isSealLink {
+		return s.authorizeIdentity(caller.identity, op, requestID, data)
+	}
+	if caller.record == nil || caller.principal == nil || caller.record.Disabled {
+		return false, ""
+	}
+	switch caller.principal.GlobalRole {
+	case rbacadmin.RoleGuest:
+		return false, ""
+	case rbacadmin.RoleSuperAdmin, rbacadmin.RoleAdmin:
+		extra := []authstub.Grant{{
+			Subject:   caller.identity.Subject,
+			Role:      authstub.RoleAdmin,
+			Scope:     authstub.ScopeGlobal,
+			GrantedBy: "seallink",
+		}}
+		return s.authorizeIdentityWithExtraGrants(caller.identity, extra, op, requestID, data)
+	case rbacadmin.RoleUser:
+		extra := translateSealLinkScopes(caller.identity.Subject, caller.record.Scopes)
+		return s.authorizeIdentityWithExtraGrants(caller.identity, extra, op, requestID, data)
+	default:
+		return false, ""
+	}
+}
+
 func (s *Server) authorizeIdentity(id authstub.Identity, op, requestID string, data map[string]json.RawMessage) (bool, string) {
+	return s.authorizeIdentityWithExtraGrants(id, nil, op, requestID, data)
+}
+
+func (s *Server) authorizeIdentityWithExtraGrants(id authstub.Identity, extraGrants []authstub.Grant, op, requestID string, data map[string]json.RawMessage) (bool, string) {
 	var grants []authstub.Grant
 	if err := s.store.db.View(func(tx *sqlite.Tx) error {
 		var err error
@@ -337,6 +368,9 @@ func (s *Server) authorizeIdentity(id authstub.Identity, op, requestID string, d
 		return err
 	}); err != nil {
 		return false, storageCode(err)
+	}
+	if len(extraGrants) > 0 {
+		grants = append(grants, extraGrants...)
 	}
 
 	targetTag, ownerSub, found, err := s.store.resolveAuthorizationTarget(op, requestID, data)

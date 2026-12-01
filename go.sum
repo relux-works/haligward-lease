@@ -1,0 +1,4 @@
+github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 h1:5RVFMOWjMyRy8cARdy79nAmgYw3hK/4HUq48LQ6Wwqo=
+github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1/go.mod h1:ZXNYxsqcloTdSy/rNShjYzMhyjf0LaoftYK0p+A3h40=
+github.com/relux-works/seallink-sso v0.0.0-20261201140706-b8abb058a704 h1:4m7++z7Jx2hhy/v7ZrrynFYnodIM9xp2Y5+vSW+htwU=
+github.com/relux-works/seallink-sso v0.0.0-20261201140706-b8abb058a704/go.mod h1:QmccXZDulG8JnGjIjdsseaJz6tdgqR434gBEM8LTbSY=

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/relux-works/haligward-lease/internal/authstub"
+	"github.com/relux-works/seallink-sso/pkg/seallinksso"
 )
 
 const (
@@ -35,22 +36,32 @@ func mappedLeaseClass(tag string) *string {
 }
 
 type Config struct {
-	StateDir          string
-	SocketPath        string
-	Clock             Clock
-	HTTPListenAddr    string
-	TLSCertFile       string
-	TLSKeyFile        string
-	TLSClientCAFile   string
-	WebhookSecret     []byte
-	SanctuaryBin      string
-	SanctuaryNotifier SanctuaryNotifier
-	Callbacks         map[string][]string
-	HookTimeout       time.Duration
-	HTTPClient        *http.Client
-	IdentityVerifier  authstub.IdentityVerifier
-	RBACEnforce       bool
-	BootstrapAdmins   []string
+	StateDir                     string
+	SocketPath                   string
+	Clock                        Clock
+	HTTPListenAddr               string
+	TLSCertFile                  string
+	TLSKeyFile                   string
+	TLSClientCAFile              string
+	WebhookSecret                []byte
+	SanctuaryBin                 string
+	SanctuaryNotifier            SanctuaryNotifier
+	Callbacks                    map[string][]string
+	HookTimeout                  time.Duration
+	HTTPClient                   *http.Client
+	IdentityVerifier             authstub.IdentityVerifier
+	RBACEnforce                  bool
+	BootstrapAdmins              []string
+	AuthProvider                 string
+	SealLinkServiceID            string
+	SealLinkRegistry             string
+	SealLinkNetwork              string
+	SealLinkGenesis              string
+	SealLinkBootstrapSuperadmins []string
+	SealLinkStateFile            string
+	SealLinkResolver             seallinksso.IdentityResolver
+	SuperadminTTL                time.Duration
+	SessionTTL                   time.Duration
 }
 
 type PoolPolicyRecord struct {

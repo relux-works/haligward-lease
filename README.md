@@ -42,13 +42,31 @@ Management commands print one JSON response to stdout. Use `--json` on commands 
 
 Use `--url https://lease.example:8443` and optional `--token <token>` to select HTTP transport. Environment defaults use `HALIGWARD_LEASE_URL` and `HALIGWARD_LEASE_TOKEN`, falling back in order to `ARCHON_LEASE_*` and then `SWARMA_LEASE_*`. Explicit `--url` and `--token` flags take precedence. `lease request` accepts `--notify-webhook`, `--notify-sanctuary-holder`, `--notify-sanctuary-supervisor`, and `--notify-callback` to configure active-lease notifications.
 
-`serve` accepts `--listen`, `--state-dir`, `--socket`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--webhook-secret-file`, `--sanctuary-bin`, repeatable `--callback name=/absolute/path`, `--hmac-secret-file`, repeatable `--ed25519-pub [kid=]/path/pub.pem`, repeatable `--issuer`, `--rbac-enforce`, and repeatable `--bootstrap-admin <subject>` (environment precedence: `HALIGWARD_LEASE_BOOTSTRAP_ADMIN`, then `ARCHON_LEASE_BOOTSTRAP_ADMIN`, then `SWARMA_LEASE_BOOTSTRAP_ADMIN`; explicit flags add subjects). With no flags, it remains a local Unix-socket service.
+`serve` accepts `--listen`, `--state-dir`, `--socket`, `--tls-cert`, `--tls-key`, `--tls-client-ca`, `--webhook-secret-file`, `--sanctuary-bin`, repeatable `--callback name=/absolute/path`, `--auth-provider seallink|dual|stub`, `--seallink-service-id`, `--seallink-registry`, `--seallink-network`, `--seallink-genesis`, repeatable `--seallink-bootstrap-superadmin`, `--seallink-state-file`, `--superadmin-ttl` (default `20m`), `--session-ttl` (default `8h`), plus opt-in stub flags `--hmac-secret-file`, repeatable `--ed25519-pub [kid=]/path/pub.pem`, repeatable `--issuer`, `--rbac-enforce`, and repeatable `--bootstrap-admin <subject>` (environment precedence: `HALIGWARD_LEASE_BOOTSTRAP_ADMIN`, then `ARCHON_LEASE_BOOTSTRAP_ADMIN`, then `SWARMA_LEASE_BOOTSTRAP_ADMIN`). With no flags, it remains a local Unix-socket service.
 
-## Identity Binding & Per-Identity RBAC
+## SealLink SSO & RBAC (`seallink-sso` + `pkg/rbacadmin`)
 
-Cross-machine HTTP endpoints (except `GET /healthz`) fail closed (`401 unauthenticated`) unless authenticated with a signed compact JWS (`Authorization: Bearer <token>`, `typ: "lease-auth-stub+jwt"`, supporting `EdDSA` Ed25519 key rotation via `kid` and `HS256` HMAC-SHA256). The temporary local identity stub lives in `internal/authstub` behind the pluggable `authstub.IdentityVerifier` interface and is ready for future `seallink-sso` integration. Its default issuer is `haligward-lease-auth-stub`; repeat `--issuer` to configure a custom issuer. Unix sockets support local same-UID compatibility by default, and enforce identity tokens when `--rbac-enforce` is passed or when `auth_token` is supplied.
+Haligward Lease integrates first-class SealLink SSO (`github.com/relux-works/seallink-sso/pkg/seallinksso`) and canonical RBAC/SSO administration (`github.com/relux-works/seallink-sso/pkg/rbacadmin`). The temporary local JWS stub (`internal/authstub`) remains opt-in (`--auth-provider stub` or `dual`) for tests and backwards compatibility.
 
-Three RBAC roles are enforced globally (`*`) or per resource scope (`tag:<tag>`, `prefix:<prefix>`, or role-profile subject matchers `role:<profile>`):
+- **Public Discovery & Auth Endpoints:** `GET /healthz` (reports non-secret `auth.provider`, `seallink_enabled`, `service_id`), `GET /v1/auth/methods`, `POST /auth/challenge`, `POST /auth/verify` (enforcing `20m` break-glass `superadmin` TTL vs `8h` daily TTL), `GET /auth/me`, `POST /auth/logout`, `DELETE /v1/auth/session`, and `POST /auth/invites/redeem`.
+- **Admin SSO & Role Endpoints (`pkg/rbacadmin`):** `GET /v1/sso/status`, `GET /v1/sso/identities`, `GET /v1/sso/guests`, `POST /v1/sso/approve` (supports direct pre-approval by SealLink `--name id/...` via the registry resolver before first login), `POST /v1/sso/revoke`, `GET|POST /v1/sso/invites`, `POST /v1/sso/invites/revoke`, and `GET|POST|DELETE /v1/roles` (`SUPERADMIN_REQUIRED` enforced for break-glass ops and `PRIVILEGE_ESCALATION_DENIED` for privilege widening).
+- **Role Mapping:** `superadmin` (break-glass root, `20m` TTL) and `admin` (daily operator, `8h` TTL) receive global lease/pool/resource admin authority; `user` is default-deny and authorized by explicit scoped grants (`*`, `tag:<tag>`, `prefix:<prefix>`); `guest` and disabled accounts are strictly fail-closed (`403 forbidden`).
+
+```sh
+# Login via SealLink SSO (stores 0600 host-scoped cache; warns loudly on stderr for break-glass superadmin)
+haligward-lease auth login-sso --name id/owner --signer vaultward:owner/seallink-auth
+haligward-lease sso approve --name id/owner.admin --role admin
+haligward-lease auth login-sso --name id/owner.admin --signer vaultward:owner/seallink-auth-admin
+haligward-lease auth status
+haligward-lease sso list
+haligward-lease auth logout
+```
+
+### Opt-In Local JWS Stub (`--auth-provider stub|dual`)
+
+For isolated tests or deployments without SealLink SSO, HTTP endpoints can authenticate signed compact JWS tokens (`typ: "lease-auth-stub+jwt"`, `EdDSA`/`HS256`, default issuer `haligward-lease-auth-stub`) behind `authstub.IdentityVerifier`. Unix sockets preserve local same-UID compatibility by default and enforce identity tokens when `--rbac-enforce` is passed or when `auth_token` is supplied.
+
+Three pool RBAC roles are enforced globally (`*`) or per resource scope (`tag:<tag>`, `prefix:<prefix>`, or `role:<profile>`):
 
 - **`admin`** (e.g. `sysadmin-lead`): register/configure/disable/enable/recover resource pools, manage RBAC grants (`rbac grant|revoke|list`), force-evict stuck leases (`lease evict`), and release/cancel/renew across holders.
 - **`consumer`** (agents & human developers): request, wait, heartbeat/renew, cancel, and release own leases (ownership isolated per verified `sub`).
@@ -87,16 +105,19 @@ The temporary local JWS identity stub in `internal/authstub` uses `typ: "lease-a
 
 ## macOS LaunchAgent
 
-The LaunchAgent label is `works.relux.haligward-lease`. Install the new binary at `~/Library/Application Support/haligward-lease/bin/haligward-lease`, then write the generated plist to `~/Library/LaunchAgents/works.relux.haligward-lease.plist`:
+The LaunchAgent label is `works.relux.haligward-lease` (`LimitLoadToSessionType: Aqua`, loopback HTTP + Unix socket). Install a standalone signed binary to `~/.local/bin/haligward-lease` (symlinks and mutable repo paths are refused unless `--allow-dev-path` is passed) and manage it with `service install|uninstall|status`:
 
 ```sh
-mkdir -p "$HOME/Library/Application Support/haligward-lease/bin" "$HOME/Library/LaunchAgents"
-install -m 0755 .temp/bin/haligward-lease "$HOME/Library/Application Support/haligward-lease/bin/haligward-lease"
-.temp/bin/haligward-lease launch-agent > "$HOME/Library/LaunchAgents/works.relux.haligward-lease.plist"
-plutil -lint "$HOME/Library/LaunchAgents/works.relux.haligward-lease.plist"
+haligward-lease service install \
+  --listen 127.0.0.1:9110 \
+  --service-id haligward-lease.local \
+  --registry http://127.0.0.1:9106 \
+  --bootstrap-superadmin id/owner
+haligward-lease service status
+haligward-lease service uninstall
 ```
 
-The `cmd/archon-lease` and `cmd/swarma-lease` executables remain as compatibility entry points. Both binaries use the same service state and protocol.
+The legacy `haligward-lease launch-agent` plist renderer remains available for manual installation. The `cmd/archon-lease` and `cmd/swarma-lease` executables remain as compatibility entry points. Both binaries use the same service state and protocol.
 
 ## Tools and outputs
 

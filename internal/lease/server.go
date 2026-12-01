@@ -29,6 +29,7 @@ type Server struct {
 	ownerUID          int64
 	clock             Clock
 	store             *Store
+	seallink          *sealLinkRuntime
 	listener          *net.UnixListener
 	httpListener      net.Listener
 	httpServer        *http.Server
@@ -132,6 +133,10 @@ func startWithSocketRemoval(config Config, removeSocket func(string) error) (*Se
 		}
 	}
 	if err := ensureStateDir(stateDir, uint32(uid)); err != nil {
+		return nil, err
+	}
+	seallinkRT, err := initSealLinkRuntime(config, stateDir)
+	if err != nil {
 		return nil, err
 	}
 	lockPath := filepath.Join(stateDir, "service.lock")
@@ -279,7 +284,7 @@ func startWithSocketRemoval(config Config, removeSocket func(string) error) (*Se
 		unlockClose(lockFile)
 		return nil, errBadMode
 	}
-	server := &Server{config: config, stateDir: stateDir, socketPath: socketPath, ownerUID: int64(uid), clock: clock, store: store, listener: listener, lockFile: lockFile, socketInfo: socketInfo, staleSocketBackup: staleBackup, active: make(map[net.Conn]struct{}), done: make(chan struct{})}
+	server := &Server{config: config, stateDir: stateDir, socketPath: socketPath, ownerUID: int64(uid), clock: clock, store: store, seallink: seallinkRT, listener: listener, lockFile: lockFile, socketInfo: socketInfo, staleSocketBackup: staleBackup, active: make(map[net.Conn]struct{}), done: make(chan struct{})}
 	if httpListener != nil {
 		server.httpListener = httpListener
 		server.httpServer = &http.Server{Handler: http.HandlerFunc(server.serveHTTP), ReadHeaderTimeout: 5 * time.Second}
@@ -298,6 +303,9 @@ func cloneConfig(config Config) Config {
 	config.WebhookSecret = append([]byte(nil), config.WebhookSecret...)
 	if config.BootstrapAdmins != nil {
 		config.BootstrapAdmins = append([]string(nil), config.BootstrapAdmins...)
+	}
+	if config.SealLinkBootstrapSuperadmins != nil {
+		config.SealLinkBootstrapSuperadmins = append([]string(nil), config.SealLinkBootstrapSuperadmins...)
 	}
 	if config.Callbacks != nil {
 		callbacks := make(map[string][]string, len(config.Callbacks))
