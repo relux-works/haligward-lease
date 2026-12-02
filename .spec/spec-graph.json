@@ -1,0 +1,152 @@
+{
+  "schema": "axiloom-spec-graph/v2",
+  "project_id": "proj_vhn5gb3gn26pdyucfb4bwyilxm",
+  "project_slug": "haligward-lease",
+  "project_name": "Haligward Lease",
+  "board_seq": 216,
+  "stats": {
+    "total_nodes": 7,
+    "by_type": {
+      "axiom": 1,
+      "conformance": 3,
+      "spec": 3
+    },
+    "by_state": {
+      "accepted": 7
+    },
+    "support_edges": 9
+  },
+  "nodes": [
+    {
+      "key": "AXIOM-001",
+      "entity_id": "ent_32uydm7jmh2oduliam6x7gcwy4",
+      "type": "axiom",
+      "title": "AXIOM-001: Haligward Lease Foundational Invariants — Cross-Machine Resource Leasing, Active Expiry Reclamation \u0026 Fail-Closed RBAC",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 4,
+      "rev_id": "rev_owsmzcpero5fmw5rlvnazmjst4",
+      "depth": 0,
+      "file": "specs/AXIOM-001.md"
+    },
+    {
+      "key": "SPEC-001",
+      "entity_id": "ent_2grlbiaox4u6uhcztvt6lgpg2m",
+      "type": "spec",
+      "title": "SPEC-001: Haligward Lease v4 Core Pool/Lease FSM, SQLite v4 Store, Dual HTTP/Unix Transport \u0026 Active Expiry Eviction Hooks",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 4,
+      "rev_id": "rev_hlet4cx3x4v23xaf4iiszvc6eq",
+      "depth": 1,
+      "file": "specs/SPEC-001.md"
+    },
+    {
+      "key": "SPEC-002",
+      "entity_id": "ent_lzyqexvdv3ouunwgqgsfedl3qa",
+      "type": "spec",
+      "title": "SPEC-002: Pluggable Identity Verifier Contract, Opt-In Local JWS Auth Stub \u0026 Scoped Pool RBAC (admin, consumer, watcher)",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 4,
+      "rev_id": "rev_moldppqfcrg423ytzniotcscaq",
+      "depth": 2,
+      "file": "specs/SPEC-002.md"
+    },
+    {
+      "key": "SPEC-003",
+      "entity_id": "ent_gqh2b34mlkybggrxixrswsty3u",
+      "type": "spec",
+      "title": "SPEC-003: External Cryptographic SSO \u0026 Canonical RBAC Administration Boundary, CLI Auth UX \u0026 macOS Aqua LaunchAgent Lifecycle",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_7xhefjqb2kvkbfj3hzjne7v7eq",
+      "depth": 3,
+      "file": "specs/SPEC-003.md"
+    },
+    {
+      "key": "CONF-001",
+      "entity_id": "ent_p4ts6w6fzdjoyaokjyvdmtuncm",
+      "type": "conformance",
+      "title": "CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport \u0026 Eviction Hooks)",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 4,
+      "rev_id": "rev_rs7tjyhbqqfowrojbxb4v7nari",
+      "depth": 2,
+      "file": "specs/CONF-001.md"
+    },
+    {
+      "key": "CONF-002",
+      "entity_id": "ent_r4q7nlimjwgo2njyokjkgfdsge",
+      "type": "conformance",
+      "title": "CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub \u0026 Scoped Pool RBAC: admin, consumer, watcher)",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 4,
+      "rev_id": "rev_q76ymzjc6n32ziy5osf2jjhly4",
+      "depth": 3,
+      "file": "specs/CONF-002.md"
+    },
+    {
+      "key": "CONF-003",
+      "entity_id": "ent_idsridzszehu4qwclq3vpzuxpq",
+      "type": "conformance",
+      "title": "CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX \u0026 Aqua LaunchAgent)",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_dvwzdmbwip4geyjmk7e6wum53e",
+      "depth": 4,
+      "file": "specs/CONF-003.md"
+    }
+  ],
+  "edges": [
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-001",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-002",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-003",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-001",
+      "target": "CONF-001",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-001",
+      "target": "SPEC-002",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-001",
+      "target": "SPEC-003",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-002",
+      "target": "CONF-002",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-002",
+      "target": "SPEC-003",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-003",
+      "target": "CONF-003",
+      "kind": "supports"
+    }
+  ]
+}
