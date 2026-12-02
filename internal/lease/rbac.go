@@ -129,7 +129,7 @@ func (s *Store) RevokeRBAC(subject, role, scope, revokedBy string) (string, map[
 			data = map[string]any{"subject": subject, "role": role, "scope": scope, "revoked": false}
 			return nil
 		}
-		// Self-lockout protection (AL-RBAC-004): never remove the final global admin grant.
+		// Self-lockout protection (HL-RBAC-004): never remove the final global admin grant.
 		if role == string(authstub.RoleAdmin) && scope == authstub.ScopeGlobal {
 			countRows, err := tx.Query(`SELECT COUNT(*) AS n FROM rbac_grants WHERE role='admin' AND scope='*'`)
 			if err != nil || len(countRows) != 1 {

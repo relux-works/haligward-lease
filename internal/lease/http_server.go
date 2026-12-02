@@ -58,7 +58,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.handleSSORoute(w, r) {
 		return
 	}
-	// Fail-closed authentication on every HTTP route except public discovery/auth routes (AL-ID-005 / AL-SSO-006).
+	// Fail-closed authentication on every HTTP route except public discovery/auth routes (HL-ID-005 / HL-SSO-006).
 	bearer, authErr := parseBearerToken(r.Header.Get("Authorization"))
 	if authErr != nil {
 		writeHTTPResponse(w, response("protocol", "", "error", "unauthenticated", emptyData()))
