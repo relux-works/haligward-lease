@@ -3,7 +3,7 @@
   "project_id": "proj_vhn5gb3gn26pdyucfb4bwyilxm",
   "project_slug": "haligward-lease",
   "project_name": "Haligward Lease",
-  "board_seq": 273,
+  "board_seq": 276,
   "stats": {
     "total_nodes": 9,
     "by_type": {
@@ -119,9 +119,9 @@
       "type": "conformance",
       "title": "CONF-004: Executable Conformance \u0026 Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit \u0026 Rust-vs-Go Oracle Interop)",
       "state": "accepted",
-      "support_state": "unsupported",
-      "rev_no": 1,
-      "rev_id": "rev_fegrmd4cr5t74ny7uzqp7nfyrq",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_rhvzk3hqkhpotxfynjph7pia34",
       "depth": 5,
       "file": "specs/CONF-004.md"
     }

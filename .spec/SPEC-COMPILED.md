@@ -1,7 +1,7 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `273`
+- **Board Sequence (`board_seq`):** `276`
 - **Published Nodes:** `9` (`14` support edges)
 
 ## Table of Contents
@@ -755,7 +755,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `5` · **Revision:** `r1` (`rev_fegrmd4cr5t74ny7uzqp7nfyrq`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r2` (`rev_rhvzk3hqkhpotxfynjph7pia34`)
 - **Grounded On:** `SPEC-004`
 
 ## 1. Purpose & Runner Binding

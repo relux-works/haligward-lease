@@ -1,8 +1,8 @@
 # CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)
 
-<!-- axiloom-spec-sync: key=CONF-004 type=conformance state=accepted rev_no=1 rev_id=rev_fegrmd4cr5t74ny7uzqp7nfyrq -->
+<!-- axiloom-spec-sync: key=CONF-004 type=conformance state=accepted rev_no=2 rev_id=rev_rhvzk3hqkhpotxfynjph7pia34 -->
 
-> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r1` (`rev_fegrmd4cr5t74ny7uzqp7nfyrq`)
+> **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_rhvzk3hqkhpotxfynjph7pia34`)
 > **Grounded On:** [SPEC-004](./SPEC-004.md)
 
 ## 1. Purpose & Runner Binding
