@@ -203,6 +203,9 @@ impl<S: LeaseStore> Server<S> {
 
     pub async fn close(&mut self) -> Result<(), StoreError> {
         self.cancel.cancel();
+        if let Some(dispatcher) = &self.eviction_dispatcher {
+            dispatcher.cancel();
+        }
         let mut failed = false;
         for worker in self.workers.drain(..) {
             if !matches!(worker.await, Ok(Ok(()))) {
@@ -224,13 +227,18 @@ impl<S: LeaseStore> Server<S> {
 impl Server<Store> {
     /// Opens SQLite `Store`, binds `service.lock`/Unix socket + optional HTTP/TLS listener,
     /// wires `EvictionDispatcher`, and starts background scheduler & listeners in strict
-    /// fail-closed order (acquiring `service.lock` before opening or mutating SQLite).
+    /// fail-closed order: acquires `service.lock` and backs up any proven-stale socket inode
+    /// before opening/recovering SQLite, restores the stale inode on any earlier failure,
+    /// and opens Unix/TCP listeners only after DB recovery and bootstrap admin seeding succeed.
     pub async fn start_daemon(config: ServerConfig) -> Result<Self, StoreError> {
         if nix::unistd::geteuid().is_root() {
             return Err(StoreError::Startup("unsafe_state_path".to_owned()));
         }
         let mode = auth_provider(&config)?;
         validate_sso_config(mode, &config)?;
+        if mode != AuthProviderMode::Stub && config.seallink_runtime.is_none() {
+            return Err(StoreError::InvalidRequest);
+        }
         validate_server_callbacks(&config)?;
         let clock: Arc<dyn crate::clock::Clock> = config
             .clock
@@ -240,22 +248,9 @@ impl Server<Store> {
         let tls = tls::prepare_tls(&config)?;
         let bootstrap = parse_bootstrap_admins(&config)?;
         let (state_dir, socket_path) = resolve_socket_path(&config)?;
-        let tcp = if let Some(addr) = &config.http_listen_addr {
-            let listener = TcpListener::bind(addr)
-                .await
-                .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?;
-            Some(listener)
-        } else {
-            None
-        };
-        let bound = unix_server::bind(&socket_path, &state_dir)
+        let prepared = unix_server::prepare_bind(&socket_path, &state_dir)
             .await
             .map_err(|e| StoreError::Startup(public_startup_code(&e).to_owned()))?;
-        let http_addr = tcp
-            .as_ref()
-            .map(TcpListener::local_addr)
-            .transpose()
-            .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?;
         let mut store_cfg = config.clone();
         store_cfg.state_dir = Some(state_dir);
         let store = tokio::task::spawn_blocking(move || Store::open(&store_cfg, clock))
@@ -270,6 +265,22 @@ impl Server<Store> {
             EvictionDispatcher::new(store.clone(), &config)
                 .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?,
         );
+        let tcp = if let Some(addr) = &config.http_listen_addr {
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?;
+            Some(listener)
+        } else {
+            None
+        };
+        let http_addr = tcp
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
+            .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?;
+        let bound = prepared
+            .finish_bind()
+            .map_err(|e| StoreError::Startup(public_startup_code(&e).to_owned()))?;
         let protocol = Arc::new(Protocol::new(store, config));
         let cancel = CancellationToken::new();
         let mut workers = Vec::new();
@@ -370,13 +381,20 @@ fn parse_bootstrap_admins(config: &ServerConfig) -> Result<Vec<String>, StoreErr
 impl<S: LeaseStore> Drop for Server<S> {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Some(dispatcher) = &self.eviction_dispatcher {
+            dispatcher.cancel();
+        }
         let workers = std::mem::take(&mut self.workers);
+        let dispatcher = self.eviction_dispatcher.take();
         let ownership = self.ownership.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // Retain socket ownership until listeners and workers have stopped.
+            // Retain socket ownership until listeners, scheduler, and eviction tasks have stopped.
             runtime.spawn(async move {
                 for worker in workers {
                     let _ = worker.await;
+                }
+                if let Some(dispatcher) = dispatcher {
+                    dispatcher.stop().await;
                 }
                 drop(ownership);
             });
@@ -384,6 +402,7 @@ impl<S: LeaseStore> Drop for Server<S> {
             for worker in workers {
                 worker.abort();
             }
+            drop(dispatcher);
             drop(ownership);
         }
     }
@@ -400,40 +419,33 @@ fn public_startup_code(error: &io::Error) -> &'static str {
 }
 
 fn resolve_socket_path(config: &ServerConfig) -> Result<(PathBuf, PathBuf), StoreError> {
-    let state = if let Some(state) = &config.state_dir {
-        state.clone()
-    } else if let Some(socket) = &config.socket_path {
-        socket
-            .parent()
-            .ok_or(StoreError::InvalidRequest)?
-            .to_owned()
-    } else {
-        let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
-            .map_err(|_| StoreError::InvalidRequest)?
-            .ok_or(StoreError::InvalidRequest)?;
-        let candidates = [".haligward-lease", ".archon-lease", ".swarma-lease"];
-        candidates
-            .iter()
-            .map(|name| account.dir.join(name))
-            .find(|path| !matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound))
-            .unwrap_or_else(|| account.dir.join(candidates[0]))
-    };
-    let absolute = |path: &Path| -> Result<PathBuf, StoreError> {
-        if path.is_absolute() {
-            Ok(path.to_owned())
+    let state = crate::storage::resolve_state_dir(config)?;
+    let socket = if let Some(sock) = config
+        .socket_path
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let raw = if sock.is_absolute() {
+            sock.clone()
         } else {
             std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .map_err(|_| StoreError::InvalidRequest)
+                .map(|cwd| cwd.join(sock))
+                .map_err(|_| StoreError::InvalidRequest)?
+        };
+        let mut clean = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    return Err(StoreError::Startup("unsafe_state_path".to_owned()));
+                }
+                other => clean.push(other),
+            }
         }
+        clean
+    } else {
+        state.join("service.sock")
     };
-    let state = absolute(&state)?;
-    let socket = absolute(
-        config
-            .socket_path
-            .as_deref()
-            .unwrap_or(&state.join("service.sock")),
-    )?;
     unix_server::validate_paths(&socket, &state)
         .map_err(|e| StoreError::Startup(public_startup_code(&e).to_owned()))?;
     Ok((state, socket))
@@ -462,7 +474,9 @@ async fn run_scheduler<S: LeaseStore>(
             deadline
         })
         .await;
-        if let Some(dispatcher) = &dispatcher {
+        if !cancel.is_cancelled()
+            && let Some(dispatcher) = &dispatcher
+        {
             dispatcher.dispatch_pending().await;
         }
         let delay = match pass {

@@ -119,6 +119,11 @@ impl<S: LeaseStore + ?Sized + 'static> EvictionDispatcher<S> {
         }
     }
 
+    /// Immediately cancel pending/queued deliveries without awaiting task joins.
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
     /// Stop admitting jobs, cancel queued deliveries, and join started work.
     pub async fn stop(&self) {
         self.cancellation.cancel();

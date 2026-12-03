@@ -164,18 +164,54 @@ fn backup_stale(
     Ok(guard)
 }
 
-pub async fn bind(path: &Path, state_dir: &Path) -> io::Result<BoundUnixServer> {
-    bind_with_permissions(path, state_dir, |path| {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-    })
-    .await
+/// Holds `service.lock` and any backed-up proven-stale socket inode until the
+/// store opens and the new Unix listener is successfully bound and `chmod 0600`.
+/// Dropping before `finish_bind` restores the original stale socket inode.
+pub struct PreparedUnixBind {
+    path: PathBuf,
+    uid: u32,
+    lock: File,
+    stale_backup: Option<StaleBackup>,
 }
 
-async fn bind_with_permissions(
-    path: &Path,
-    state_dir: &Path,
-    set_permissions: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<BoundUnixServer> {
+impl PreparedUnixBind {
+    pub fn finish_bind(self) -> io::Result<BoundUnixServer> {
+        self.finish_bind_with_permissions(|path| {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        })
+    }
+
+    fn finish_bind_with_permissions(
+        self,
+        set_permissions: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<BoundUnixServer> {
+        let PreparedUnixBind {
+            path,
+            uid,
+            lock,
+            stale_backup,
+        } = self;
+        let listener = UnixListener::bind(&path)?;
+        let socket_meta = fs::symlink_metadata(&path)?;
+        let ownership = SocketOwnership {
+            path: path.clone(),
+            socket_meta,
+            _lock: lock,
+        };
+        set_permissions(&path)?;
+        let current = fs::symlink_metadata(&path)?;
+        if !same_file(&current, &ownership.socket_meta) || !owned_socket(&current, uid) {
+            return Err(denied("unsafe_state_path"));
+        }
+        drop(stale_backup);
+        Ok(BoundUnixServer {
+            listener,
+            ownership,
+        })
+    }
+}
+
+pub async fn prepare_bind(path: &Path, state_dir: &Path) -> io::Result<PreparedUnixBind> {
     validate_paths(path, state_dir)?;
     let uid = nix::unistd::geteuid().as_raw();
     let parent = path.parent().ok_or_else(|| denied("unsafe_state_path"))?;
@@ -222,23 +258,27 @@ async fn bind_with_permissions(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let listener = UnixListener::bind(path)?;
-    let socket_meta = fs::symlink_metadata(path)?;
-    let ownership = SocketOwnership {
+    Ok(PreparedUnixBind {
         path: path.to_owned(),
-        socket_meta,
-        _lock: lock,
-    };
-    set_permissions(path)?;
-    let current = fs::symlink_metadata(path)?;
-    if !same_file(&current, &ownership.socket_meta) || !owned_socket(&current, uid) {
-        return Err(denied("unsafe_state_path"));
-    }
-    drop(stale_backup);
-    Ok(BoundUnixServer {
-        listener,
-        ownership,
+        uid,
+        lock,
+        stale_backup,
     })
+}
+
+pub async fn bind(path: &Path, state_dir: &Path) -> io::Result<BoundUnixServer> {
+    prepare_bind(path, state_dir).await?.finish_bind()
+}
+
+#[cfg(test)]
+async fn bind_with_permissions(
+    path: &Path,
+    state_dir: &Path,
+    set_permissions: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<BoundUnixServer> {
+    prepare_bind(path, state_dir)
+        .await?
+        .finish_bind_with_permissions(set_permissions)
 }
 
 async fn write_json(

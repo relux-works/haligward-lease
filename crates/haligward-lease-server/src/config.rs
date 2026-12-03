@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use haligward_lease_wire::IdentityVerifier;
 
+use zeroize::Zeroizing;
+
 use crate::clock::Clock;
 use crate::sso_api::ExternalSsoRuntime;
 use crate::store_api::EvictionNotice;
@@ -61,7 +63,7 @@ pub struct ServerConfig {
     pub tls_cert_file: Option<PathBuf>,
     pub tls_key_file: Option<PathBuf>,
     pub tls_client_ca_file: Option<PathBuf>,
-    pub webhook_secret: Option<Vec<u8>>,
+    pub webhook_secret: Option<Zeroizing<Vec<u8>>>,
     pub sanctuary_bin: Option<String>,
     pub sanctuary_notifier: Option<Arc<dyn SanctuaryNotifier>>,
     pub callbacks: BTreeMap<String, Vec<String>>,

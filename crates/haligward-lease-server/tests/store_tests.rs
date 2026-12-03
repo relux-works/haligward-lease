@@ -951,7 +951,7 @@ async fn eviction_webhook_retry_signature_sanctuary_and_callback() -> TestResult
     let callback_path = fs::canonicalize(f._dir.path())?.join("callback.json");
     let notifier = Arc::new(CaptureNotifier(Mutex::new(Vec::new())));
     let mut config = f.config.clone();
-    config.webhook_secret = Some(b"test-hook-secret".to_vec());
+    config.webhook_secret = Some(b"test-hook-secret".to_vec().into());
     config.sanctuary_notifier = Some(notifier.clone());
     config.callbacks.insert(
         "record".to_owned(),
@@ -1945,7 +1945,7 @@ async fn webhook_never_redirects_signed_payload_even_with_injected_client() -> T
     )
     .await?;
     let config = ServerConfig {
-        webhook_secret: Some(b"test-secret".to_vec()),
+        webhook_secret: Some(b"test-secret".to_vec().into()),
         http_client: Some(reqwest::Client::new()),
         ..f.config.clone()
     };

@@ -1,6 +1,6 @@
 use crate::{
     flags::{Flags, parse_flags},
-    hooks::{ServeHook, TokenHook, UnavailableHooks},
+    hooks::{ServeHook, TokenHook},
     transport::{Cancellation, HttpClient, TransportClient, UnixClient},
 };
 use haligward_lease_wire::*;
@@ -485,8 +485,8 @@ pub fn run_at_url(
         url,
         token,
         &Cancellation::new(),
-        &UnavailableHooks,
-        &UnavailableHooks,
+        &crate::server_hook::ServerServeHook,
+        &crate::authstub_hook::AuthstubTokenHook,
     )
 }
 pub fn run_at_socket(

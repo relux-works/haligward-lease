@@ -46,6 +46,9 @@ fn ok_response(op: &str, state: &str, data: Value) -> WireResponse {
 fn run_keygen(cmd: &TokenCommand) -> WireResponse {
     let priv_out = cmd.get("priv-out");
     let pub_out = cmd.get("pub-out");
+    if priv_out.is_empty() || pub_out.is_empty() {
+        return error("token.keygen", None, "invalid_request");
+    }
     let Ok((private, _)) = generate_ed25519_keypair() else {
         return error("token.keygen", None, "storage_unavailable");
     };
@@ -56,6 +59,11 @@ fn run_keygen(cmd: &TokenCommand) -> WireResponse {
 }
 
 fn run_issue(cmd: &TokenCommand) -> WireResponse {
+    let has_hmac = !cmd.get("hmac-secret-file").is_empty();
+    let has_ed = !cmd.get("ed25519-key").is_empty();
+    if has_hmac == has_ed {
+        return error("token.issue", None, "invalid_request");
+    }
     let Some(kind) = PrincipalKind::parse(cmd.get("kind")) else {
         return error("token.issue", None, "invalid_request");
     };
