@@ -532,7 +532,10 @@ pub fn run_with_hooks(
         "launch-agent" => return crate::launch_agent::run(args, stdout, stderr),
         "serve" => {
             return match crate::hooks::parse_serve_config(&args[1..]) {
-                Ok(config) => serve.serve(&config, cancellation, stderr),
+                Ok(config) => match serve.validate(&config) {
+                    Ok(()) => serve.serve(&config, cancellation, stderr),
+                    Err(_) => write_response(stdout, &error("cli", None, "invalid_request")),
+                },
                 Err(code) => write_response(stdout, &error("cli", None, code)),
             };
         }
@@ -574,18 +577,36 @@ pub fn run_with_hooks(
         if !crate::transport::valid_http_base_url(&url) {
             return write_response(stdout, &error("cli", None, "invalid_request"));
         }
-        match crate::sso_auth_cmd::resolve_bearer(&url, &token, &session_file, stderr) {
-            Ok((resolved, _)) => token = resolved,
+        let cached = match crate::sso_auth_cmd::resolve_bearer(&url, &token, &session_file, stderr)
+        {
+            Ok((resolved, cached)) => {
+                token = resolved;
+                cached
+            }
             Err(_) => return write_response(stdout, &error("cli", None, "permissions_invalid")),
+        };
+        let mut request = match build_request(&args, !token.is_empty()) {
+            Ok(request) => request,
+            Err(response) => return write_response(stdout, &response),
+        };
+        if cancellation.is_cancelled() {
+            return write_response(stdout, &crate::transport::interrupted(&request, false));
         }
-        run_rpc(
-            &args,
+        crate::sso_auth_cmd::inspect_bearer(&url, &token, cached.as_ref(), cancellation, stderr);
+        if cancellation.is_cancelled() {
+            return write_response(stdout, &crate::transport::interrupted(&request, false));
+        }
+        if !token.is_empty() {
+            request.auth_token = Some(token.clone());
+        }
+        write_response(
             stdout,
-            &token,
-            cancellation,
-            &HttpClient::new(&url, &token),
+            &HttpClient::new(&url, &token).exchange(&request, cancellation),
         )
     } else {
+        if !session_file.is_empty() {
+            return write_response(stdout, &error("cli", None, "invalid_request"));
+        }
         match crate::launch_agent::default_socket_path() {
             Ok(socket) => run_at_socket(&args, stdout, &socket, &token, cancellation),
             Err(code) => write_response(stdout, &error("cli", None, code)),
@@ -604,6 +625,10 @@ pub fn extract_transport_flags(
     let mut seen = std::collections::BTreeSet::new();
     let mut i = 0;
     while let Some(arg) = args.get(i) {
+        if remaining.is_empty() && matches!(arg.as_str(), "auth" | "sso") {
+            remaining.extend_from_slice(&args[i..]);
+            break;
+        }
         i += 1;
         let (name, inline) = arg
             .split_once('=')

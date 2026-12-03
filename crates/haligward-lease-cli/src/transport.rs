@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub use tokio_util::sync::CancellationToken as Cancellation;
 
 /// A single exchange. Implementations must never retry or implicitly cancel/release a lease.
@@ -73,7 +73,11 @@ pub fn decode_response(raw: &[u8], request: &WireRequest, http: bool) -> Option<
         ],
     )?;
     let r: WireResponse = serde_json::from_value(v).ok()?;
-    if r.version != 1 || r.msg_type != "response" {
+    if r.version != 1
+        || r.msg_type != "response"
+        || r.request_id.as_deref() == Some("")
+        || r.code.as_deref() == Some("")
+    {
         return None;
     }
     let protocol = http
@@ -198,6 +202,7 @@ impl UnixClient {
                 }
             }
         }
+        let mut stream = BufReader::new(stream);
         let first = tokio::select! { biased; _=cancel.cancelled()=>return interrupted(request,true), result=read_frame(&mut stream)=>result };
         let Some(response) = first.ok().and_then(|r| decode_response(&r, request, false)) else {
             return failure(request, "result_unknown");
@@ -214,21 +219,57 @@ impl UnixClient {
             .unwrap_or_else(|| failure(request, "result_unknown"))
     }
 }
-async fn read_frame(stream: &mut tokio::net::UnixStream) -> Result<Vec<u8>, std::io::Error> {
+async fn read_frame(
+    stream: &mut BufReader<tokio::net::UnixStream>,
+) -> Result<Vec<u8>, std::io::Error> {
     let mut raw = Vec::new();
-    loop {
-        let byte = stream.read_u8().await?;
-        if byte == b'\n' {
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
-            }
-            return Ok(raw);
-        }
-        raw.push(byte);
-        if raw.len() > MAX_FRAME_BYTES {
-            return Err(std::io::Error::other("frame_too_large"));
-        }
+    // Include one optional CR and the newline, while bounding unterminated frames.
+    stream
+        .take((MAX_FRAME_BYTES + 2) as u64)
+        .read_until(b'\n', &mut raw)
+        .await?;
+    if raw.pop() != Some(b'\n') {
+        return Err(std::io::Error::other("invalid_frame"));
     }
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::other("frame_too_large"));
+    }
+    Ok(raw)
+}
+/// Optional role inspection, cancellable during both headers and body reads.
+/// Failure to inspect does not prevent the authenticated RPC from being attempted.
+pub fn inspect_identity(base: &str, token: &str, cancel: &Cancellation) -> Option<Value> {
+    let rt = runtime().ok()?;
+    rt.block_on(async {
+        let probe = async {
+            let url = endpoint_url(base, "auth/me").ok()?;
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                .build()
+                .ok()?;
+            let mut response = client.get(url).bearer_auth(token).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut raw = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if raw.len().saturating_add(chunk.len()) > 4 << 20 {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice(&raw).ok()
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = tokio::time::timeout(Duration::from_secs(30), probe) => result.ok().flatten(),
+        }
+    })
 }
 #[derive(Clone)]
 pub struct HttpClient {
@@ -337,7 +378,7 @@ pub fn endpoint_url(base: &str, path: &str) -> Result<url::Url, &'static str> {
     }
     Ok(url)
 }
-/// LRL-08: names are validated and appended as separate segments, never encoded as `id%2Fowner`.
+/// Names are validated and appended as separate segments, never encoded as `id%2Fowner`.
 pub fn append_name(url: &mut url::Url, name: &str) -> Result<(), &'static str> {
     if !haligward_lease_wire::validate_subject(name)
         || name

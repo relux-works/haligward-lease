@@ -101,6 +101,14 @@ impl HttpFixture {
     pub fn new(
         handler: impl Fn(HttpRequest) -> (u16, Value) + Send + 'static,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::raw(move |r| {
+            let (status, value) = handler(r);
+            (status, value.to_string().into_bytes())
+        })
+    }
+    pub fn raw(
+        handler: impl Fn(HttpRequest) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
         listener.set_nonblocking(true)?;
@@ -111,8 +119,7 @@ impl HttpFixture {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let req = read_request(&mut stream)?;
-                        let (status, value) = handler(req);
-                        let body = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+                        let (status, body) = handler(req);
                         write!(stream,"HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).map_err(|e|e.to_string())?;
                         stream.write_all(&body).map_err(|e| e.to_string())?;
                     }

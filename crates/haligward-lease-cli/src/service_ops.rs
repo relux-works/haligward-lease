@@ -24,9 +24,17 @@ pub trait ServicePlatform {
     }
     fn launchctl(&self, args: &[&str]) -> Result<String, &'static str>;
     fn health(&self, url: &str) -> Result<Value, &'static str> {
-        let (status, value) = SsoHttpClient::with_timeout(url, "", Duration::from_secs(2))?
-            .request("GET", "/healthz", &[], None)?;
-        if status != 200 || text(&value, "status") != "ok" {
+        let (status, raw) = SsoHttpClient::with_timeout(url, "", Duration::from_secs(2))?.request(
+            "GET",
+            "/healthz",
+            &[],
+            None,
+        )?;
+        if status != 200 {
+            return Err("healthz request refused");
+        }
+        let value: Value = serde_json::from_slice(&raw).map_err(|_| "invalid health JSON")?;
+        if text(&value, "status") != "ok" {
             return Err("healthz did not report status=ok");
         }
         Ok(value)
@@ -309,15 +317,25 @@ fn status(
         Ok(h) => res["health"] = h.clone(),
         Err(e) => res["health_error"] = (*e).into(),
     }
-    if let Ok((bearer, _)) = resolve_bearer(&url, token, f.get("--session-file"), err)
+    if healthy
+        && let Ok((bearer, cached)) = resolve_bearer(&url, token, f.get("--session-file"), err)
         && !bearer.is_empty()
-        && healthy
         && let Ok(client) = SsoHttpClient::new(&url, &bearer)
     {
-        if let Ok((200, v)) = client.request("GET", "/auth/me", &[], None) {
+        if let Ok((200, raw)) = client.request("GET", "/auth/me", &[], None)
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+        {
+            if cached.is_none() {
+                crate::session_cache::warn(
+                    &crate::sso_auth_cmd::session_from_me(&url, &bearer, &v),
+                    err,
+                );
+            }
             res["auth_me"] = v;
         }
-        if let Ok((200, v)) = client.request("GET", "/v1/status", &[], None) {
+        if let Ok((200, raw)) = client.request("GET", "/v1/status", &[], None)
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+        {
             res["service_status"] = v;
         }
     }

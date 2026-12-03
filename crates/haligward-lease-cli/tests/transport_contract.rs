@@ -248,7 +248,7 @@ fn daemon_failure_preserves_only_known_request_keys() -> TestResult {
     Ok(())
 }
 #[test]
-fn lrl08_multi_segment_names_are_not_encoded_slashes() -> TestResult {
+fn multi_segment_names_are_not_encoded_slashes() -> TestResult {
     let mut url = endpoint_url("https://example.test/base", "v1/identities")?;
     append_name(&mut url, "id/owner")?;
     assert_eq!(

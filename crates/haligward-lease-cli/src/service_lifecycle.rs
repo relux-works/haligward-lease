@@ -39,7 +39,7 @@ pub fn validate_loopback_listen(raw: &str) -> Result<String, &'static str> {
     } else {
         addr.split_once(':').ok_or("invalid listen address")?
     };
-    if port.is_empty() || port.contains(':') {
+    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
         return Err("invalid listen address");
     }
     if host != "localhost" && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
@@ -209,8 +209,11 @@ pub fn parse_install(
     if !matches!(s.auth_provider.as_str(), "seallink" | "dual" | "stub") {
         return Err("invalid auth provider");
     }
-    parse_go_duration(&s.superadmin_ttl)?;
-    parse_go_duration(&s.session_ttl)?;
+    if parse_go_duration(&s.superadmin_ttl)? < 1_000_000_000
+        || parse_go_duration(&s.session_ttl)? < 1_000_000_000
+    {
+        return Err("invalid TTL");
+    }
     Ok((s, f.contains_key("--dry-run"), f.contains_key("--json")))
 }
 pub fn render_service_plist(s: &ServiceSpec) -> Result<String, &'static str> {

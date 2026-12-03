@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Clone)]
 pub struct Flags {
     pub values: BTreeMap<String, String>,
     pub bools: BTreeSet<String>,
@@ -108,4 +108,22 @@ pub fn parse_config(
         out.entry(name.into()).or_default().push(val);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn flags_can_be_cloned_but_do_not_implement_debug() {
+        use super::Flags;
+        trait AmbiguousIfDebug<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfDebug<()> for T {}
+        struct DebugMarker;
+        impl<T: ?Sized + std::fmt::Debug> AmbiguousIfDebug<DebugMarker> for T {}
+        let _ = <Flags as AmbiguousIfDebug<_>>::check;
+        let mut flags = Flags::default();
+        flags.values.insert("--token".into(), "fixture".into());
+        assert_eq!(flags.clone().get("--token"), "fixture");
+    }
 }

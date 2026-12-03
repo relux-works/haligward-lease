@@ -77,7 +77,7 @@ fn bad_cache() -> std::io::Error {
 }
 fn check_metadata(meta: &fs::Metadata) -> std::io::Result<()> {
     if !meta.is_file()
-        || meta.permissions().mode() & 0o777 != 0o600
+        || meta.permissions().mode() & 0o7777 != 0o600
         || meta.uid() != Uid::effective().as_raw()
     {
         return Err(bad_cache());

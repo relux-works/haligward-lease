@@ -92,6 +92,9 @@ pub fn run(
         return diagnostic(err, action, "invalid flags", 2);
     }
     let url = resolve_sso_url(if f.has("--url") { f.get("--url") } else { base });
+    if !crate::transport::valid_http_base_url(&url) {
+        return diagnostic(err, action, "invalid URL", 2);
+    }
     let mut body = json!({});
     let mut query = Vec::new();
     let scope = if f.has("--scope") {
@@ -188,8 +191,8 @@ pub fn run(
             body["dimensions"] = json!(dims);
         }
     }
-    let bearer = match resolve_bearer(&url, token, f.get("--session-file"), err) {
-        Ok((b, _)) => b,
+    let (bearer, cached) = match resolve_bearer(&url, token, f.get("--session-file"), err) {
+        Ok(pair) => pair,
         Err(e) => return diagnostic(err, action, e, 1),
     };
     if bearer.is_empty() {
@@ -200,6 +203,13 @@ pub fn run(
             6,
         );
     }
+    crate::sso_auth_cmd::inspect_bearer(
+        &url,
+        &bearer,
+        cached.as_ref(),
+        &crate::transport::Cancellation::new(),
+        err,
+    );
     let result = SsoHttpClient::new(&url, &bearer).and_then(|c| {
         c.request(
             method,
@@ -208,11 +218,11 @@ pub fn run(
             if method == "GET" { None } else { Some(&body) },
         )
     });
-    let (status, value) = match result {
+    let (status, raw) = match result {
         Ok(r) => r,
         Err(e) => return diagnostic(err, action, e, 69),
     };
-    if status != 200 {
+    if !(200..300).contains(&status) {
         return diagnostic(
             err,
             action,
@@ -220,6 +230,10 @@ pub fn run(
             http_exit_code(status),
         );
     }
+    let value: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return diagnostic(err, action, "invalid HTTP JSON", 69),
+    };
     if f.has("--json") || action.starts_with("invite") {
         return crate::cli::write_json(out, &value);
     }

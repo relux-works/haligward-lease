@@ -32,6 +32,10 @@ impl ServeConfig {
     }
 }
 pub trait ServeHook {
+    /// Validate server configuration before startup. Server adapters load keys here
+    /// using bounded, O_NOFOLLOW reads into zeroizing storage; the CLI retains paths only.
+    fn validate(&self, config: &ServeConfig) -> Result<(), &'static str>;
+
     fn serve(
         &self,
         config: &ServeConfig,
@@ -45,6 +49,9 @@ impl<F> ServeHook for ServeHandler<F>
 where
     F: Fn(&ServeConfig, &Cancellation, &mut dyn Write) -> i32,
 {
+    fn validate(&self, _: &ServeConfig) -> Result<(), &'static str> {
+        Ok(())
+    }
     fn serve(&self, config: &ServeConfig, cancel: &Cancellation, stderr: &mut dyn Write) -> i32 {
         (self.0)(config, cancel, stderr)
     }
@@ -72,6 +79,9 @@ pub trait TokenHook {
 }
 pub struct UnavailableHooks;
 impl ServeHook for UnavailableHooks {
+    fn validate(&self, _: &ServeConfig) -> Result<(), &'static str> {
+        Ok(())
+    }
     fn serve(&self, _: &ServeConfig, _: &Cancellation, stderr: &mut dyn Write) -> i32 {
         let timestamp = haligward_lease_wire::format_utc_nanos(crate::session_cache::now_unix(), 0);
         let _ = writeln!(
@@ -168,12 +178,6 @@ pub fn parse_serve_config(args: &[String]) -> Result<ServeConfig, &'static str> 
             || !Path::new(path).is_absolute()
             || !callbacks.insert(key)
         {
-            return Err("invalid_request");
-        }
-    }
-    // File loading/key construction belongs to the server adapter. Validate file readability now.
-    for key in ["webhook-secret-file", "hmac-secret-file"] {
-        if !config.get(key).is_empty() && std::fs::read(config.get(key)).is_err() {
             return Err("invalid_request");
         }
     }

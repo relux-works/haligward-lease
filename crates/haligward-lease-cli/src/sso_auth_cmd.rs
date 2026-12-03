@@ -53,7 +53,7 @@ impl SsoHttpClient {
         path: &str,
         query: &[(&str, &str)],
         input: Option<&Value>,
-    ) -> Result<(u16, Value), &'static str> {
+    ) -> Result<(u16, Vec<u8>), &'static str> {
         let mut url = endpoint_url(&self.base, path).map_err(|_| "invalid URL")?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query.iter().copied());
@@ -77,8 +77,7 @@ impl SsoHttpClient {
         if raw.len() > 4 << 20 {
             return Err("HTTP response too large");
         }
-        let value = serde_json::from_slice(&raw).map_err(|_| "invalid HTTP JSON")?;
-        Ok((status, value))
+        Ok((status, raw))
     }
 }
 pub(crate) fn text(v: &Value, key: &str) -> String {
@@ -115,15 +114,6 @@ pub fn resolve_bearer(
 ) -> Result<(String, Option<CachedSession>), &'static str> {
     if !explicit.trim().is_empty() {
         let token = explicit.trim().to_owned();
-        // Opaque SSO bearers carry no locally decodable role. Ask the authenticated identity endpoint.
-        if token.starts_with("slsso_")
-            && let Ok(client) = SsoHttpClient::new(url, &token)
-            && let Ok((200, me)) = client.request("GET", "/auth/me", &[], None)
-        {
-            let session = session_from_me(url, &token, &me);
-            session_cache::warn(&session, stderr);
-            return Ok((token, Some(session)));
-        }
         return Ok((token, None));
     }
     let cached = session_cache::load_cached_session(file, url, session_cache::now_unix())
@@ -136,54 +126,75 @@ pub fn resolve_bearer(
         cached,
     ))
 }
+/// Role inspection is separate from local credential resolution so callers can
+/// validate the complete operation and check cancellation before network I/O.
+pub(crate) fn inspect_bearer(
+    url: &str,
+    token: &str,
+    cached: Option<&CachedSession>,
+    cancellation: &crate::transport::Cancellation,
+    stderr: &mut dyn Write,
+) {
+    if cached.is_none()
+        && token.starts_with("slsso_")
+        && let Some(me) = crate::transport::inspect_identity(url, token, cancellation)
+    {
+        session_cache::warn(&session_from_me(url, token, &me), stderr);
+    }
+}
 pub trait LoginExecutor {
     fn login(&self, bin: &str, args: &[String]) -> Result<Vec<u8>, &'static str>;
 }
 pub struct SystemLogin;
 impl LoginExecutor for SystemLogin {
     fn login(&self, bin: &str, args: &[String]) -> Result<Vec<u8>, &'static str> {
-        let mut output = tempfile::tempfile().map_err(|_| "seallink-sso login failed")?;
-        let writer = output
-            .try_clone()
-            .map_err(|_| "seallink-sso login failed")?;
         let mut child = Command::new(bin)
             .args(args)
-            .stdout(Stdio::from(writer))
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "seallink-sso login failed")?;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
+        let result = (|| {
+            let mut output = child.stdout.take().ok_or("seallink-sso login failed")?;
+            use nix::fcntl::{FcntlArg, OFlag, fcntl};
+            fcntl(&output, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
+                .map_err(|_| "seallink-sso login failed")?;
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut raw = Vec::new();
+            let mut eof = false;
+            loop {
+                let mut chunk = [0; 8192];
+                match output.read(&mut chunk) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        if raw.len() + n > 1 << 20 {
+                            return Err("seallink-sso returned invalid session token");
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err("seallink-sso login failed"),
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) if !status.success() => {
                         return Err("seallink-sso login failed");
                     }
-                    break;
+                    Ok(Some(_)) if eof => return Ok(raw),
+                    Err(_) => return Err("seallink-sso login failed"),
+                    _ => {}
                 }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if Instant::now() >= deadline {
                     return Err("seallink-sso login failed");
                 }
+                std::thread::sleep(Duration::from_millis(2));
             }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
         }
-        use std::io::{Seek, SeekFrom};
-        output
-            .seek(SeekFrom::Start(0))
-            .map_err(|_| "seallink-sso login failed")?;
-        let mut raw = Vec::new();
-        output
-            .take((1 << 20) + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| "seallink-sso login failed")?;
-        if raw.len() > 1 << 20 {
-            return Err("seallink-sso returned invalid session token");
-        }
-        Ok(raw)
+        let _ = child.wait();
+        result
     }
 }
 pub fn run(
@@ -248,6 +259,32 @@ pub fn run_with_executor(
     if matches!(sub, "login-sso" | "sso-login") {
         return login_sso(&flags, &url, out, err, executor);
     }
+    let mut invite = String::new();
+    if sub == "redeem-invite" {
+        invite = flags.get("--token").trim().to_owned();
+        if flags.has("--token-stdin") {
+            if !invite.is_empty() {
+                return diagnostic(
+                    err,
+                    sub,
+                    "pass either --token or --token-stdin, not both",
+                    2,
+                );
+            }
+            let mut raw = String::new();
+            if std::io::stdin()
+                .take(1 << 20)
+                .read_to_string(&mut raw)
+                .is_err()
+            {
+                return diagnostic(err, sub, "read stdin failed", 1);
+            }
+            invite = raw.trim().into();
+        }
+        if invite.is_empty() {
+            return diagnostic(err, sub, "--token or --token-stdin is required", 2);
+        }
+    }
     let file = flags.get("--session-file");
     let (bearer, cached) = match resolve_bearer(&url, token, file, err) {
         Ok(r) => r,
@@ -275,29 +312,6 @@ pub fn run_with_executor(
         "status" => ("GET", "/auth/me", None),
         "logout" => ("DELETE", "/v1/auth/session", None),
         _ => {
-            let mut invite = flags.get("--token").trim().to_owned();
-            if flags.has("--token-stdin") {
-                if !invite.is_empty() {
-                    return diagnostic(
-                        err,
-                        sub,
-                        "pass either --token or --token-stdin, not both",
-                        2,
-                    );
-                }
-                let mut raw = String::new();
-                if std::io::stdin()
-                    .take(1 << 20)
-                    .read_to_string(&mut raw)
-                    .is_err()
-                {
-                    return diagnostic(err, sub, "read stdin failed", 1);
-                }
-                invite = raw.trim().into();
-            }
-            if invite.is_empty() {
-                return diagnostic(err, sub, "--token or --token-stdin is required", 2);
-            }
             if bearer.is_empty() {
                 return diagnostic(
                     err,
@@ -313,13 +327,27 @@ pub fn run_with_executor(
             )
         }
     };
-    let (status, mut value) = match client.request(method, path, &[], body.as_ref()) {
+    if sub != "status" {
+        inspect_bearer(
+            &url,
+            &bearer,
+            cached.as_ref(),
+            &crate::transport::Cancellation::new(),
+            err,
+        );
+    }
+    let (status, raw) = match client.request(method, path, &[], body.as_ref()) {
         Ok(v) => v,
         Err(e) => return diagnostic(err, sub, e, 69),
     };
     if sub == "logout" {
         if !(200..300).contains(&status) && status != 401 {
-            return diagnostic(err, sub, "session revocation failed", 1);
+            return diagnostic(
+                err,
+                sub,
+                "session revocation failed",
+                crate::sso_admin_cmd::http_exit_code(status),
+            );
         }
         return logout_local(
             file,
@@ -330,18 +358,18 @@ pub fn run_with_executor(
             err,
         );
     }
-    if status != 200 {
+    if !(200..300).contains(&status) {
         return diagnostic(
             err,
             sub,
             "authentication request refused",
-            if sub == "status" || matches!(status, 401 | 403) {
-                6
-            } else {
-                1
-            },
+            crate::sso_admin_cmd::http_exit_code(status),
         );
     }
+    let mut value: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return diagnostic(err, sub, "invalid HTTP JSON", 69),
+    };
     if sub == "status" {
         if cached.is_none() {
             session_cache::warn(&session_from_me(&url, &bearer, &value), err);
@@ -404,8 +432,19 @@ fn login_sso(
     if service_id.is_empty() {
         let result =
             SsoHttpClient::new(url, "").and_then(|c| c.request("GET", "/healthz", &[], None));
-        let Ok((200, health)) = result else {
+        let Ok((status, raw)) = result else {
             return diagnostic(err, "login-sso", "healthz probe failed", 1);
+        };
+        if !(200..300).contains(&status) {
+            return diagnostic(
+                err,
+                "login-sso",
+                "healthz probe refused",
+                crate::sso_admin_cmd::http_exit_code(status),
+            );
+        }
+        let Ok(health) = serde_json::from_slice::<Value>(&raw) else {
+            return diagnostic(err, "login-sso", "invalid HTTP JSON", 69);
         };
         service_id = health
             .get("auth")
@@ -473,13 +512,21 @@ fn login_sso(
     }
     let result =
         SsoHttpClient::new(url, token).and_then(|c| c.request("GET", "/auth/me", &[], None));
-    let (status, me) = match result {
+    let (status, raw) = match result {
         Ok(r) => r,
         Err(e) => return diagnostic(err, "login-sso", e, 1),
     };
-    if status != 200 {
-        return diagnostic(err, "login-sso", "session verification refused", 6);
+    if !(200..300).contains(&status) {
+        return diagnostic(
+            err,
+            "login-sso",
+            "session verification refused",
+            crate::sso_admin_cmd::http_exit_code(status),
+        );
     }
+    let Ok(me) = serde_json::from_slice::<Value>(&raw) else {
+        return diagnostic(err, "login-sso", "invalid HTTP JSON", 69);
+    };
     if !me.is_object() {
         return diagnostic(err, "login-sso", "invalid identity JSON", 1);
     }
