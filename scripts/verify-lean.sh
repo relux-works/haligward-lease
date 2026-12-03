@@ -31,13 +31,11 @@ fi
 echo "==> [4/4] Verifying all 10 Lean 4 safety theorems & CheckAxioms gate via lake build"
 (
   cd "$ROOT_DIR/lean"
-  if [ ! -d ".lake/packages/aeneas" ]; then
-    if [ -d "$LAKE_CACHE" ]; then
-      mkdir -p .lake
-      cp -cR "$LAKE_CACHE" .lake/packages
-    else
-      lake update
-    fi
+  if [ ! -e ".lake/packages" ] && [ -d "$LAKE_CACHE" ]; then
+    mkdir -p .lake
+    ln -s "$LAKE_CACHE" .lake/packages
+  elif [ ! -d ".lake/packages/aeneas" ]; then
+    lake update
   fi
   if [ -d "$TOOLCHAIN_AENEAS/backends/lean/.lake/build" ] && [ ! -f ".lake/packages/aeneas/backends/lean/.lake/build/lib/lean/Aeneas.olean" ]; then
     mkdir -p ".lake/packages/aeneas/backends/lean/.lake"

@@ -20,9 +20,18 @@ pub struct SignOptions<'a> {
     pub kid: Option<&'a str>,
 }
 
-/// Key IDs follow the shared ASCII short-ID grammar (1..=64 bytes).
+/// Key IDs match Go `internal/authstub` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, 1..=64 ASCII bytes).
 pub fn validate_key_id(kid: &str) -> bool {
-    haligward_lease_wire::grammar::valid_short_id(kid)
+    let bytes = kid.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[derive(Serialize, Deserialize)]

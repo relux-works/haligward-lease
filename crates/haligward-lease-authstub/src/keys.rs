@@ -4,13 +4,14 @@ use ed25519_dalek::{
     pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey},
 };
 use rand_core::{OsRng, RngCore};
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, open, openat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, open, openat, unlinkat};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::File,
     io::{Read, Write},
     os::fd::OwnedFd,
+    os::unix::fs::PermissionsExt,
     path::{Component, Path},
 };
 use zeroize::Zeroizing;
@@ -23,35 +24,51 @@ fn invalid_key<T>(_: T) -> AuthStubError {
     AuthStubError::InvalidKey
 }
 
-// Walk through directory FDs with NOFOLLOW at each step, so neither a final
-// symlink nor a symlinked ancestor can redirect key IO. Retaining the directory
-// descriptor also prevents path replacement between checking and publication.
+// Walk ancestor components via directory FDs with `O_NOFOLLOW`, permitting
+// root-owned OS symlink ancestors (e.g. macOS `/tmp` -> `/private/tmp`,
+// `/var` -> `/private/var`) and `..`, while rejecting any user-owned symlink
+// ancestor and always enforcing `O_NOFOLLOW` on the final key file.
 fn parent_dir(path: &Path) -> Result<(OwnedFd, OsString), AuthStubError> {
     let mut components: Vec<_> = path.components().collect();
     let name = match components.pop() {
         Some(Component::Normal(name)) => name.to_owned(),
         _ => return Err(AuthStubError::InvalidKey),
     };
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let nofollow_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let follow_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mut dir = open(
         if path.is_absolute() { "/" } else { "." },
-        flags,
+        nofollow_flags,
         Mode::empty(),
     )
     .map_err(invalid_key)?;
     for component in components {
         match component {
             Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => {
-                dir = openat(&dir, name, flags, Mode::empty()).map_err(invalid_key)?;
+            Component::ParentDir => {
+                dir = openat(&dir, "..", nofollow_flags, Mode::empty()).map_err(invalid_key)?;
             }
+            Component::Normal(seg) => match openat(&dir, seg, nofollow_flags, Mode::empty()) {
+                Ok(next) => dir = next,
+                Err(_) => {
+                    let st = rustix::fs::statat(&dir, seg, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(invalid_key)?;
+                    if st.st_uid != 0 {
+                        return Err(AuthStubError::InvalidKey);
+                    }
+                    dir = openat(&dir, seg, follow_flags, Mode::empty()).map_err(invalid_key)?;
+                }
+            },
             _ => return Err(AuthStubError::InvalidKey),
         }
     }
     Ok((dir, name))
 }
 
-fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, AuthStubError> {
+fn read_key_file(
+    path: &Path,
+    require_owner_only: bool,
+) -> Result<Zeroizing<Vec<u8>>, AuthStubError> {
     let (dir, name) = parent_dir(path)?;
     let fd = openat(
         &dir,
@@ -61,10 +78,16 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, AuthStubError> {
     )
     .map_err(invalid_key)?;
     let file = File::from(fd);
-    if !file.metadata().map_err(invalid_key)?.is_file() {
+    let meta = file.metadata().map_err(invalid_key)?;
+    if !meta.is_file() {
         return Err(AuthStubError::InvalidKey);
     }
-    let mut data = Zeroizing::new(Vec::new());
+    if require_owner_only && (meta.permissions().mode() & 0o077 != 0) {
+        return Err(AuthStubError::InvalidKey);
+    }
+    let cap = usize::try_from(meta.len().min((MAX_KEY_FILE_BYTES + 1) as u64))
+        .unwrap_or(MAX_KEY_FILE_BYTES + 1);
+    let mut data = Zeroizing::new(Vec::with_capacity(cap));
     file.take((MAX_KEY_FILE_BYTES + 1) as u64)
         .read_to_end(&mut data)
         .map_err(invalid_key)?;
@@ -75,9 +98,10 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, AuthStubError> {
 }
 
 /// Trim only trailing CR/LF. Leading/interior whitespace remains key material;
-/// an entirely whitespace secret is always refused.
+/// an entirely whitespace secret or non-owner-only permissions (`mode & 0o077 != 0`)
+/// are always refused.
 pub fn load_hmac_secret_file(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>, AuthStubError> {
-    let mut data = read_key_file(path.as_ref())?;
+    let mut data = read_key_file(path.as_ref(), true)?;
     while matches!(data.last(), Some(b'\r' | b'\n')) {
         data.pop();
     }
@@ -103,12 +127,12 @@ fn pem_text<'a>(data: &'a [u8], label: &str) -> Result<&'a str, AuthStubError> {
 }
 
 pub fn load_ed25519_private_key_pem(path: impl AsRef<Path>) -> Result<SigningKey, AuthStubError> {
-    let data = read_key_file(path.as_ref())?;
+    let data = read_key_file(path.as_ref(), true)?;
     SigningKey::from_pkcs8_pem(pem_text(&data, "PRIVATE KEY")?).map_err(invalid_key)
 }
 
 pub fn load_ed25519_public_key_pem(path: impl AsRef<Path>) -> Result<VerifyingKey, AuthStubError> {
-    let data = read_key_file(path.as_ref())?;
+    let data = read_key_file(path.as_ref(), false)?;
     VerifyingKey::from_public_key_pem(pem_text(&data, "PUBLIC KEY")?).map_err(invalid_key)
 }
 
@@ -146,11 +170,14 @@ struct PendingKey {
     dir: OwnedFd,
     temp_name: OsString,
     name: OsString,
+    published: bool,
 }
 
 impl Drop for PendingKey {
     fn drop(&mut self) {
-        let _ = unlinkat(&self.dir, &self.temp_name, AtFlags::empty());
+        if !self.published {
+            let _ = unlinkat(&self.dir, &self.temp_name, AtFlags::empty());
+        }
     }
 }
 
@@ -178,6 +205,7 @@ impl PendingKey {
             dir,
             temp_name,
             name,
+            published: false,
         };
         rustix::fs::fchmod(&fd, mode).map_err(invalid_key)?;
         let mut file = File::from(fd);
@@ -186,7 +214,16 @@ impl PendingKey {
         Ok(pending)
     }
 
-    fn publish(&self) -> Result<(), AuthStubError> {
+    fn same_target(&self, other: &Self) -> Result<bool, AuthStubError> {
+        if self.name != other.name {
+            return Ok(false);
+        }
+        let s1 = fstat(&self.dir).map_err(invalid_key)?;
+        let s2 = fstat(&other.dir).map_err(invalid_key)?;
+        Ok(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino)
+    }
+
+    fn publish(&mut self) -> Result<(), AuthStubError> {
         linkat(
             &self.dir,
             &self.temp_name,
@@ -195,15 +232,16 @@ impl PendingKey {
             AtFlags::empty(),
         )
         .map_err(invalid_key)?;
+        let _ = unlinkat(&self.dir, &self.temp_name, AtFlags::empty());
+        self.published = true;
+        fsync(&self.dir).map_err(invalid_key)?;
         Ok(())
     }
 }
 
 /// Write PKCS#8 private (0600) and SPKI public (0644) PEM files. Each file is
-/// published atomically from a synced sibling file. Existing paths (including
-/// symlinks) are refused. The two paths are not a filesystem transaction: a
-/// publication failure can leave the private file present; it is never deleted
-/// on failure, avoiding deletion of another writer's replacement.
+/// published atomically from a synced sibling file followed by parent dir `fsync`.
+/// Existing paths (including symlinks) and aliased paths are refused fail-closed.
 pub fn write_ed25519_keypair_pem(
     private_path: impl AsRef<Path>,
     public_path: impl AsRef<Path>,
@@ -221,16 +259,19 @@ pub fn write_ed25519_keypair_pem(
         .verifying_key()
         .to_public_key_pem(Default::default())
         .map_err(invalid_key)?;
-    let pending_private = PendingKey::prepare(
+    let mut pending_private = PendingKey::prepare(
         private_path,
         private_pem.as_bytes(),
         Mode::RUSR | Mode::WUSR,
     )?;
-    let pending_public = PendingKey::prepare(
+    let mut pending_public = PendingKey::prepare(
         public_path,
         public_pem.as_bytes(),
         Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
     )?;
+    if pending_private.same_target(&pending_public)? {
+        return Err(AuthStubError::InvalidKey);
+    }
     pending_private.publish()?;
     pending_public.publish()?;
     Ok(())

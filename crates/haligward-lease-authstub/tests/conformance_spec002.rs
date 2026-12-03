@@ -207,7 +207,7 @@ fn c2_01_verifier_rejections() -> TestResult {
         r#"{"alg":"HS256","\u0061lg":"HS256","typ":"lease-auth-stub+jwt"}"#,
         r#"{"ALG":"HS256","typ":"lease-auth-stub+jwt"}"#,
         r#"{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":"../k"}"#,
-        r#"{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":"Upper"}"#,
+        r#"{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":"-bad"}"#,
         r#"{"alg":"HS256","typ":"lease-auth-stub+jwt","kid":null}"#,
         r#"{"alg":null,"typ":"lease-auth-stub+jwt"}"#,
         r#"{"alg":"HS256","typ":"lease-auth-stub+jwt"}{}"#,
@@ -381,7 +381,7 @@ fn c2_01_signer_validation() -> TestResult {
         Err(AuthStubError::InvalidKey)
     );
     sign_hs256(&base_identity(), &SECRET[..16], SignOptions::default())?;
-    for kid in ["", "bad kid", "Upper", "k/1"] {
+    for kid in ["", "bad kid", "-bad", "k/1"] {
         assert_eq!(
             sign_ed(&base_identity(), &key, Some(kid)),
             Err(AuthStubError::InvalidKey)
@@ -391,6 +391,9 @@ fn c2_01_signer_validation() -> TestResult {
             Err(AuthStubError::InvalidKey)
         );
     }
+    // Uppercase key IDs match Go `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+    sign_ed(&base_identity(), &key, Some("K1"))?;
+    sign_hs256(&base_identity(), SECRET, SignOptions { kid: Some("Upper_1") })?;
     let mut bad = base_identity();
     bad.sub = "Bad Subject".into();
     assert_eq!(
@@ -562,7 +565,7 @@ fn c2_02_constructor_rejects() -> TestResult {
             ));
         }
     }
-    for kid in ["", "k/1", "UPPER", &"k".repeat(65)] {
+    for kid in ["", "k/1", "-bad", &"k".repeat(65)] {
         assert!(matches!(
             verifier(
                 Some(SECRET),
@@ -573,6 +576,12 @@ fn c2_02_constructor_rejects() -> TestResult {
             Err(AuthStubError::InvalidKey)
         ));
     }
+    verifier(
+        Some(SECRET),
+        &BTreeMap::from([("UPPER-1".into(), public)]),
+        None,
+        &[],
+    )?;
     for issuer in ["", "bad issuer", "é", &"a".repeat(129)] {
         assert!(matches!(
             verifier(Some(SECRET), &BTreeMap::new(), None, &[issuer.into()]),
@@ -608,14 +617,14 @@ fn c2_02_pem_round_trip() -> TestResult {
     assert_eq!(load_ed25519_public_key_pem(&public_path)?, public);
     fs::copy(&public_path, &equal_path)?;
     let entries = [
-        format!("k1={}", public_path.display()),
+        format!("K1={}", public_path.display()),
         equal_path.display().to_string(),
     ];
     let mut keys = load_ed25519_public_key_map(&entries)?;
     let default = keys.remove("").ok_or("missing default key")?;
     assert_eq!(keys.len(), 1);
     let v = verifier(None, &keys, Some(&default), &[])?;
-    for kid in [Some("k1"), None] {
+    for kid in [Some("K1"), None] {
         assert_eq!(
             v.verify_token(&sign_ed(
                 &base_identity(),
@@ -681,9 +690,22 @@ fn c2_02_pem_round_trip() -> TestResult {
 
 #[test]
 fn c2_02_hmac_secret_file() -> TestResult {
-    let dir = tempdir()?;
+    // Verify non-canonicalized tempdir (e.g. /var -> /private/var on macOS) works directly.
+    let dir = tempfile::tempdir()?;
     let path = dir.path().join("secret");
     fs::write(&path, [SECRET, b"\r\n\n"].concat())?;
+    // Group/world-readable modes MUST fail closed.
+    for bad_mode in [0o640, 0o644, 0o666, 0o777] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(bad_mode))?;
+        assert_eq!(
+            load_hmac_secret_file(&path).err(),
+            Some(AuthStubError::InvalidKey),
+            "mode {bad_mode:o} must be rejected"
+        );
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400))?;
+    assert_eq!(load_hmac_secret_file(&path)?.as_slice(), SECRET);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let secret = load_hmac_secret_file(&path)?;
     assert_eq!(secret.as_slice(), SECRET);
     assert_eq!(
@@ -699,12 +721,14 @@ fn c2_02_hmac_secret_file() -> TestResult {
         b"\t\r\n".repeat(32),
     ] {
         fs::write(&path, bytes)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         assert!(matches!(
             load_hmac_secret_file(&path),
             Err(AuthStubError::InvalidKey)
         ));
     }
     fs::write(&path, b" 0123456789abcdef \n")?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     assert_eq!(
         load_hmac_secret_file(&path)?.as_slice(),
         b" 0123456789abcdef "
@@ -713,10 +737,38 @@ fn c2_02_hmac_secret_file() -> TestResult {
         &path,
         [b"a".as_slice(), &vec![b'z'; keys::MAX_KEY_FILE_BYTES - 1]].concat(),
     )?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     assert_eq!(
         load_hmac_secret_file(&path)?.len(),
         keys::MAX_KEY_FILE_BYTES
     );
+
+    // Private Ed25519 PEM MUST also reject non-owner-only permissions; public PEM allows 0644.
+    let priv_path = dir.path().join("priv.pem");
+    let pub_path = dir.path().join("pub.pem");
+    let (priv_key, _pub_key) = generate_ed25519_keypair()?;
+    write_ed25519_keypair_pem(&priv_path, &pub_path, &priv_key)?;
+    for bad_mode in [0o640, 0o644, 0o666, 0o777] {
+        fs::set_permissions(&priv_path, fs::Permissions::from_mode(bad_mode))?;
+        assert_eq!(
+            load_ed25519_private_key_pem(&priv_path).err(),
+            Some(AuthStubError::InvalidKey),
+            "private key mode {bad_mode:o} must be rejected"
+        );
+    }
+    fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o400))?;
+    assert_eq!(
+        load_ed25519_private_key_pem(&priv_path)?.to_bytes(),
+        priv_key.to_bytes()
+    );
+    // Aliased path spellings (e.g. `dir/a.pem` vs `dir/./a.pem`) must fail before creating either file.
+    let alias_a = dir.path().join("alias.pem");
+    let alias_b = dir.path().join(".").join("alias.pem");
+    assert_eq!(
+        write_ed25519_keypair_pem(&alias_a, &alias_b, &priv_key),
+        Err(AuthStubError::InvalidKey)
+    );
+    assert!(!alias_a.exists());
     Ok(())
 }
 
@@ -1826,5 +1878,165 @@ fn verifier_is_concurrent_and_honors_shared_authorization_guards() -> TestResult
     assert!(!authorize_identity(
         &consumer, &grants, false, true, missing
     ));
+    Ok(())
+}
+
+#[test]
+fn c2_07_go_rust_bidirectional_interop() -> TestResult {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or("missing repo root")?;
+    let go_bin = match std::process::Command::new("go").arg("version").output() {
+        Ok(out) if out.status.success() => "go",
+        _ => return Err("go toolchain unavailable for bidirectional interop test".into()),
+    };
+    let dir = tempfile::tempdir()?;
+    let go_cli = dir.path().join("haligward-lease-go");
+    let build = std::process::Command::new(go_bin)
+        .current_dir(repo_root)
+        .args(["build", "-o"])
+        .arg(&go_cli)
+        .arg("./cmd/haligward-lease")
+        .output()?;
+    assert!(
+        build.status.success(),
+        "go build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 1. Go keygen -> Rust loads PEMs cleanly.
+    let go_priv = dir.path().join("go-priv.pem");
+    let go_pub = dir.path().join("go-pub.pem");
+    let kg = std::process::Command::new(&go_cli)
+        .args(["token", "keygen", "--json", "--priv-out"])
+        .arg(&go_priv)
+        .arg("--pub-out")
+        .arg(&go_pub)
+        .output()?;
+    assert!(kg.status.success(), "go keygen failed");
+    let rust_loaded_priv = load_ed25519_private_key_pem(&go_priv)?;
+    let rust_loaded_pub = load_ed25519_public_key_pem(&go_pub)?;
+    assert_eq!(rust_loaded_priv.verifying_key(), rust_loaded_pub);
+
+    // 2. Rust keygen -> Go issues tokens (kidless, lowercase k1, uppercase K1) -> Rust verifies.
+    let rust_priv_path = dir.path().join("rust-priv.pem");
+    let rust_pub_path = dir.path().join("rust-pub.pem");
+    let (rust_priv, rust_pub) = generate_ed25519_keypair()?;
+    write_ed25519_keypair_pem(&rust_priv_path, &rust_pub_path, &rust_priv)?;
+
+    let hmac_path = dir.path().join("hmac.secret");
+    fs::write(&hmac_path, SECRET)?;
+    fs::set_permissions(&hmac_path, fs::Permissions::from_mode(0o600))?;
+
+    let mut ed_map = BTreeMap::new();
+    ed_map.insert("k1".to_owned(), rust_pub);
+    ed_map.insert("K1".to_owned(), rust_pub);
+    let rust_v = MultiKeyJwsVerifier::new(Some(SECRET), &ed_map, Some(&rust_pub), &[], None)?;
+
+    for kid in [None, Some("k1"), Some("K1")] {
+        let mut cmd = std::process::Command::new(&go_cli);
+        cmd.args([
+            "token",
+            "issue",
+            "--json",
+            "--sub",
+            "agent:interop-go",
+            "--kind",
+            "agent",
+            "--role-profile",
+            "ap-role-tech-lead",
+            "--execution",
+            "exec-interop",
+            "--supervisor",
+            "sysadmin-lead",
+            "--ttl",
+            "10m",
+            "--ed25519-key",
+        ])
+        .arg(&rust_priv_path);
+        if let Some(k) = kid {
+            cmd.args(["--kid", k]);
+        }
+        let out = cmd.output()?;
+        assert!(out.status.success(), "go token issue failed for kid={kid:?}");
+        let resp: Value = serde_json::from_slice(&out.stdout)?;
+        let tok = resp["data"]["token"]
+            .as_str()
+            .ok_or("missing token in go issue output")?;
+        let verified = rust_v.verify_token(tok)?;
+        assert_eq!(verified.sub, "agent:interop-go");
+        assert_eq!(verified.kind, PrincipalKind::Agent);
+        assert_eq!(verified.role_profile, "ap-role-tech-lead");
+        assert_eq!(verified.execution, "exec-interop");
+        assert_eq!(verified.supervisor, "sysadmin-lead");
+    }
+
+    // Go HS256 issue -> Rust verifies.
+    let go_hs = std::process::Command::new(&go_cli)
+        .args([
+            "token",
+            "issue",
+            "--json",
+            "--sub",
+            "alice",
+            "--kind",
+            "human",
+            "--ttl",
+            "10m",
+            "--hmac-secret-file",
+        ])
+        .arg(&hmac_path)
+        .output()?;
+    assert!(go_hs.status.success(), "go hs256 issue failed");
+    let go_hs_resp: Value = serde_json::from_slice(&go_hs.stdout)?;
+    let go_hs_tok = go_hs_resp["data"]["token"].as_str().ok_or("missing hs token")?;
+    assert_eq!(rust_v.verify_token(go_hs_tok)?.sub, "alice");
+
+    // 3. Rust signs Ed25519 (kidless, k1, K1) + HS256 -> Go verifies with exact Identity parity.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let rust_id = Identity {
+        iss: DEFAULT_STUB_ISSUER.to_owned(),
+        sub: "agent:interop-rust".to_owned(),
+        kind: PrincipalKind::Agent,
+        role_profile: "ap-role-sysadmin".to_owned(),
+        execution: "rust-exec".to_owned(),
+        supervisor: "cto".to_owned(),
+        host: "build-host".to_owned(),
+        iat: now_secs - 5,
+        exp: now_secs + 600,
+        jti: "jti-interop-1".to_owned(),
+    };
+    for (kid, pub_arg) in [
+        (None, rust_pub_path.display().to_string()),
+        (Some("k1"), format!("k1={}", rust_pub_path.display())),
+        (Some("K1"), format!("K1={}", rust_pub_path.display())),
+    ] {
+        let tok = sign_ed25519(&rust_id, &rust_priv, SignOptions { kid })?;
+        let out = std::process::Command::new(&go_cli)
+            .args(["token", "verify", "--json", "--token", &tok, "--ed25519-pub", &pub_arg])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "go verify failed for rust ed25519 kid={kid:?}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let resp: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(resp["state"], "verified");
+        assert_eq!(resp["data"]["identity"]["sub"], "agent:interop-rust");
+        assert_eq!(resp["data"]["identity"]["role_profile"], "ap-role-sysadmin");
+    }
+
+    let rust_hs_tok = sign_hs256(&rust_id, SECRET, SignOptions::default())?;
+    let out = std::process::Command::new(&go_cli)
+        .args(["token", "verify", "--json", "--token", &rust_hs_tok, "--hmac-secret-file"])
+        .arg(&hmac_path)
+        .output()?;
+    assert!(out.status.success(), "go verify failed for rust hs256");
+    let resp: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(resp["state"], "verified");
+    assert_eq!(resp["data"]["identity"]["sub"], "agent:interop-rust");
     Ok(())
 }

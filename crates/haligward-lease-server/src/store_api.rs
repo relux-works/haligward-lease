@@ -78,19 +78,18 @@ pub struct TerminalEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvictionNotice {
-    pub version: i32,
     pub event: String,
     pub trigger: String,
     pub lease_id: String,
     pub request_id: String,
-    pub resource_id: String,
     pub tag: String,
-    pub fencing_token: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_id: String,
     pub holder_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub occurred_at: String,
+    pub fencing_token: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evicted_by: String,
+    pub ended_at: String,
+    pub ended_resource_state: String,
 }
 
 #[derive(Debug, Clone)]
