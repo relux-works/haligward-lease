@@ -23,3 +23,8 @@ pub use store_api::{
     AcquireInput, EvictionNotice, LeaseStore, PendingEvictionJob, PoolPolicyInput,
     ResolvedAuthTarget, StoreError, StoreOutcome, TerminalEvent,
 };
+pub mod protocol;
+pub mod unix_server;
+pub mod tls;
+pub mod http_server;
+pub mod server;
