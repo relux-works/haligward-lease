@@ -4,9 +4,38 @@ Haligward Lease (`haligward-lease`) is a durable lease service for shared resour
 
 The local service uses a permission-checked Unix socket. An optional HTTP/JSON listener exposes the same dispatcher for cross-machine clients and supports TLS and mutual TLS. SQLite is the source of truth. The schema migrates transactionally from versions 1, 2, and 3 to version 4; unknown future versions fail closed.
 
+## Verified Rust + Lean 4 Architecture & Workspace
+
+Haligward Lease maintains a **verified Rust Edition 2024 + Lean 4** workspace alongside the legacy Go oracle implementation (preserving 100% wire, CLI, SQLite v4 schema, and backwards-compatibility parity):
+
+- **`crates/haligward-lease-core`** (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external dependencies): Pure resource FSM, fencing monotonicity/saturation, pool policy bounds, lease renewal/cancel/release/evict transitions, and scoped 3-role RBAC evaluator.
+- **`lean/HaligwardLeaseCore/`**: Extracted via `Charon` -> `Aeneas` into Lean 4 (`0 sorry`, standard axioms `{propext, Classical.choice, Quot.sound}` only via `CheckAxioms.lean`), verifying all 10 safety theorems (`HL-THM-001..010`).
+- **`crates/haligward-lease-wire`**: Shared DTOs, canonical grammars, O(N) iterative strict JSON validator, HTTP status / CLI exit tables, and RBAC authorization contract.
+- **`crates/haligward-lease-authstub`**: Opt-in local compact JWS signer/verifier (`EdDSA` with cofactorless `verify_strict`, `HS256` with constant-time equality, strict `0600` key custody).
+- **`crates/haligward-lease-server`**: Panic-free `#![forbid(unsafe_code)]` SQLite v4 store, boot-epoch recovery, priority/FIFO scheduler, eviction dispatcher, Unix socket + Axum 0.8 HTTP/TLS 1.3 transport, and SealLink SSO/RBAC runtime.
+- **`crates/haligward-lease-cli`**: Thin binaries (`haligward-lease`, `archon-lease`, `swarma-lease`) preserving full flag, exit-code, env-precedence, and LaunchAgent parity.
+- **`crates/haligward-lease-conformance`**: Executable `CONF-001..004` conformance suite plus Rust-vs-Go wire and bidirectional SQLite v4 oracle interop tests.
+
 ## Build, verify, and run
 
-The repository requires Go 1.25.5 or newer and CGO with the system SQLite library available.
+```sh
+# Verified Lean 4 proof gate (Charon + Aeneas + lake build + CheckAxioms)
+make verify-lean
+
+# Static checks (go vet + cargo clippy --workspace --all-targets -- -D warnings)
+make vet
+
+# Full Go (-race) + Rust workspace & doc tests
+make test
+
+# Executable CONF-001..004 + Rust-vs-Go oracle conformance suite
+make conformance
+
+# Build release binaries (haligward-lease, archon-lease, swarma-lease)
+make build
+```
+
+The legacy Go toolchain commands remain supported for dual-implementation oracle testing (Go 1.25.5+ with CGO SQLite):
 
 ```sh
 gofmt -w cmd internal
@@ -123,6 +152,7 @@ The legacy `haligward-lease launch-agent` plist renderer remains available for m
 
 | Tool or entry point | Use | Exact commands / entry point | Output |
 | --- | --- | --- | --- |
+| Rust + Lean 4 toolchain (`make`) | Verify Lean 4 proofs, lint, test, conformance, and build release binaries | `make verify-lean`; `make vet`; `make test`; `make conformance`; `make build` | Zero-`sorry` Lean 4 proof verification (`CheckAxioms`), Clippy/nextest/conformance pass, and staged Rust binaries under `target/release/{haligward-lease,archon-lease,swarma-lease}`. |
 | Go toolchain and CGO SQLite library | Format, vet, test, and build | `gofmt -w cmd internal`; `go vet ./...`; `CGO_ENABLED=1 go test -race -count=1 ./...`; `go build -o .temp/bin/haligward-lease ./cmd/haligward-lease` | Diagnostics go to the terminal; the binary is `.temp/bin/haligward-lease`; scratch artifacts belong in ignored `.temp/`. |
 | Haligward Lease CLI | Run the service and manage resources, leases, policies, queues, and delivery records | `.temp/bin/haligward-lease serve`; command examples above | JSON responses go to stdout; service logs go to stderr; persistent state is in the selected state directory. |
 | HTTP/JSON API | Use the service from another machine or application | Configure with `serve --listen`; call `/healthz`, `/v1/rpc`, or the REST routes above | JSON responses are returned over HTTP; TLS keys and webhook secrets are read from configured files. |
