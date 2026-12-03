@@ -5,6 +5,22 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+haligward-lease-core = { path = "../haligward-lease-core" }
+haligward-lease-wire = { path = "../haligward-lease-wire" }
+base64 = "0.22"
+ed25519-dalek = { version = "2.2", features = ["pkcs8", "pem", "rand_core", "zeroize"] }
+hmac = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2"
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true
