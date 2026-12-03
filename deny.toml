@@ -20,6 +20,14 @@ allow = [
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    { name = "rsa" },
+    { name = "md-5" },
+    { name = "sha-1" },
+]
 
 [sources]
 unknown-registry = "deny"

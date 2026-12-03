@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLCHAIN_AENEAS="${AENEAS_HOME:-$HOME/work/toolchains/aeneas}"
 TOOLCHAIN_CHARON="${CHARON_HOME:-$HOME/work/toolchains/charon}"
-LAKE_CACHE="${HALIGWARD_LEASE_LAKE_CACHE:-$HOME/work/lean-rust-lab/lean/.lake/packages}"
+LAKE_CACHE="${HALIGWARD_LEASE_LAKE_CACHE:-}"
 for d in "$HOME/.cargo/bin" "$HOME/.elan/bin" "$TOOLCHAIN_CHARON" "$HOME/work/toolchains/bin" "$TOOLCHAIN_AENEAS"; do
   if [ -d "$d" ]; then
     PATH="$d:$PATH"
@@ -31,7 +31,7 @@ fi
 echo "==> [4/4] Verifying all 10 Lean 4 safety theorems & CheckAxioms gate via lake build"
 (
   cd "$ROOT_DIR/lean"
-  if [ ! -e ".lake/packages" ] && [ -d "$LAKE_CACHE" ]; then
+  if [ ! -e ".lake/packages" ] && [ -n "$LAKE_CACHE" ] && [ -d "$LAKE_CACHE" ]; then
     mkdir -p .lake
     ln -s "$LAKE_CACHE" .lake/packages
   elif [ ! -d ".lake/packages/aeneas" ]; then

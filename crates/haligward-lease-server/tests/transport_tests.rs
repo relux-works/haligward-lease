@@ -1986,6 +1986,7 @@ fn tls_files(dir: &TempDir) -> Result<(PathBuf, PathBuf), io::Error> {
     let key = dir.path().join("test-key.pem");
     std::fs::write(&cert, TEST_TLS_PEM)?;
     std::fs::write(&key, TEST_TLS_PEM)?;
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
     Ok((cert, key))
 }
 
@@ -2102,6 +2103,20 @@ fn tls_partial_missing_and_invalid_pem_fail_closed() -> TestResult {
     std::fs::write(&cert, TEST_TLS_PEM)?;
     std::fs::write(&key, b"not PEM")?;
     assert!(prepare_tls(&config).is_err());
+    std::fs::write(&key, TEST_TLS_PEM)?;
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+    assert!(prepare_tls(&config).is_err());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+    let key_link = dir.path().join("test-key-link.pem");
+    std::os::unix::fs::symlink(&key, &key_link)?;
+    assert!(
+        prepare_tls(&ServerConfig {
+            tls_cert_file: Some(cert.clone()),
+            tls_key_file: Some(key_link),
+            ..ServerConfig::default()
+        })
+        .is_err()
+    );
     Ok(())
 }
 

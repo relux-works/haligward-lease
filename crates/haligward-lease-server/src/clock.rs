@@ -72,7 +72,7 @@ impl Clock for OsClock {
         #[cfg(target_os = "linux")]
         let id = nix::time::ClockId::CLOCK_BOOTTIME;
         #[cfg(target_os = "macos")]
-        let id = nix::time::ClockId::CLOCK_MONOTONIC;
+        let id = nix::time::ClockId::CLOCK_MONOTONIC_RAW;
         let t = nix::time::clock_gettime(id).map_err(|_| ClockError)?;
         let monotonic_ns = t
             .tv_sec()
