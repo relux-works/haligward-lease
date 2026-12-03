@@ -598,7 +598,14 @@ fn handle_sso(
             seallink_enabled: runtime.is_some(),
             service_id: runtime.map(|r| r.service_id().to_owned()),
             network: runtime.map(|r| r.network().to_owned()),
-            genesis: runtime.map(|_| config.seallink_genesis.clone().unwrap_or_default()),
+            genesis: runtime.map(|r| {
+                let g = r.genesis();
+                if g.is_empty() {
+                    config.seallink_genesis.clone().unwrap_or_default()
+                } else {
+                    g.to_owned()
+                }
+            }),
         };
         return json_response(200, json!(out));
     }
