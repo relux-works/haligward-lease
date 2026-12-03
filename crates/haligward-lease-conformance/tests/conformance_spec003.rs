@@ -558,6 +558,28 @@ fn c3_01_provider_isolation_actor_binding_and_startup_refusals() -> TestResult {
         )?;
         ensure(!root.db().exists(), format!("{name}: no state created"))?;
     }
+    // Real auto-wired SealLinkSdkRuntime (seallink_runtime = None) fails closed on
+    // missing service ID and on non-private / unreadable seallink-auth.json.
+    for (label, provider, bad_state, want_code) in [
+        ("auto seallink missing service id", "seallink", false, "invalid_request"),
+        ("auto dual missing service id", "dual", false, "invalid_request"),
+        ("auto seallink bad mode state file", "seallink", true, "unsafe_state_path"),
+    ] {
+        let root = Root::new()?;
+        let mut config = sso_config(&root, provider, &mock)?;
+        config.seallink_runtime = None;
+        if bad_state {
+            write_private(&root.state.join("seallink-auth.json"), b"{}", 0o644)?;
+        } else {
+            config.seallink_service_id = None;
+        }
+        ensure_eq(
+            Daemon::try_start(config)?.err(),
+            Some(want_code.to_owned()),
+            label,
+        )?;
+        ensure(!root.db().exists(), format!("{label}: no state created"))?;
+    }
     Ok(())
 }
 
