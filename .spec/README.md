@@ -3,8 +3,8 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `make spec-sync` or `axiloom spec sync --commit`.
 
 - **Project:** `Haligward Lease` (`proj_vhn5gb3gn26pdyucfb4bwyilxm`)
-- **Board Sequence (`board_seq`):** `218`
-- **Published Nodes:** `8` (`13` epistemic edges)
+- **Board Sequence (`board_seq`):** `220`
+- **Published Nodes:** `9` (`14` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
 ## Table of Contents & Status
@@ -19,3 +19,4 @@
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r4 (`rev_rs7tjyhbqqfowrojbxb4v7nari`) | CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport & Eviction Hooks) |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r4 (`rev_q76ymzjc6n32ziy5osf2jjhly4`) | CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub & Scoped Pool RBAC: admin, consumer, watcher) |
 | [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r2 (`rev_dvwzdmbwip4geyjmk7e6wum53e`) | CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX & Aqua LaunchAgent) |
+| [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r1 (`rev_fegrmd4cr5t74ny7uzqp7nfyrq`) | CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop) |
