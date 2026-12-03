@@ -569,7 +569,11 @@ fn c3_01_provider_isolation_actor_binding_and_startup_refusals() -> TestResult {
         let mut config = sso_config(&root, provider, &mock)?;
         config.seallink_runtime = None;
         if bad_state {
-            write_private(&root.state.join("seallink-auth.json"), b"{}", 0o644)?;
+            use std::os::unix::fs::PermissionsExt;
+            config.seallink_state_file = None;
+            std::fs::create_dir_all(root.state())?;
+            std::fs::set_permissions(root.state(), std::fs::Permissions::from_mode(0o700))?;
+            write_private(&root.state().join("seallink-auth.json"), b"{}", 0o644)?;
         } else {
             config.seallink_service_id = None;
         }

@@ -895,7 +895,7 @@ fn seed(
     admin: &str,
     user: &str,
     tag: &str,
-) -> TestResult<(i64, String)> {
+) -> TestResult<(i64, String, std::thread::JoinHandle<()>)> {
     let a = |w: &[&str]| cli(cli_bin, root, &args(w), url, admin);
     let u = |w: &[&str]| cli(cli_bin, root, &args(w), url, user);
     let scope = format!("tag:{tag}");
@@ -938,7 +938,6 @@ fn seed(
         0,
         "configure",
     )?;
-    let mut token = 0;
     for id in ["seed-1", "seed-2"] {
         let granted = must(
             u(&[
@@ -957,7 +956,7 @@ fn seed(
             id,
         )?;
         let lease = text(&granted, "/data/lease/id")?;
-        token = int(&granted, "/data/lease/fencing_token")?;
+        let _ = int(&granted, "/data/lease/fencing_token")?;
         must(
             u(&[
                 "lease",
@@ -995,35 +994,51 @@ fn seed(
         "seed active lease",
     )?;
     let active_lease = text(&active, "/data/lease/id")?;
-    token = int(&active, "/data/lease/fencing_token")?;
+    let token = int(&active, "/data/lease/fencing_token")?;
+    // Queue a waiter over HTTP /v1/rpc on a background thread (HTTP lease.acquire wait
+    // blocks until granted or daemon shutdown) and wait until SQLite records queued_count == 1.
     let waiter_body = json!({
         "version": 1,
         "type": "request",
-        "id": "rpc-waiter",
         "op": "lease.acquire",
+        "request_id": "seed-waiter",
         "data": {
-            "request_id": "seed-waiter",
             "tag": tag,
-            "duration_ms": 60_000,
-            "wait_timeout_ms": 60_000,
+            "duration_ns": 60_000_000_000_i64,
+            "wait_mode": "wait",
+            "wait_timeout_ns": 60_000_000_000_i64,
         }
     });
-    let http = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let wait_resp = http
-        .post(format!("{url}/v1/rpc"))
-        .bearer_auth(user)
-        .json(&waiter_body)
-        .send()?;
-    ensure_eq(wait_resp.status().as_u16(), 200, "seed queued waiter rpc")?;
-    let wait_json: Value = wait_resp.json()?;
-    ensure_eq(
-        text(&wait_json, "/data/status")?,
-        "queued",
-        "seed waiter queued",
-    )?;
-    Ok((token, active_lease))
+    let waiter_url = format!("{url}/v1/rpc");
+    let waiter_user = user.to_owned();
+    let waiter_thread = std::thread::spawn(move || {
+        if let Ok(http) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+        {
+            let _ = http
+                .post(waiter_url)
+                .bearer_auth(waiter_user)
+                .json(&waiter_body)
+                .send();
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let q = must(
+            a(&["queue", "status", "--tag", tag, "--json"])?,
+            0,
+            "poll seeded queue status",
+        )?;
+        if int(&q, "/data/queued_count")? == 1 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return fail("seeded waiter did not enter queue");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok((token, active_lease, waiter_thread))
 }
 
 /// Opens foreign state, verifies active lease + queued waiter promotion, then leases with higher fence.
@@ -1034,9 +1049,9 @@ fn verify_foreign(
     admin: &str,
     user: &str,
     tag: &str,
-    previous: i64,
-    active_lease: &str,
+    seeded: (i64, &str),
 ) -> TestResult {
+    let (previous, active_lease) = seeded;
     let a = |w: &[&str]| cli(cli_bin, root, &args(w), url, admin);
     let u = |w: &[&str]| cli(cli_bin, root, &args(w), url, user);
     let status = must(a(&["service", "status", "--json"])?, 0, "service status")?;
@@ -1070,7 +1085,7 @@ fn verify_foreign(
         "foreign waiter status before release",
     )?;
     ensure_eq(
-        text(&waiter_before, "/data/status")?,
+        text(&waiter_before, "/data/request/state")?,
         "queued",
         "foreign waiter queued before release",
     )?;
@@ -1096,7 +1111,7 @@ fn verify_foreign(
         "foreign waiter promoted status",
     )?;
     ensure_eq(
-        text(&promoted, "/data/status")?,
+        text(&promoted, "/data/request/state")?,
         "leased",
         "foreign waiter promoted to leased",
     )?;
@@ -1214,9 +1229,11 @@ fn c4_06_bidirectional_sqlite_v4_interop() -> TestResult {
             true,
         )?;
         let tag = "io.pool";
-        let (previous, active_lease) = seed(first, &root, &writer.url, &admin, &user, tag)?;
+        let (previous, active_lease, waiter_thread) =
+            seed(first, &root, &writer.url, &admin, &user, tag)?;
         ensure_eq(previous, 3, format!("{direction}: three seeded grants"))?;
         writer.stop()?;
+        let _ = waiter_thread.join();
         // WAL sidecars may persist beside the database; a hot rollback journal may not.
         ensure(
             !state.join("leases.sqlite-journal").exists(),
@@ -1238,8 +1255,7 @@ fn c4_06_bidirectional_sqlite_v4_interop() -> TestResult {
             &admin,
             &user,
             tag,
-            previous,
-            &active_lease,
+            (previous, &active_lease),
         )?;
         reader.stop()?;
         ensure_eq(

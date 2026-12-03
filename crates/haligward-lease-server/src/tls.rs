@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::fs::OpenOptions;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use zeroize::Zeroizing;
 
@@ -52,27 +53,22 @@ pub fn prepare_tls(config: &Config) -> Result<Option<Arc<ServerConfig>>, StoreEr
         _ => return Err(invalid()),
     };
     let cert_bytes = read_pem_file(cert_path, false)?;
-    let mut cert_reader = Cursor::new(cert_bytes.as_slice());
-    let certs = rustls_pemfile::certs(&mut cert_reader)
+    let certs = CertificateDer::pem_slice_iter(cert_bytes.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| invalid())?;
     if certs.is_empty() {
         return Err(invalid());
     }
     let key_bytes = read_pem_file(key_path, true)?;
-    let mut key_reader = Cursor::new(key_bytes.as_slice());
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|_| invalid())?
-        .ok_or_else(invalid)?;
+    let key = PrivateKeyDer::from_pem_slice(key_bytes.as_slice()).map_err(|_| invalid())?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| invalid())?;
     let builder = if let Some(ca_path) = &config.tls_client_ca_file {
         let ca_bytes = read_pem_file(ca_path, false)?;
-        let mut reader = Cursor::new(ca_bytes.as_slice());
         let mut roots = RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut reader) {
+        for cert in CertificateDer::pem_slice_iter(ca_bytes.as_slice()) {
             roots
                 .add(cert.map_err(|_| invalid())?)
                 .map_err(|_| invalid())?;

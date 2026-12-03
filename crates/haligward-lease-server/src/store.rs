@@ -50,7 +50,7 @@ pub(crate) fn new_id() -> Result<String> {
 
 pub(crate) fn rows(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Data>> {
     let mut stmt = db.prepare(sql)?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let mut cursor = stmt.query(args)?;
     let mut out = Vec::new();
     while let Some(row) = cursor.next()? {

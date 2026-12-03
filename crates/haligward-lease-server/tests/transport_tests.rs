@@ -1993,8 +1993,9 @@ fn tls_files(dir: &TempDir) -> Result<(PathBuf, PathBuf), io::Error> {
 fn tls_client(
     version: &'static rustls::SupportedProtocolVersion,
 ) -> Result<Arc<rustls::ClientConfig>, Box<dyn Error + Send + Sync>> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut io::Cursor::new(TEST_TLS_PEM.as_bytes())) {
+    for cert in CertificateDer::pem_slice_iter(TEST_TLS_PEM.as_bytes()) {
         roots.add(cert?)?;
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
