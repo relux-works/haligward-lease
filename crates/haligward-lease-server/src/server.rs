@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::{OsClock, read_clock_sample};
-use crate::config::ServerConfig;
+use crate::config::{AuthProviderMode, ServerConfig};
 use crate::protocol::{Protocol, auth_provider, refusal};
 use crate::store_api::{LeaseStore, StoreError};
 use crate::{http_server, tls, unix_server};
@@ -68,7 +68,33 @@ impl<S: LeaseStore> Server<S> {
             return Err(StoreError::Startup("unsafe_state_path".to_owned()));
         }
         let config = &self.protocol.config;
-        auth_provider(config)?;
+        let mode = auth_provider(config)?;
+        if mode != AuthProviderMode::Stub
+            && (config
+                .seallink_service_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+                || config.superadmin_ttl < Duration::from_secs(1)
+                || config.session_ttl < Duration::from_secs(1)
+                || config.seallink_registry.as_deref().is_some_and(|s| {
+                    url::Url::parse(s).ok().is_none_or(|url| {
+                        !matches!(url.scheme(), "http" | "https")
+                            || url.host_str().is_none()
+                            || !url.username().is_empty()
+                            || url.password().is_some()
+                            || url.fragment().is_some()
+                    })
+                })
+                || config
+                    .seallink_bootstrap_superadmins
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .any(|s| !valid_seallink_name(s)))
+        {
+            return Err(StoreError::InvalidRequest);
+        }
         for (name, argv) in &config.callbacks {
             if name.is_empty()
                 || !valid_hook_name_or_clear(name)
@@ -92,8 +118,7 @@ impl<S: LeaseStore> Server<S> {
         if bootstrap.iter().any(|s| !validate_subject_pattern(s)) {
             return Err(StoreError::InvalidRequest);
         }
-        self.protocol.store.ensure_bootstrap_admins(&bootstrap)?;
-        let socket_path = resolve_socket_path(config)?;
+        let (state_dir, socket_path) = resolve_socket_path(config)?;
         let tcp = if let Some(addr) = &config.http_listen_addr {
             let listener = TcpListener::bind(addr)
                 .await
@@ -102,7 +127,7 @@ impl<S: LeaseStore> Server<S> {
         } else {
             None
         };
-        let bound = unix_server::bind(&socket_path)
+        let bound = unix_server::bind(&socket_path, &state_dir)
             .await
             .map_err(|e| StoreError::Startup(public_startup_code(&e).to_owned()))?;
         let http_addr = tcp
@@ -110,6 +135,10 @@ impl<S: LeaseStore> Server<S> {
             .map(TcpListener::local_addr)
             .transpose()
             .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?;
+        let store = self.protocol.store.clone();
+        tokio::task::spawn_blocking(move || store.ensure_bootstrap_admins(&bootstrap))
+            .await
+            .map_err(|_| StoreError::StorageUnavailable)??;
         self.socket_path = socket_path;
         self.ownership = Some(bound.ownership);
         self.http_addr = http_addr;
@@ -148,9 +177,14 @@ impl<S: LeaseStore> Server<S> {
         if !is_http && uid != nix::unistd::geteuid().as_raw() {
             return (refusal("protocol", "", "permissions_invalid"), true);
         }
-        let (response, malformed) = self
-            .protocol
-            .handle_authenticated_json(bytes, bearer, is_http);
+        let protocol = self.protocol.clone();
+        let bytes = bytes.to_vec();
+        let bearer = bearer.to_owned();
+        let (response, malformed) = tokio::task::spawn_blocking(move || {
+            protocol.handle_authenticated_json(&bytes, &bearer, is_http)
+        })
+        .await
+        .unwrap_or_else(|_| (refusal("protocol", "", "storage_unavailable"), true));
         (
             self.protocol.complete_wait(response, &self.cancel).await,
             malformed,
@@ -206,7 +240,7 @@ fn public_startup_code(error: &io::Error) -> &'static str {
     }
 }
 
-fn resolve_socket_path(config: &ServerConfig) -> Result<PathBuf, StoreError> {
+fn resolve_socket_path(config: &ServerConfig) -> Result<(PathBuf, PathBuf), StoreError> {
     let state = if let Some(state) = &config.state_dir {
         state.clone()
     } else if let Some(socket) = &config.socket_path {
@@ -235,14 +269,15 @@ fn resolve_socket_path(config: &ServerConfig) -> Result<PathBuf, StoreError> {
         }
     };
     let state = absolute(&state)?;
-    unix_server::ensure_private_directory(&state, nix::unistd::geteuid().as_raw())
-        .map_err(|_| StoreError::Startup("unsafe_state_path".to_owned()))?;
-    absolute(
+    let socket = absolute(
         config
             .socket_path
             .as_deref()
             .unwrap_or(&state.join("service.sock")),
-    )
+    )?;
+    unix_server::validate_paths(&socket, &state)
+        .map_err(|e| StoreError::Startup(public_startup_code(&e).to_owned()))?;
+    Ok((state, socket))
 }
 
 async fn run_scheduler<S: LeaseStore>(
@@ -302,4 +337,17 @@ pub fn webhook_signature(secret: &[u8], payload: &[u8]) -> Result<String, StoreE
         "sha256={}",
         hex::encode(mac.finalize().into_bytes())
     ))
+}
+
+fn valid_seallink_name(name: &str) -> bool {
+    // SealLink NameStr: ^[a-z0-9][a-z0-9./_-]{0,254}$.
+    !name.is_empty()
+        && name.len() <= 255
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'/' | b'_' | b'-')
+        })
 }

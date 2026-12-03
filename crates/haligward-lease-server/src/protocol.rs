@@ -10,7 +10,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{AuthProviderMode, ServerConfig};
-use crate::sso_api::{SsoCaller, SsoGlobalRole, translate_seallink_scopes};
+use crate::sso_api::{SsoCaller, SsoGlobalRole};
 use crate::store_api::{
     AcquireInput, LeaseStore, PoolPolicyInput, StoreError, StoreOutcome, TerminalEvent,
 };
@@ -65,6 +65,17 @@ fn result(op: &str, id: &str, outcome: StoreOutcome) -> WireResponse {
         WireResponse::ok(op, Some(id.to_owned()), outcome.state, outcome.data)
     } else {
         WireResponse::err(op, Some(id.to_owned()), outcome.code, outcome.data)
+    }
+}
+
+fn terminal_code(state: &str) -> &'static str {
+    match state {
+        "released" => "lease_released",
+        "expired" => "lease_expired",
+        "evicted" => "lease_evicted",
+        "cancelled" => "request_cancelled",
+        "timed_out" => "request_timed_out",
+        _ => "invalid_request",
     }
 }
 
@@ -207,26 +218,31 @@ impl<S: LeaseStore> Protocol<S> {
             return Err("unauthenticated");
         }
         let mode = auth_provider(&self.config).map_err(|_| "unauthenticated")?;
-        if mode != AuthProviderMode::Stub {
-            if let Some(runtime) = &self.config.seallink_runtime {
-                match runtime.authenticate_session(token) {
-                    Ok(caller) => {
-                        if caller.disabled || caller.global_role == SsoGlobalRole::Guest {
-                            return Err("forbidden");
-                        }
-                        return Ok(AuthenticatedCaller {
-                            identity: caller.identity.clone(),
-                            sso: Some(caller),
-                        });
-                    }
-                    Err(error) if error.status == 403 => return Err("forbidden"),
-                    Err(_) => {}
+        let use_sso = mode == AuthProviderMode::SealLink
+            || (mode == AuthProviderMode::Dual && token.starts_with("slsso_"));
+        if use_sso {
+            let runtime = self
+                .config
+                .seallink_runtime
+                .as_ref()
+                .ok_or("unauthenticated")?;
+            let caller = runtime.authenticate_session(token).map_err(|error| {
+                if error.status == 403 {
+                    "forbidden"
+                } else {
+                    "unauthenticated"
                 }
+            })?;
+            if caller.disabled || caller.global_role == SsoGlobalRole::Guest {
+                return Err("forbidden");
             }
-            // An opaque session token must never cross into the stub verifier.
-            if mode == AuthProviderMode::SealLink || token.starts_with("slsso_") {
-                return Err("unauthenticated");
-            }
+            return Ok(AuthenticatedCaller {
+                identity: caller.identity.clone(),
+                sso: Some(caller),
+            });
+        }
+        if token.starts_with("slsso_") {
+            return Err("unauthenticated");
         }
         let identity = self
             .config
@@ -264,23 +280,32 @@ impl<S: LeaseStore> Protocol<S> {
                 }),
                 SsoGlobalRole::User => {
                     // Go accepts bare project IDs in addition to canonical scope strings.
-                    let scopes = sso
-                        .scopes
-                        .iter()
-                        .map(|(scope, level)| {
-                            let scope = scope.trim();
-                            let scope = if scope == "*"
-                                || scope.starts_with("tag:")
-                                || scope.starts_with("prefix:")
-                            {
-                                scope.to_owned()
-                            } else {
-                                format!("tag:{scope}")
-                            };
-                            (scope, level.clone())
-                        })
-                        .collect();
-                    grants.extend(translate_seallink_scopes(&caller.identity.sub, &scopes));
+                    for (scope, level) in &sso.scopes {
+                        let scope = scope.trim();
+                        let scope = if scope == "*"
+                            || scope.starts_with("tag:")
+                            || scope.starts_with("prefix:")
+                        {
+                            scope.to_owned()
+                        } else {
+                            format!("tag:{scope}")
+                        };
+                        let role = match level.as_str() {
+                            "admin" | "pool_admin" => AuthRole::Admin,
+                            "write" | "consumer" => AuthRole::Consumer,
+                            "read" | "watcher" => AuthRole::Watcher,
+                            _ => continue,
+                        };
+                        if validate_scope(&scope) {
+                            grants.push(Grant {
+                                subject: caller.identity.sub.clone(),
+                                role,
+                                scope,
+                                granted_by: "seallink".to_owned(),
+                                created_at: String::new(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -292,8 +317,12 @@ impl<S: LeaseStore> Protocol<S> {
         if authorize_identity(
             &caller.identity,
             &grants,
-            false,
-            true,
+            caller
+                .sso
+                .as_ref()
+                .is_some_and(|sso| sso.disabled || sso.global_role == SsoGlobalRole::Guest),
+            !op_accepts_requester_id(op)
+                || string(data, "requester_id").is_some_and(|id| id == caller.identity.sub),
             AuthTarget {
                 action,
                 target_tag: &target.target_tag,
@@ -388,6 +417,9 @@ impl<S: LeaseStore> Protocol<S> {
         if let Some(caller) = caller {
             if op_accepts_requester_id(&op) {
                 if data.contains_key("requester_id") {
+                    if !raw(&data, "requester_id").is_some_and(valid_json_string_unicode) {
+                        return fail("invalid_requester_id");
+                    }
                     if raw(&data, "requester_id").is_some_and(valid_json_string_unicode)
                         && string(&data, "requester_id").is_some_and(|s| s != caller.identity.sub)
                     {
@@ -703,18 +735,23 @@ impl<S: LeaseStore> Protocol<S> {
                     if !status.code.is_empty() {
                         status
                     } else {
-                        let (event, queued) =
-                            self.store.event_snapshot(id).map_err(|e| e.wire_code())?;
-                        if let Some(event) = event {
-                            StoreOutcome {
-                                state: event.state,
-                                data: event.data,
-                                code: event.code,
+                        let request_state = status.state.as_str();
+                        match request_state {
+                            "queued" => StoreOutcome::ok("queued", status.data),
+                            "leased" | "granted" => StoreOutcome::ok("granted", status.data),
+                            "refused" | "released" | "expired" | "evicted" | "cancelled"
+                            | "timed_out" => {
+                                let code = status
+                                    .data
+                                    .get("request")
+                                    .and_then(|r| r.get("outcome_code"))
+                                    .and_then(Value::as_str)
+                                    .filter(|code| !code.is_empty())
+                                    .unwrap_or_else(|| terminal_code(request_state))
+                                    .to_owned();
+                                StoreOutcome::error_with_data(code, status.data)
                             }
-                        } else if queued {
-                            StoreOutcome::ok("queued", status.data)
-                        } else {
-                            StoreOutcome::error("result_unknown")
+                            _ => status,
                         }
                     }
                 }
@@ -779,7 +816,13 @@ impl<S: LeaseStore> Protocol<S> {
             if cancel.is_cancelled() {
                 return Err("daemon_unavailable");
             }
-            let (event, queued) = self.store.event_snapshot(id).map_err(|e| e.wire_code())?;
+            let store = self.store.clone();
+            let request_id = id.to_owned();
+            let (event, queued) =
+                tokio::task::spawn_blocking(move || store.event_snapshot(&request_id))
+                    .await
+                    .map_err(|_| "storage_unavailable")?
+                    .map_err(|e| e.wire_code())?;
             if let Some(event) = event {
                 return Ok(event);
             }
@@ -813,15 +856,28 @@ impl<S: LeaseStore> Protocol<S> {
         }
         let id = response.request_id.as_deref().unwrap_or("");
         match self.wait_for_terminal(id, cancel).await {
-            Ok(event) => result(
-                &response.op,
-                id,
-                StoreOutcome {
-                    state: event.state,
-                    data: event.data,
-                    code: event.code,
-                },
-            ),
+            Ok(mut event) => {
+                if event.code.is_empty() {
+                    let state = event
+                        .data
+                        .get("request")
+                        .and_then(|r| r.get("state"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if matches!(state, "released" | "expired" | "evicted") {
+                        event.code = terminal_code(state).to_owned();
+                    }
+                }
+                result(
+                    &response.op,
+                    id,
+                    StoreOutcome {
+                        state: event.state,
+                        data: event.data,
+                        code: event.code,
+                    },
+                )
+            }
             Err(code) => refusal(&response.op, id, code),
         }
     }

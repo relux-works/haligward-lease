@@ -72,6 +72,8 @@ struct MemoryStore {
     snapshot_race: AtomicBool,
     fail_grants: AtomicBool,
     fail_target: AtomicBool,
+    forbidden_thread: Mutex<Option<std::thread::ThreadId>>,
+    status_override: Mutex<Option<StoreOutcome>>,
 }
 
 impl Default for MemoryStore {
@@ -86,12 +88,22 @@ impl Default for MemoryStore {
             snapshot_race: AtomicBool::new(false),
             fail_grants: AtomicBool::new(false),
             fail_target: AtomicBool::new(false),
+            forbidden_thread: Mutex::new(None),
+            status_override: Mutex::new(None),
         }
     }
 }
 
 impl MemoryStore {
+    fn check_thread(&self) {
+        assert_ne!(
+            *lock(&self.forbidden_thread),
+            Some(std::thread::current().id()),
+            "blocking store work on Tokio worker"
+        );
+    }
     fn record(&self, op: &str) -> StoreOutcome {
+        self.check_thread();
         lock(&self.state).calls.push(op.to_owned());
         StoreOutcome::ok("ok", Map::new())
     }
@@ -135,6 +147,7 @@ impl MemoryStore {
 
 impl LeaseStore for MemoryStore {
     fn acquire(&self, input: AcquireInput) -> StoreOutcome {
+        self.check_thread();
         if input.tag == "missing" {
             return StoreOutcome::error("unknown_tag");
         }
@@ -199,6 +212,10 @@ impl LeaseStore for MemoryStore {
         self.record("lease.cancel")
     }
     fn status(&self, request_id: Option<&str>, lease_id: Option<&str>) -> StoreOutcome {
+        self.check_thread();
+        if let Some(outcome) = lock(&self.status_override).clone() {
+            return outcome;
+        }
         let mut state = lock(&self.state);
         state.calls.push("lease.status".to_owned());
         if let Some(id) = request_id {
@@ -261,6 +278,7 @@ impl LeaseStore for MemoryStore {
         self.record("rbac.list")
     }
     fn load_all_rbac_grants(&self) -> Result<Vec<Grant>, StoreError> {
+        self.check_thread();
         if self.fail_grants.load(Ordering::SeqCst) {
             return Err(StoreError::StorageUnavailable);
         }
@@ -272,6 +290,7 @@ impl LeaseStore for MemoryStore {
         request_id: &str,
         data: &RawObject,
     ) -> Result<ResolvedAuthTarget, StoreError> {
+        self.check_thread();
         if self.fail_target.load(Ordering::SeqCst) {
             return Err(StoreError::StorageUnavailable);
         }
@@ -319,6 +338,7 @@ impl LeaseStore for MemoryStore {
         Ok(target)
     }
     fn ensure_bootstrap_admins(&self, subjects: &[String]) -> Result<(), StoreError> {
+        self.check_thread();
         for subject in subjects {
             self.grant(subject, AuthRole::Admin, "*");
         }
@@ -328,6 +348,7 @@ impl LeaseStore for MemoryStore {
         &self,
         request_id: &str,
     ) -> Result<(Option<TerminalEvent>, bool), StoreError> {
+        self.check_thread();
         if self.snapshot_race.swap(false, Ordering::SeqCst) {
             self.terminal(request_id, "");
         }
@@ -346,6 +367,7 @@ impl LeaseStore for MemoryStore {
         self.changes.subscribe()
     }
     fn run_scheduler_pass(&self) -> Result<Option<i64>, StoreError> {
+        self.check_thread();
         self.passes.fetch_add(1, Ordering::SeqCst);
         Ok(*lock(&self.deadline))
     }
@@ -398,29 +420,43 @@ impl IdentityVerifier for StubVerifier {
 struct MockSso {
     calls: AtomicUsize,
     routes: Mutex<Vec<String>>,
+    forbidden_thread: Mutex<Option<std::thread::ThreadId>>,
 }
 impl MockSso {
+    fn check_thread(&self) {
+        assert_ne!(
+            *lock(&self.forbidden_thread),
+            Some(std::thread::current().id()),
+            "blocking SSO work on Tokio worker"
+        );
+    }
     fn response(&self, route: &str) -> Result<Value, SsoHttpError> {
+        self.check_thread();
         lock(&self.routes).push(route.to_owned());
         Ok(json!({"route":route}))
     }
 }
 impl ExternalSsoRuntime for MockSso {
     fn service_id(&self) -> &str {
+        self.check_thread();
         "test-service"
     }
     fn registry_url(&self) -> &str {
         "https://registry.example.invalid"
     }
     fn network(&self) -> &str {
+        self.check_thread();
         "regtest"
     }
     fn authenticate_session(&self, token: &str) -> Result<SsoCaller, SsoHttpError> {
+        self.check_thread();
         self.calls.fetch_add(1, Ordering::SeqCst);
         let role = match token {
             "slsso_admin" | "slsso_disabled" => SsoGlobalRole::Admin,
             "slsso_superadmin" => SsoGlobalRole::Superadmin,
-            "slsso_user" | "slsso_watcher" | "slsso_pool_admin" => SsoGlobalRole::User,
+            "slsso_user" | "slsso_watcher" | "slsso_pool_admin" | "slsso_collision" => {
+                SsoGlobalRole::User
+            }
             "slsso_guest" => SsoGlobalRole::Guest,
             "slsso_forbidden" => return Err(SsoHttpError::new(403, "FORBIDDEN", "disabled")),
             _ => return Err(SsoHttpError::new(401, "UNAUTHENTICATED", "invalid session")),
@@ -435,6 +471,10 @@ impl ExternalSsoRuntime for MockSso {
             }
             .to_owned(),
         );
+        if token == "slsso_collision" {
+            scopes.insert("pool".to_owned(), "write".to_owned());
+            scopes.insert("tag:pool".to_owned(), "read".to_owned());
+        }
         Ok(SsoCaller {
             identity: seallink_identity("test-subject", role),
             sub: "test-subject".to_owned(),
@@ -451,6 +491,7 @@ impl ExternalSsoRuntime for MockSso {
         self.response("challenge")
     }
     fn verify_challenge(&self, body: Value) -> Result<(Value, Option<String>), SsoHttpError> {
+        self.check_thread();
         if body.get("fail").is_some() {
             return Err(SsoHttpError::new(409, "CONFLICT", "test conflict"));
         }
@@ -660,24 +701,72 @@ async fn unix_stale_socket_and_live_instance_refusal() -> TestResult {
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
     // Even without a lock, an accepting daemon must never be unlinked.
-    assert!(unix_server::bind(&socket).await.is_err());
+    assert!(
+        unix_server::bind(
+            &socket,
+            socket
+                .parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?
+        )
+        .await
+        .is_err()
+    );
     let probe = UnixStream::connect(&socket).await?;
     drop(probe);
     drop(listener);
-    let bound = unix_server::bind(&socket).await?;
+    let bound = unix_server::bind(
+        &socket,
+        socket
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent"))?,
+    )
+    .await?;
     let _live = UnixStream::connect(&socket).await?;
-    assert!(unix_server::bind(&socket).await.is_err());
+    assert!(
+        unix_server::bind(
+            &socket,
+            socket
+                .parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?
+        )
+        .await
+        .is_err()
+    );
     drop(bound);
     assert!(!socket.exists());
-    let rebound = unix_server::bind(&socket).await?;
+    let rebound = unix_server::bind(
+        &socket,
+        socket
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent"))?,
+    )
+    .await?;
     drop(rebound);
     // A regular file and a permissive parent both fail closed.
     std::fs::write(&socket, b"do not unlink")?;
-    assert!(unix_server::bind(&socket).await.is_err());
+    assert!(
+        unix_server::bind(
+            &socket,
+            socket
+                .parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(std::fs::read(&socket)?, b"do not unlink");
     std::fs::remove_file(&socket)?;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
-    assert!(unix_server::bind(&socket).await.is_err());
+    assert!(
+        unix_server::bind(
+            &socket,
+            socket
+                .parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?
+        )
+        .await
+        .is_err()
+    );
     Ok(())
 }
 
@@ -689,9 +778,24 @@ async fn unix_rejects_symlinks_and_preserves_replaced_socket() -> TestResult {
     let target = root.join("target");
     std::fs::write(&target, b"preserved")?;
     std::os::unix::fs::symlink(&target, &socket)?;
-    assert!(unix_server::bind(&socket).await.is_err());
+    assert!(
+        unix_server::bind(
+            &socket,
+            socket
+                .parent()
+                .ok_or_else(|| io::Error::other("missing parent"))?
+        )
+        .await
+        .is_err()
+    );
     std::fs::remove_file(&socket)?;
-    let bound = unix_server::bind(&socket).await?;
+    let bound = unix_server::bind(
+        &socket,
+        socket
+            .parent()
+            .ok_or_else(|| io::Error::other("missing parent"))?,
+    )
+    .await?;
     std::fs::remove_file(&socket)?;
     std::fs::write(&socket, b"replacement")?;
     drop(bound);
@@ -828,7 +932,11 @@ async fn provider_isolation_and_sso_denials() -> TestResult {
             "mode {mode}"
         );
         let stub_calls = stub.calls.load(Ordering::SeqCst);
+        let sso_calls = sso.calls.load(Ordering::SeqCst);
         let local = rpc(&client, &base, "stub-admin", &request).await?;
+        if mode != "seallink" {
+            assert_eq!(sso.calls.load(Ordering::SeqCst), sso_calls);
+        }
         assert_eq!(
             local.status().as_u16(),
             if mode == "seallink" { 401 } else { 200 }
@@ -853,9 +961,7 @@ async fn provider_isolation_and_sso_denials() -> TestResult {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
-        if mode != "stub" {
-            assert_eq!(stub.calls.load(Ordering::SeqCst), before);
-        }
+        assert_eq!(stub.calls.load(Ordering::SeqCst), before);
         server.close().await?;
     }
     Ok(())
@@ -866,6 +972,7 @@ async fn scoped_rbac_identity_binding_and_hook_injection() -> TestResult {
     let dir = private_temp_dir()?;
     let config = ServerConfig {
         auth_provider: Some("dual".to_owned()),
+        seallink_service_id: Some("test-service".to_owned()),
         seallink_runtime: Some(Arc::new(MockSso::default())),
         ..base_config(&dir)?
     };
@@ -1311,11 +1418,13 @@ async fn all_sso_and_role_routes_and_aliases() -> TestResult {
         let body: Value = response.json().await?;
         if path.ends_with("methods") {
             assert_eq!(body["provider"], "seallink");
-            assert_eq!(body["seallink"], true);
-            assert_eq!(body["stub"], false);
+            assert_eq!(body["seallink_enabled"], true);
+            assert!(body.get("seallink").is_none());
+            assert_eq!(body["token_enabled"], false);
+            assert!(body.get("stub").is_none());
             assert_eq!(body["service_id"], "test-service");
             assert_eq!(body["network"], "regtest");
-            assert_eq!(body["registry"], "https://registry.example.invalid");
+            assert!(body.get("registry").is_none());
         }
     }
     let routes = [
@@ -1416,7 +1525,7 @@ async fn all_sso_and_role_routes_and_aliases() -> TestResult {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             response.headers()["www-authenticate"],
-            "Bearer realm=\"haligward-lease\""
+            "Bearer realm=\"seallink-sso\""
         );
     }
     for path in ["/v1/sso/status", "/v1/roles"] {
@@ -1470,7 +1579,7 @@ async fn all_sso_and_role_routes_and_aliases() -> TestResult {
     assert_eq!(
         client
             .post(format!("{base}/v1/auth/verify"))
-            .json(&json!({"fail":true}))
+            .json(&json!({"payload":{},"fail":true}))
             .send()
             .await?
             .status(),
@@ -1508,6 +1617,7 @@ async fn all_sso_and_role_routes_and_aliases() -> TestResult {
 async fn session_cookies_origin_and_sso_body_caps() -> TestResult {
     let dir = private_temp_dir()?;
     let config = ServerConfig {
+        seallink_service_id: Some("test-service".to_owned()),
         seallink_runtime: Some(Arc::new(MockSso::default())),
         ..base_config(&dir)?
     };
@@ -2123,7 +2233,7 @@ fn webhook_signature_is_go_compatible() -> TestResult {
 }
 
 #[tokio::test]
-async fn disconnected_unix_waiter_releases_subscription() -> TestResult {
+async fn disconnected_unix_waiter_releases_subscription_after_terminal() -> TestResult {
     let dir = private_temp_dir()?;
     let (store, mut server, _) = running(base_config(&dir)?).await?;
     let mut reader = BufReader::new(UnixStream::connect(server.socket_path()).await?);
@@ -2135,6 +2245,7 @@ async fn disconnected_unix_waiter_releases_subscription() -> TestResult {
     assert_eq!(line(&mut reader).await?["state"], "queued");
     store.wait_subscribed().await?;
     drop(reader);
+    store.terminal("disconnect", "request_cancelled");
     tokio::time::timeout(Duration::from_secs(3), async {
         while store.events.receiver_count() > 0 {
             tokio::task::yield_now().await;
@@ -2206,5 +2317,885 @@ fn unpaired_surrogates_preserve_field_specific_errors() -> TestResult {
             assert_eq!(response.code.as_deref(), Some(code), "{key} {http}");
         }
     }
+    Ok(())
+}
+
+// Adversarial Workstream 2B regressions: SPEC-001/002/003 -> CONF-001/002/003 -> TOOL-002.
+#[tokio::test]
+async fn stub_discovery_disables_injected_sso_runtime() -> TestResult {
+    for explicit in [false, true] {
+        let dir = private_temp_dir()?;
+        let sso = Arc::new(MockSso::default());
+        let config = ServerConfig {
+            auth_provider: explicit.then(|| "stub".to_owned()),
+            seallink_service_id: explicit.then(|| "test-service".to_owned()),
+            seallink_runtime: Some(sso.clone()),
+            ..base_config(&dir)?
+        };
+        let (_, mut server, base) = running(config).await?;
+        let client = Client::new();
+        let health: Value = client
+            .get(format!("{base}/healthz"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(health["auth"]["seallink_enabled"], false);
+        let methods: Value = client
+            .get(format!("{base}/v1/auth/methods"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(
+            methods,
+            json!({"provider":"stub", "token_enabled":true, "seallink_enabled":false})
+        );
+        for path in [
+            "/auth/challenge",
+            "/auth/verify",
+            "/auth/me",
+            "/auth/logout",
+            "/auth/unknown",
+            "/v1/sso/status",
+            "/v1/roles",
+            "/v1/roles/test",
+        ] {
+            let response = client
+                .post(format!("{base}{path}"))
+                .bearer_auth("slsso_admin")
+                .body("malformed")
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(response.json::<Value>().await?["code"], "SSO_UNAVAILABLE");
+        }
+        assert_eq!(
+            rpc(
+                &client,
+                &base,
+                "stub-admin",
+                &frame("service.status", "", json!({}))
+            )
+            .await?
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(sso.calls.load(Ordering::SeqCst), 0);
+        assert!(lock(&sso.routes).is_empty());
+        server.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rejects_paths_before_creation_or_bootstrap() -> TestResult {
+    let dir = private_temp_dir()?;
+    let root = dir.path().canonicalize()?;
+    let state_dir = root.join("state");
+    let store = Arc::new(MemoryStore::default());
+    for (socket, expected) in [
+        (root.join("x".repeat(108)), "socket_path_too_long"),
+        (root.join("alias").join("service.sock"), "unsafe_state_path"),
+    ] {
+        if expected == "unsafe_state_path" {
+            std::os::unix::fs::symlink(&root, root.join("alias"))?;
+        }
+        let mut config = base_config(&dir)?;
+        config.state_dir = Some(state_dir.clone());
+        config.socket_path = Some(socket);
+        let mut server = Server::new(store.clone(), config);
+        assert!(matches!(server.start().await, Err(StoreError::Startup(code)) if code == expected));
+        assert!(!state_dir.exists());
+        assert!(lock(&store.state).grants.is_empty());
+    }
+    std::fs::create_dir(&state_dir)?;
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755))?;
+    let mut config = base_config(&dir)?;
+    config.state_dir = Some(state_dir.clone());
+    let mut server = Server::new(store.clone(), config.clone());
+    assert!(
+        matches!(server.start().await, Err(StoreError::Startup(code)) if code == "permissions_invalid")
+    );
+    assert!(lock(&store.state).grants.is_empty());
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
+    // Both the instance lock and socket must be owned before bootstrap mutates storage.
+    let socket = root.join("custom.sock");
+    config.socket_path = Some(socket.clone());
+    let bound = unix_server::bind(&socket, &state_dir).await?;
+    assert!(state_dir.join("service.lock").exists());
+    assert!(!root.join("custom.lock").exists());
+    let mut server = Server::new(store.clone(), config.clone());
+    assert!(
+        matches!(server.start().await, Err(StoreError::Startup(code)) if code == "instance_running")
+    );
+    assert!(lock(&store.state).grants.is_empty());
+    drop(bound);
+    std::fs::write(&socket, b"occupied")?;
+    let mut server = Server::new(store.clone(), config.clone());
+    assert!(
+        matches!(server.start().await, Err(StoreError::Startup(code)) if code == "unsafe_state_path")
+    );
+    assert!(lock(&store.state).grants.is_empty());
+    assert_eq!(std::fs::read(&socket)?, b"occupied");
+    std::fs::remove_file(&socket)?;
+    let mut server = Server::new(store.clone(), config);
+    server.start().await?;
+    assert!(!lock(&store.state).grants.is_empty());
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_validates_every_sso_configuration_field() -> TestResult {
+    for mode in ["seallink", "dual"] {
+        let dir = private_temp_dir()?;
+        let valid = ServerConfig {
+            auth_provider: Some(mode.to_owned()),
+            seallink_service_id: Some("test-service".to_owned()),
+            seallink_registry: Some("https://registry.example.invalid/base".to_owned()),
+            seallink_bootstrap_superadmins: vec![
+                " id/owner, id/backup ".to_owned(),
+                "a.b/c_d-".to_owned(),
+            ],
+            ..base_config(&dir)?
+        };
+        let mut bad = Vec::new();
+        let mut c = valid.clone();
+        c.seallink_service_id = None;
+        bad.push(c);
+        let mut c = valid.clone();
+        c.seallink_service_id = Some(" ".to_owned());
+        bad.push(c);
+        let mut c = valid.clone();
+        c.superadmin_ttl = Duration::from_millis(999);
+        bad.push(c);
+        let mut c = valid.clone();
+        c.session_ttl = Duration::ZERO;
+        bad.push(c);
+        for url in [
+            "ftp://registry.example.invalid",
+            "https://",
+            "nonsense",
+            "https://user:pass@registry.example.invalid",
+        ] {
+            let mut c = valid.clone();
+            c.seallink_registry = Some(url.to_owned());
+            bad.push(c);
+        }
+        for name in [
+            "id/UPPER",
+            "id/name with space",
+            "-bad",
+            "id/\nname",
+            &"a".repeat(256),
+        ] {
+            let mut c = valid.clone();
+            c.seallink_bootstrap_superadmins = vec![name.to_owned()];
+            bad.push(c);
+        }
+        for config in bad {
+            let store = Arc::new(MemoryStore::default());
+            let mut server = Server::new(store.clone(), config);
+            assert!(matches!(
+                server.start().await,
+                Err(StoreError::InvalidRequest)
+            ));
+            assert!(lock(&store.state).grants.is_empty());
+        }
+        let (_, mut server, _) = running(valid.clone()).await?;
+        server.close().await?;
+        // Stub ignores SSO-specific configuration.
+        let mut stub = valid;
+        stub.auth_provider = Some("stub".to_owned());
+        stub.session_ttl = Duration::ZERO;
+        stub.seallink_registry = Some("bad".to_owned());
+        let (_, mut server, _) = running(stub).await?;
+        server.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unix_distinguishes_socket_and_lock_modes_from_types() -> TestResult {
+    let dir = private_temp_dir()?;
+    let root = dir.path().canonicalize()?;
+    let socket = root.join("custom.sock");
+    let listener = UnixListener::bind(&socket)?;
+    drop(listener);
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
+    assert_eq!(
+        unix_server::bind(&socket, &root)
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("permissions_invalid")
+    );
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let before = std::fs::symlink_metadata(&socket)?;
+    std::fs::set_permissions(
+        root.join("service.lock"),
+        std::fs::Permissions::from_mode(0o644),
+    )?;
+    assert_eq!(
+        unix_server::bind(&socket, &root)
+            .await
+            .err()
+            .map(|e| e.to_string())
+            .as_deref(),
+        Some("permissions_invalid")
+    );
+    assert_eq!(std::fs::symlink_metadata(&socket)?.ino(), before.ino());
+    std::fs::set_permissions(
+        root.join("service.lock"),
+        std::fs::Permissions::from_mode(0o600),
+    )?;
+    let bound = unix_server::bind(&socket, &root).await?;
+    assert_eq!(std::fs::metadata(&socket)?.mode() & 0o777, 0o600);
+    assert!(
+        !std::fs::read_dir(&root)?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".stale-"))
+    );
+    drop(bound);
+    assert!(!socket.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cookie_csrf_rejects_ambiguous_headers_and_accepts_h2_authority() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{HeaderValue, Request},
+    };
+    use tower::ServiceExt;
+    let config = ServerConfig {
+        seallink_service_id: Some("test-service".to_owned()),
+        seallink_runtime: Some(Arc::new(MockSso::default())),
+        ..ServerConfig::default()
+    };
+    let router = haligward_lease_server::http_server::router(
+        Arc::new(Protocol::new(Arc::new(MemoryStore::default()), config)),
+        CancellationToken::new(),
+    );
+    for (method, uri, headers, expected) in [
+        ("POST", "http://example.test/auth/logout", vec![], 403),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![("sec-fetch-site", "none")],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![("sec-fetch-site", "same-origin")],
+            200,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![("origin", "http://example.test")],
+            200,
+        ),
+        ("GET", "http://example.test/auth/me", vec![], 200),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![
+                ("origin", "http://example.test"),
+                ("origin", "http://evil.test"),
+            ],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![
+                ("origin", "http://evil.test"),
+                ("origin", "http://example.test"),
+            ],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![
+                ("origin", "http://example.test"),
+                ("host", "example.test/path"),
+            ],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![
+                ("origin", "http://example.test"),
+                ("host", "user@example.test"),
+            ],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![
+                ("origin", "http://example.test"),
+                ("host", "example.test?query"),
+            ],
+            403,
+        ),
+        (
+            "POST",
+            "http://example.test/auth/logout",
+            vec![("origin", "http://example.test/path")],
+            403,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .version(axum::http::Version::HTTP_2)
+            .header("cookie", format!("{SESSION_COOKIE}=slsso_admin"))
+            .body(Body::empty())?;
+        for (key, value) in headers {
+            request.headers_mut().append(
+                axum::http::HeaderName::from_bytes(key.as_bytes())?,
+                HeaderValue::from_str(value)?,
+            );
+        }
+        assert_eq!(
+            router.clone().oneshot(request).await?.status().as_u16(),
+            expected,
+            "{method} {uri}"
+        );
+    }
+    for key in ["origin", "sec-fetch-site"] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("http://example.test/auth/logout")
+            .header("cookie", format!("{SESSION_COOKIE}=slsso_admin"))
+            .header("origin", "http://example.test")
+            .body(Body::empty())?;
+        request.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(key.as_bytes())?,
+            HeaderValue::from_bytes(b"\xff")?,
+        );
+        assert_eq!(
+            router.clone().oneshot(request).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn verify_strict_json_at_both_body_sizes() -> TestResult {
+    let dir = private_temp_dir()?;
+    let config = ServerConfig {
+        seallink_service_id: Some("test-service".to_owned()),
+        seallink_runtime: Some(Arc::new(MockSso::default())),
+        ..base_config(&dir)?
+    };
+    let (_, mut server, base) = running(config).await?;
+    let client = Client::new();
+    for body in [
+        r#"{"challenge":{},"challenge":{}}"#,
+        r#"{"challenge":{"a":1,"\u0061":2}}"#,
+        r#"{"payload":[{"a":1,"a":2}]}"#,
+        "{} {}",
+        "[]",
+        r#"{"challenge":{},"unknown":1}"#,
+        r#"{"challenge":{},"set_cookie":"true"}"#,
+        r#"{"payload":{},"set_cookie":null}"#,
+    ] {
+        for padding in [0, MAX_FRAME_BYTES] {
+            let response = client
+                .post(format!("{base}/auth/verify"))
+                .body(format!("{}{}", " ".repeat(padding), body))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(response.json::<Value>().await?["code"], "INVALID_REQUEST");
+        }
+    }
+    for body in [
+        json!({"challenge":"x".repeat(MAX_FRAME_BYTES+1),"auth_proof":{},"invite_token":"test","set_cookie":false}),
+        json!({"payload":{},"signature":"test","set_cookie":true}),
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/verify"))
+                .json(&body)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_preserves_requester_unicode_validation() -> TestResult {
+    let dir = private_temp_dir()?;
+    let (_, mut server, base) = running(base_config(&dir)?).await?;
+    let client = Client::new();
+    for requester in [r#""\ud800""#, r#""\udfff""#] {
+        let response = client.post(format!("{base}/v1/leases/acquire")).bearer_auth("stub-admin").body(format!(r#"{{"tag":"pool","duration_ns":1,"wait_mode":"no_wait","requester_id":{requester}}}"#)).send().await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.json::<Value>().await?["code"],
+            "invalid_requester_id"
+        );
+    }
+    let response = client
+        .post(format!("{base}/v1/leases/acquire"))
+        .bearer_auth("stub-admin")
+        .body(r#"{"tag":"pool","duration_ns":1,"wait_mode":"no_wait","requester_id":"\u0061dmin"}"#)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wait_uses_durable_terminal_status_and_outcome() -> TestResult {
+    let store = Arc::new(MemoryStore::default());
+    let protocol = Protocol::new(store.clone(), ServerConfig::default());
+    for state in [
+        "queued",
+        "leased",
+        "refused",
+        "released",
+        "expired",
+        "evicted",
+        "cancelled",
+        "timed_out",
+    ] {
+        let code = match state {
+            "queued" | "leased" => "",
+            "refused" => "pool_disabled",
+            "released" => "lease_released",
+            "expired" => "lease_expired",
+            "evicted" => "lease_evicted",
+            "cancelled" => "request_cancelled",
+            _ => "request_timed_out",
+        };
+        *lock(&store.status_override) = Some(StoreOutcome::ok(
+            state,
+            object(json!({"request":{"state":state,"outcome_code":code},"marker":"durable"})),
+        ));
+        let response = protocol.dispatch("lease.wait", "durable", &RawObject::new());
+        assert_eq!(response.code.as_deref().unwrap_or(""), code, "{state}");
+        assert_eq!(response.data["marker"], "durable");
+        if state == "leased" {
+            assert_eq!(response.state, "granted");
+        }
+        if state == "queued" {
+            assert_eq!(response.state, "queued");
+        }
+    }
+    // status.state is authoritative even if a serialized request snapshot is inconsistent.
+    *lock(&store.status_override) = Some(StoreOutcome::ok(
+        "expired",
+        object(json!({"request":{"state":"queued","outcome_code":"lease_expired"}})),
+    ));
+    assert_eq!(
+        protocol
+            .dispatch("lease.wait", "durable", &RawObject::new())
+            .code
+            .as_deref(),
+        Some("lease_expired")
+    );
+    *lock(&store.status_override) = None;
+    assert_eq!(
+        protocol
+            .dispatch("lease.wait", "missing", &RawObject::new())
+            .code
+            .as_deref(),
+        Some("unknown_request")
+    );
+    for state in ["released", "expired", "evicted", "leased"] {
+        lock(&store.state).terminal.insert(
+            "terminal".to_owned(),
+            TerminalEvent {
+                request_id: "terminal".to_owned(),
+                state: "granted".to_owned(),
+                code: String::new(),
+                data: object(json!({"request":{"state":state}})),
+            },
+        );
+        let response = protocol
+            .complete_wait(
+                WireResponse::ok(
+                    "lease.wait",
+                    Some("terminal".to_owned()),
+                    "queued",
+                    Map::new(),
+                ),
+                &CancellationToken::new(),
+            )
+            .await;
+        let expected = match state {
+            "released" => "lease_released",
+            "expired" => "lease_expired",
+            "evicted" => "lease_evicted",
+            _ => "",
+        };
+        assert_eq!(response.code.as_deref().unwrap_or(""), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_external_scopes_preserve_stronger_grants() -> TestResult {
+    let dir = private_temp_dir()?;
+    let config = ServerConfig {
+        auth_provider: Some("dual".to_owned()),
+        seallink_service_id: Some("test-service".to_owned()),
+        seallink_runtime: Some(Arc::new(MockSso::default())),
+        ..base_config(&dir)?
+    };
+    let (_, mut server, base) = running(config).await?;
+    let client = Client::new();
+    for (tag, expected) in [("pool", StatusCode::OK), ("other", StatusCode::FORBIDDEN)] {
+        assert_eq!(
+            rpc(
+                &client,
+                &base,
+                "slsso_collision",
+                &frame("lease.acquire", tag, acquire(tag))
+            )
+            .await?
+            .status(),
+            expected
+        );
+    }
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_sessions_can_logout_but_cannot_access_session() -> TestResult {
+    let dir = private_temp_dir()?;
+    let config = ServerConfig {
+        seallink_service_id: Some("test-service".to_owned()),
+        seallink_runtime: Some(Arc::new(MockSso::default())),
+        ..base_config(&dir)?
+    };
+    let (_, mut server, base) = running(config).await?;
+    let client = Client::new();
+    let response = client
+        .get(format!("{base}/auth/me"))
+        .bearer_auth("invalid")
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers()["www-authenticate"],
+        "Bearer realm=\"seallink-sso\""
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/auth/me"))
+            .bearer_auth("slsso_disabled")
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (method, path) in [
+        (Method::POST, "/auth/logout"),
+        (Method::DELETE, "/v1/auth/session"),
+    ] {
+        let response = client
+            .request(method, format!("{base}{path}"))
+            .bearer_auth("slsso_disabled")
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["set-cookie"]
+                .to_str()?
+                .contains("Max-Age=0")
+        );
+    }
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unix_half_close_preserves_acquire_and_wait_events() -> TestResult {
+    let dir = private_temp_dir()?;
+    let (store, mut server, _) = running(base_config(&dir)?).await?;
+    for op in ["lease.acquire", "lease.wait"] {
+        let id = if op == "lease.acquire" {
+            "half-acquire"
+        } else {
+            "half-wait"
+        };
+        let mut data = acquire("busy");
+        data["requester_id"] = json!("caller");
+        if op == "lease.wait" {
+            let protocol = Protocol::new(store.clone(), ServerConfig::default());
+            protocol.handle_authenticated_json(
+                &serde_json::to_vec(&frame("lease.acquire", id, data.clone()))?,
+                "",
+                false,
+            );
+            data = json!({});
+        }
+        let mut reader = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+        let mut bytes = serde_json::to_vec(&frame(op, id, data))?;
+        bytes.push(b'\n');
+        reader.get_mut().write_all(&bytes).await?;
+        reader.get_mut().shutdown().await?;
+        assert_eq!(line(&mut reader).await?["state"], "queued");
+        store.wait_subscribed().await?;
+        // Ensure the clean EOF is observable before the event arrives.
+        tokio::task::yield_now().await;
+        store.terminal(id, "");
+        assert_eq!(line(&mut reader).await?["name"], "lease.granted");
+        let mut end = String::new();
+        assert_eq!(reader.read_line(&mut end).await?, 0);
+    }
+    server.close().await?;
+    Ok(())
+}
+
+#[test]
+fn transient_accept_errors_are_retryable_and_permanent_errors_are_not() {
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::Interrupted,
+    ] {
+        assert!(unix_server::transient_accept_error(&io::Error::from(kind)));
+    }
+    for errno in [nix::libc::EMFILE, nix::libc::ENFILE] {
+        assert!(unix_server::transient_accept_error(
+            &io::Error::from_raw_os_error(errno)
+        ));
+    }
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidInput] {
+        assert!(!unix_server::transient_accept_error(&io::Error::from(kind)));
+    }
+}
+
+#[tokio::test]
+async fn all_transport_store_and_sso_work_runs_off_tokio_worker() -> TestResult {
+    let dir = private_temp_dir()?;
+    let store = Arc::new(MemoryStore::default());
+    let sso = Arc::new(MockSso::default());
+    *lock(&store.forbidden_thread) = Some(std::thread::current().id());
+    *lock(&sso.forbidden_thread) = Some(std::thread::current().id());
+    let config = ServerConfig {
+        auth_provider: Some("dual".to_owned()),
+        seallink_service_id: Some("test-service".to_owned()),
+        seallink_runtime: Some(sso),
+        ..base_config(&dir)?
+    };
+    let mut server = Server::new(store.clone(), config);
+    server.start().await?;
+    let base = format!(
+        "http://{}",
+        server
+            .http_addr()
+            .ok_or_else(|| io::Error::other("no HTTP"))?
+    );
+    let client = Client::new();
+    assert_eq!(
+        rpc(
+            &client,
+            &base,
+            "stub-admin",
+            &frame("service.status", "", json!({}))
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        rpc(
+            &client,
+            &base,
+            "slsso_admin",
+            &frame("service.status", "", json!({}))
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    for path in [
+        "/healthz",
+        "/v1/auth/methods",
+        "/auth/me",
+        "/v1/sso/status",
+        "/v1/roles",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{base}{path}"))
+                .bearer_auth("slsso_admin")
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    for path in ["/auth/challenge", "/auth/verify", "/auth/logout"] {
+        assert_eq!(
+            client
+                .post(format!("{base}{path}"))
+                .bearer_auth("slsso_admin")
+                .json(&json!({}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let request = serde_json::to_vec(&frame("service.status", "", json!({})))?;
+    assert_eq!(
+        server
+            .handle_bytes_with_auth(
+                &request,
+                nix::unistd::geteuid().as_raw(),
+                "stub-admin",
+                true
+            )
+            .await
+            .0
+            .state,
+        "ok"
+    );
+    let mut reader = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+    let mut data = acquire("busy");
+    data["requester_id"] = json!("caller");
+    let mut bytes = serde_json::to_vec(&frame("lease.acquire", "offloaded", data))?;
+    bytes.push(b'\n');
+    reader.get_mut().write_all(&bytes).await?;
+    assert_eq!(line(&mut reader).await?["state"], "queued");
+    store.wait_subscribed().await?;
+    store.terminal("offloaded", "");
+    assert_eq!(line(&mut reader).await?["name"], "lease.granted");
+    // Exercise the HTTP wait snapshot and completion boundary as well.
+    let request = frame("lease.acquire", "http-offloaded", acquire("busy"));
+    let base_clone = base.clone();
+    let client_clone = client.clone();
+    let worker =
+        tokio::spawn(async move { rpc(&client_clone, &base_clone, "stub-admin", &request).await });
+    store.wait_subscribed().await?;
+    store.terminal("http-offloaded", "");
+    assert_eq!(worker.await??.status(), StatusCode::OK);
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_http_bodies_time_out_without_blocking_other_clients() -> TestResult {
+    let dir = private_temp_dir()?;
+    let config = ServerConfig {
+        auth_provider: Some("dual".to_owned()),
+        seallink_service_id: Some("test-service".to_owned()),
+        seallink_runtime: Some(Arc::new(MockSso::default())),
+        ..base_config(&dir)?
+    };
+    let (_, mut server, base) = running(config).await?;
+    let addr = server
+        .http_addr()
+        .ok_or_else(|| io::Error::other("no HTTP"))?;
+    let mut clients = Vec::new();
+    for path in ["/v1/rpc", "/auth/verify"] {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer stub-admin\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{").as_bytes()).await?;
+        clients.push(stream);
+    }
+    assert_eq!(
+        Client::new()
+            .get(format!("{base}/healthz"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    for mut stream in clients {
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(8), stream.read_to_string(&mut response))
+            .await??;
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_connections_are_bounded_and_released_on_both_listeners() -> TestResult {
+    let dir = private_temp_dir()?;
+    let (_, mut server, _) = running(base_config(&dir)?).await?;
+    let mut unix_clients = Vec::new();
+    for _ in 0..unix_server::MAX_CONNECTIONS {
+        let mut reader = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+        reader
+            .get_mut()
+            .write_all(
+                b"{\"version\":1,\"type\":\"request\",\"op\":\"service.status\",\"data\":{}}\n",
+            )
+            .await?;
+        assert_eq!(line(&mut reader).await?["state"], "ok");
+        unix_clients.push(reader);
+    }
+    let mut excess = UnixStream::connect(server.socket_path()).await?;
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), excess.read(&mut byte)).await??,
+        0
+    );
+    drop(unix_clients);
+    let addr = server
+        .http_addr()
+        .ok_or_else(|| io::Error::other("no HTTP"))?;
+    let mut http_clients = Vec::new();
+    for _ in 0..unix_server::MAX_CONNECTIONS {
+        let mut reader = BufReader::new(TcpStream::connect(addr).await?);
+        reader
+            .get_mut()
+            .write_all(format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await?;
+        let mut size = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).await?;
+            if header == "\r\n" {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse::<usize>()?;
+            }
+        }
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).await?;
+        assert_eq!(serde_json::from_slice::<Value>(&body)?["status"], "ok");
+        http_clients.push(reader);
+    }
+    let mut excess = TcpStream::connect(addr).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), excess.read(&mut byte)).await??,
+        0
+    );
+    drop(http_clients);
+    server.close().await?;
     Ok(())
 }

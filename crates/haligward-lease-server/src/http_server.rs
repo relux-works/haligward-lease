@@ -13,8 +13,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use haligward_lease_wire::{
-    MAX_FRAME_BYTES, MAX_SSO_VERIFY_BODY, WireResponse, http_status_for_code, is_key_operation,
-    validate_strict_json_object,
+    AuthMethodsResponse, MAX_FRAME_BYTES, MAX_SSO_VERIFY_BODY, WireResponse, http_status_for_code,
+    is_key_operation, validate_strict_json_object,
 };
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -82,10 +82,17 @@ pub fn wire_response(body: WireResponse) -> Response {
 }
 
 fn sso_error(error: SsoHttpError) -> Response {
-    json_response(
+    let mut response = json_response(
         error.status,
         json!({"code":error.code,"error":error.error,"message":error.error}),
-    )
+    );
+    if error.status == 401 {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"seallink-sso\""),
+        );
+    }
+    response
 }
 fn sso_failure(status: u16, code: &str, message: &str) -> Response {
     sso_error(SsoHttpError::new(status, code, message))
@@ -95,24 +102,47 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn same_origin(headers: &HeaderMap, tls: bool) -> bool {
-    if let Some(site) = header_str(headers, "sec-fetch-site")
-        && site != "same-origin"
-        && site != "none"
-    {
+fn unique_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .map(|v| v.to_str().map_err(|_| ()))
+        .transpose()?;
+    if values.next().is_some() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+fn same_origin(parts: &axum::http::request::Parts, tls: bool) -> bool {
+    let headers = &parts.headers;
+    let (Ok(origin), Ok(site), Ok(host)) = (
+        unique_header(headers, "origin"),
+        unique_header(headers, "sec-fetch-site"),
+        unique_header(headers, "host"),
+    ) else {
+        return false;
+    };
+    if site.is_some_and(|site| site != "same-origin" && site != "none") {
         return false;
     }
-    let Some(origin) = header_str(headers, "origin") else {
-        return true;
-    };
-    let Some(host) = header_str(headers, "host") else {
+    let Some(host) = host.or_else(|| parts.uri.authority().map(|a| a.as_str())) else {
         return false;
     };
+    if host.is_empty() || host.contains(['@', '/', '?', '#', '\\']) {
+        return false;
+    }
+    if host.parse::<axum::http::uri::Authority>().is_err() {
+        return false;
+    }
     let scheme = if tls { "https" } else { "http" };
-    let Ok(actual) = url::Url::parse(origin) else {
+    let Ok(expected) = url::Url::parse(&format!("{scheme}://{host}")) else {
         return false;
     };
-    let Ok(expected) = url::Url::parse(&format!("{scheme}://{host}")) else {
+    let Some(origin) = origin else {
+        return matches!(parts.method, Method::GET | Method::HEAD) || site == Some("same-origin");
+    };
+    let Ok(actual) = url::Url::parse(origin) else {
         return false;
     };
     actual.origin() == expected.origin()
@@ -123,7 +153,8 @@ fn same_origin(headers: &HeaderMap, tls: bool) -> bool {
         && actual.password().is_none()
 }
 
-fn session_token(headers: &HeaderMap, tls: bool) -> Result<String, SsoHttpError> {
+fn session_token(parts: &axum::http::request::Parts, tls: bool) -> Result<String, SsoHttpError> {
+    let headers = &parts.headers;
     if let Some(header) = headers.get(header::AUTHORIZATION) {
         return header
             .to_str()
@@ -145,7 +176,7 @@ fn session_token(headers: &HeaderMap, tls: bool) -> Result<String, SsoHttpError>
                     && key == SESSION_COOKIE
                     && !value.is_empty()
                 {
-                    if !same_origin(headers, tls) {
+                    if !same_origin(parts, tls) {
                         return Err(SsoHttpError::new(
                             403,
                             "ORIGIN_FORBIDDEN",
@@ -206,17 +237,20 @@ fn canonical_auth_path(path: &str) -> &str {
 }
 
 async fn read_sso_body(body: Body, limit: usize, allow_empty: bool) -> Result<Value, SsoHttpError> {
-    let bytes = to_bytes(body, limit).await.map_err(|_| {
-        SsoHttpError::new(
-            400,
-            "INVALID_REQUEST",
-            "request body unreadable or too large",
-        )
-    })?;
+    let bytes = tokio::time::timeout(Duration::from_secs(5), to_bytes(body, limit))
+        .await
+        .map_err(|_| SsoHttpError::new(400, "INVALID_REQUEST", "request body timed out"))?
+        .map_err(|_| {
+            SsoHttpError::new(
+                400,
+                "INVALID_REQUEST",
+                "request body unreadable or too large",
+            )
+        })?;
     if allow_empty && bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
     }
-    if limit == MAX_FRAME_BYTES && validate_strict_json_object(&bytes).is_err() {
+    if strict_sso_object(&bytes).is_err() {
         return Err(SsoHttpError::new(
             400,
             "INVALID_REQUEST",
@@ -241,7 +275,314 @@ async fn handle<S: LeaseStore>(
         Ok(provider) => provider,
         Err(_) => return wire_response(refusal("protocol", "", "daemon_unavailable")),
     };
-    let runtime = config.seallink_runtime.as_deref();
+    if matches!(path, "/healthz" | "/v1/health")
+        || path.starts_with("/auth/")
+        || path.starts_with("/v1/auth/")
+        || path.starts_with("/v1/sso/")
+        || path == "/v1/roles"
+        || path.starts_with("/v1/roles/")
+    {
+        // Disable every SSO endpoint even when an unused runtime was injected in stub mode.
+        let unavailable = provider == AuthProviderMode::Stub || config.seallink_runtime.is_none();
+        let discovery = parts.method == Method::GET
+            && matches!(path, "/healthz" | "/v1/health" | "/v1/auth/methods");
+        if unavailable && !discovery {
+            return sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable");
+        }
+        let needs_body = parts.method == Method::POST && !matches!(path, "/v1/auth/logout");
+        let body = if needs_body {
+            match read_sso_body(
+                body,
+                if path == "/v1/auth/verify" {
+                    MAX_SSO_VERIFY_BODY
+                } else {
+                    MAX_FRAME_BYTES
+                },
+                path == "/v1/auth/challenge",
+            )
+            .await
+            {
+                Ok(body) => body,
+                Err(e) => return sso_error(e),
+            }
+        } else {
+            json!({})
+        };
+        let config = config.clone();
+        return tokio::task::spawn_blocking(move || handle_sso(config, parts, body, provider))
+            .await
+            .unwrap_or_else(|_| sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable"));
+    }
+    // The RPC boundary accepts Bearer credentials only, even with a session cookie.
+    let token = match header_str(&parts.headers, "authorization")
+        .and_then(|header| parse_bearer_token(header).ok())
+    {
+        Some(token) => token,
+        None => return wire_response(refusal("protocol", "", "unauthenticated")),
+    };
+    let token = token.to_owned();
+    let worker_protocol = protocol.clone();
+    let worker_token = token.clone();
+    if let Err(code) =
+        tokio::task::spawn_blocking(move || worker_protocol.authenticate(&worker_token))
+            .await
+            .unwrap_or(Err("daemon_unavailable"))
+    {
+        return wire_response(refusal("protocol", "", code));
+    }
+    let bytes =
+        match tokio::time::timeout(Duration::from_secs(5), to_bytes(body, MAX_FRAME_BYTES)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => return wire_response(refusal("protocol", "", "frame_too_large")),
+            Err(_) => return wire_response(refusal("protocol", "", "invalid_request")),
+        };
+    let encoded;
+    let bytes = if path == "/v1/rpc" && parts.method == Method::POST {
+        bytes.as_ref()
+    } else {
+        let request = match rest_request(&parts.method, &parts.uri, &bytes) {
+            Ok(request) => request,
+            Err(code) => return wire_response(refusal("protocol", "", code)),
+        };
+        encoded = request;
+        &encoded
+    };
+    let bytes = bytes.to_vec();
+    let worker_protocol = protocol.clone();
+    let (response, _) = tokio::task::spawn_blocking(move || {
+        worker_protocol.handle_authenticated_json(&bytes, &token, true)
+    })
+    .await
+    .unwrap_or_else(|_| (refusal("protocol", "", "storage_unavailable"), false));
+    wire_response(protocol.complete_wait(response, &state.cancel).await)
+}
+
+fn rest_request(
+    method: &Method,
+    uri: &axum::http::Uri,
+    bytes: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
+    let query: std::collections::BTreeMap<String, String> =
+        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect();
+    let mut data = crate::protocol::RawObject::new();
+    let mut id = String::new();
+    let mut read_body = |empty: bool| -> Result<(), &'static str> {
+        if empty && bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
+        }
+        validate_strict_json_object(bytes).map_err(|_| "invalid_json")?;
+        data = serde_json::from_slice(bytes).map_err(|_| "invalid_json")?;
+        Ok(())
+    };
+    let op = match parts.as_slice() {
+        ["v1", "status"] if method == Method::GET => "service.status".to_owned(),
+        ["v1", "queues"] if method == Method::GET => {
+            match (query.get("tag"), query.get("class")) {
+                (Some(tag), None) => {
+                    data.insert("tag".to_owned(), raw_json(json!(tag))?);
+                }
+                (None, Some(class)) => {
+                    data.insert("class".to_owned(), raw_json(json!(class))?);
+                }
+                _ => return Err("invalid_request"),
+            }
+            "queue.status".to_owned()
+        }
+        ["v1", kind @ ("audit" | "evictions")] if method == Method::GET => {
+            let limit = query
+                .get("limit")
+                .map(|s| s.parse::<i64>())
+                .transpose()
+                .map_err(|_| "invalid_request")?
+                .unwrap_or(20);
+            data.insert(("limit").to_owned(), raw_json(json!(limit))?);
+            if *kind == "audit" {
+                if let Some(before) = query.get("before_sequence") {
+                    data.insert(
+                        ("before_sequence").to_owned(),
+                        raw_json(json!(before.parse::<i64>().map_err(|_| "invalid_request")?))?,
+                    );
+                }
+                "audit.list".to_owned()
+            } else {
+                if let Some(lease) = query.get("lease_id") {
+                    data.insert(("lease_id").to_owned(), raw_json(json!(lease))?);
+                }
+                "eviction.list".to_owned()
+            }
+        }
+        ["v1", "resources"] if method == Method::POST => {
+            read_body(false)?;
+            "resource.add".to_owned()
+        }
+        ["v1", "rbac", "grants"] => {
+            if method == Method::GET {
+                for key in ["subject", "scope"] {
+                    if let Some(value) = query.get(key) {
+                        data.insert((key).to_owned(), raw_json(json!(value))?);
+                    }
+                }
+                "rbac.list".to_owned()
+            } else if method == Method::POST {
+                read_body(false)?;
+                "rbac.grant".to_owned()
+            } else if method == Method::DELETE {
+                read_body(true)?;
+                for key in ["subject", "role", "scope"] {
+                    if let Some(value) = query.get(key) {
+                        data.insert((key).to_owned(), raw_json(json!(value))?);
+                    }
+                }
+                "rbac.revoke".to_owned()
+            } else {
+                return Err("invalid_request");
+            }
+        }
+        ["v1", "leases", "acquire"] if method == Method::POST => {
+            read_body(false)?;
+            id = match data.remove("request_id") {
+                Some(raw) => serde_json::from_str(raw.get()).map_err(|_| "invalid_request")?,
+                None => query
+                    .get("request_id")
+                    .cloned()
+                    .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>())),
+            };
+            "lease.acquire".to_owned()
+        }
+        ["v1", "leases", lease]
+            if method == Method::GET && haligward_lease_wire::valid_lease_id(lease) =>
+        {
+            data.insert(("lease_id").to_owned(), raw_json(json!(lease))?);
+            "lease.status".to_owned()
+        }
+        ["v1", "requests", request]
+            if method == Method::GET && haligward_lease_wire::valid_request_id(request) =>
+        {
+            data.insert(("request_id").to_owned(), raw_json(json!(request))?);
+            "lease.status".to_owned()
+        }
+        ["v1", "requests", request, action @ ("wait" | "cancel")]
+            if method == Method::POST && haligward_lease_wire::valid_request_id(request) =>
+        {
+            id = (*request).to_owned();
+            format!("lease.{action}")
+        }
+        [
+            "v1",
+            "leases",
+            lease,
+            action @ ("renew" | "release" | "evict"),
+        ] if method == Method::POST && haligward_lease_wire::valid_lease_id(lease) => {
+            if *action != "release" {
+                read_body(*action == "evict")?;
+            }
+            data.insert(("lease_id").to_owned(), raw_json(json!(lease))?);
+            format!("lease.{action}")
+        }
+        [
+            "v1",
+            "resources",
+            resource,
+            action @ ("enable" | "disable" | "recover"),
+        ] if method == Method::POST && haligward_lease_wire::valid_tag_or_resource_id(resource) => {
+            read_body(*action != "recover")?;
+            data.insert(("resource_id").to_owned(), raw_json(json!(resource))?);
+            format!("resource.{action}")
+        }
+        ["v1", "pools", tag, "policy"]
+            if method == Method::POST && haligward_lease_wire::valid_tag_or_resource_id(tag) =>
+        {
+            read_body(false)?;
+            data.insert(("tag").to_owned(), raw_json(json!(tag))?);
+            "pool.configure".to_owned()
+        }
+        _ => return Err("invalid_request"),
+    };
+    let mut request = crate::protocol::RawObject::new();
+    request.insert("version".to_owned(), raw_json(json!(1))?);
+    request.insert("type".to_owned(), raw_json(json!("request"))?);
+    request.insert("op".to_owned(), raw_json(json!(op))?);
+    request.insert(
+        "data".to_owned(),
+        serde_json::value::RawValue::from_string(
+            serde_json::to_string(&data).map_err(|_| "invalid_request")?,
+        )
+        .map_err(|_| "invalid_request")?,
+    );
+    if is_key_operation(&op) {
+        request.insert("request_id".to_owned(), raw_json(json!(id))?);
+    }
+    serde_json::to_vec(&request).map_err(|_| "invalid_request")
+}
+
+/// Serve cleartext or TLS connections through the same Axum router.
+pub async fn serve(
+    listener: TcpListener,
+    router: Router,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    let mut workers = JoinSet::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        crate::unix_server::MAX_CONNECTIONS,
+    ));
+    let result = loop {
+        while workers.try_join_next().is_some() {}
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
+                    let router = router.clone(); let tls = tls.clone(); let shutdown = cancel.child_token();
+                    workers.spawn(async move {
+                        let _permit = permit;
+                        let io: Box<dyn AsyncStream> = if let Some(tls) = tls {
+                            let accept = tokio_rustls::TlsAcceptor::from(tls);
+                            let stream = tokio::select! { biased; _ = shutdown.cancelled() => return, result = tokio::time::timeout(Duration::from_secs(5), accept.accept(stream)) => match result { Ok(Ok(stream)) => stream, _ => return } };
+                            Box::new(stream)
+                        } else { Box::new(stream) };
+                        let mut builder = Builder::new(TokioExecutor::new());
+                        builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5));
+                        let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(router));
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            _ = &mut connection => {},
+                            _ = shutdown.cancelled() => {
+                                connection.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
+                            }
+                        }
+                    });
+                }
+                Err(e) if crate::unix_server::transient_accept_error(&e) => {
+                    tokio::select! { _ = cancel.cancelled() => break Ok(()), _ = tokio::time::sleep(Duration::from_millis(25)) => {} }
+                },
+                Err(e) => break Err(e),
+            },
+            Some(_) = workers.join_next(), if !workers.is_empty() => {},
+        }
+    };
+    cancel.cancel();
+    while workers.join_next().await.is_some() {}
+    result
+}
+trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+fn handle_sso(
+    config: Arc<crate::config::ServerConfig>,
+    parts: axum::http::request::Parts,
+    body: Value,
+    provider: AuthProviderMode,
+) -> Response {
+    let path = canonical_auth_path(parts.uri.path());
+    let runtime = (provider != AuthProviderMode::Stub)
+        .then_some(config.seallink_runtime.as_deref())
+        .flatten();
     if parts.method == Method::GET && matches!(path, "/healthz" | "/v1/health") {
         return json_response(
             200,
@@ -251,14 +592,15 @@ async fn handle<S: LeaseStore>(
     if parts.method == Method::GET && path == "/v1/auth/methods" {
         let token_enabled = provider == AuthProviderMode::Dual
             || (provider == AuthProviderMode::Stub && config.identity_verifier.is_some());
-        let mut out = json!({"provider":provider.as_str(),"token_enabled":token_enabled,"seallink_enabled":runtime.is_some(),"seallink":runtime.is_some(),"stub":token_enabled});
-        if let Some(runtime) = runtime {
-            out["service_id"] = json!(runtime.service_id());
-            out["registry"] = json!(runtime.registry_url());
-            out["network"] = json!(runtime.network());
-            out["genesis"] = json!(config.seallink_genesis.as_deref().unwrap_or(""));
-        }
-        return json_response(200, out);
+        let out = AuthMethodsResponse {
+            provider: provider.as_str().to_owned(),
+            token_enabled,
+            seallink_enabled: runtime.is_some(),
+            service_id: runtime.map(|r| r.service_id().to_owned()),
+            network: runtime.map(|r| r.network().to_owned()),
+            genesis: runtime.map(|_| config.seallink_genesis.clone().unwrap_or_default()),
+        };
+        return json_response(200, json!(out));
     }
     if path.starts_with("/v1/auth/")
         || path.starts_with("/v1/sso/")
@@ -274,11 +616,26 @@ async fn handle<S: LeaseStore>(
         let token = if public {
             String::new()
         } else {
-            match session_token(&parts.headers, tls) {
+            match session_token(&parts, tls) {
                 Ok(token) => token,
                 Err(e) => return sso_error(e),
             }
         };
+        let method = &parts.method;
+        if (path == "/v1/auth/logout" && method == Method::POST)
+            || (path == "/v1/auth/session" && method == Method::DELETE)
+        {
+            return match runtime.logout(&token) {
+                Ok(value) => {
+                    let mut response = json_response(200, value);
+                    if let Err(e) = set_session_cookie(&mut response, "", tls, true) {
+                        return sso_error(e);
+                    }
+                    response
+                }
+                Err(e) => sso_error(e),
+            };
+        }
         let caller = if public {
             None
         } else {
@@ -288,12 +645,8 @@ async fn handle<S: LeaseStore>(
                 Err(error) => return sso_error(error),
             }
         };
-        let method = &parts.method;
         if path == "/v1/auth/challenge" && method == Method::POST {
-            let body = match read_sso_body(body, MAX_FRAME_BYTES, true).await {
-                Ok(body) => body,
-                Err(e) => return sso_error(e),
-            };
+            let body = body.clone();
             if body.as_object().is_some_and(|object| {
                 object.iter().any(|(key, value)| match key.as_str() {
                     "audience" | "channel_binding" => !value.is_null() && !value.is_string(),
@@ -309,10 +662,18 @@ async fn handle<S: LeaseStore>(
             };
         }
         if path == "/v1/auth/verify" && method == Method::POST {
-            let mut body = match read_sso_body(body, MAX_SSO_VERIFY_BODY, false).await {
-                Ok(body) => body,
-                Err(e) => return sso_error(e),
-            };
+            let mut body = body.clone();
+            if body.get("set_cookie").is_some_and(|v| !v.is_boolean())
+                || (body.get("payload").is_none()
+                    && body.as_object().is_some_and(|o| {
+                        o.keys().any(|k| {
+                            !["challenge", "auth_proof", "invite_token", "set_cookie"]
+                                .contains(&k.as_str())
+                        })
+                    }))
+            {
+                return sso_failure(400, "INVALID_REQUEST", "malformed JSON body");
+            }
             let cookie = body
                 .get("set_cookie")
                 .and_then(Value::as_bool)
@@ -343,20 +704,6 @@ async fn handle<S: LeaseStore>(
                 json!({"sub":caller.sub,"actor_id":caller.identity.sub,"name":caller.name,"role":caller.global_role.as_str(),"record_role":caller.global_role.as_str(),"is_superadmin":caller.global_role == SsoGlobalRole::Superadmin,"scopes":caller.scopes,"capabilities":caller.capabilities,"session_id":caller.session_id,"expires_at":caller.expires_at,"session_expires_at":caller.expires_at}),
             );
         }
-        if (path == "/v1/auth/logout" && method == Method::POST)
-            || (path == "/v1/auth/session" && method == Method::DELETE)
-        {
-            return match runtime.logout(&token) {
-                Ok(value) => {
-                    let mut response = json_response(200, value);
-                    if let Err(e) = set_session_cookie(&mut response, "", tls, true) {
-                        return sso_error(e);
-                    }
-                    response
-                }
-                Err(e) => sso_error(e),
-            };
-        }
         // Guests can inspect their session and redeem an invitation, but cannot administer.
         if caller.global_role == SsoGlobalRole::Guest && path != "/v1/auth/invites/redeem" {
             return sso_failure(
@@ -381,10 +728,7 @@ async fn handle<S: LeaseStore>(
         } else if method == Method::DELETE && slug.is_some() {
             runtime.delete_role(&caller, slug.unwrap_or(""))
         } else if method == Method::POST {
-            let body = match read_sso_body(body, MAX_FRAME_BYTES, false).await {
-                Ok(body) => body,
-                Err(e) => return sso_error(e),
-            };
+            let body = body.clone();
             let allowed: Option<&[&str]> = match path {
                 "/v1/auth/invites/redeem" => Some(&["invite_token"]),
                 "/v1/sso/approve" => Some(&[
@@ -445,226 +789,69 @@ async fn handle<S: LeaseStore>(
             Err(e) => sso_error(e),
         };
     }
-    // The RPC boundary accepts Bearer credentials only, even with a session cookie.
-    let token = match header_str(&parts.headers, "authorization")
-        .and_then(|header| parse_bearer_token(header).ok())
-    {
-        Some(token) => token,
-        None => return wire_response(refusal("protocol", "", "unauthenticated")),
-    };
-    if let Err(code) = protocol.authenticate(token) {
-        return wire_response(refusal("protocol", "", code));
-    }
-    let bytes = match to_bytes(body, MAX_FRAME_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => return wire_response(refusal("protocol", "", "frame_too_large")),
-    };
-    let encoded;
-    let bytes = if path == "/v1/rpc" && parts.method == Method::POST {
-        bytes.as_ref()
-    } else {
-        let request = match rest_request(&parts.method, &parts.uri, &bytes) {
-            Ok(request) => request,
-            Err(code) => return wire_response(refusal("protocol", "", code)),
-        };
-        encoded = match serde_json::to_vec(&request) {
-            Ok(bytes) => bytes,
-            Err(_) => return wire_response(refusal("protocol", "", "invalid_request")),
-        };
-        &encoded
-    };
-    let (response, _) = protocol.handle_authenticated_json(bytes, token, true);
-    wire_response(protocol.complete_wait(response, &state.cancel).await)
+    sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable")
 }
 
-fn rest_request(
-    method: &Method,
-    uri: &axum::http::Uri,
-    bytes: &[u8],
-) -> Result<Value, &'static str> {
-    let parts: Vec<_> = uri.path().trim_matches('/').split('/').collect();
-    let query: std::collections::BTreeMap<String, String> =
-        url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-            .into_owned()
-            .collect();
-    let mut data = json!({});
-    let mut id = String::new();
-    let mut read_body = |empty: bool| -> Result<(), &'static str> {
-        if empty && bytes.iter().all(u8::is_ascii_whitespace) {
-            return Ok(());
-        }
-        validate_strict_json_object(bytes).map_err(|_| "invalid_json")?;
-        data = serde_json::from_slice(bytes).map_err(|_| "invalid_json")?;
-        Ok(())
-    };
-    let op = match parts.as_slice() {
-        ["v1", "status"] if method == Method::GET => "service.status".to_owned(),
-        ["v1", "queues"] if method == Method::GET => {
-            match (query.get("tag"), query.get("class")) {
-                (Some(tag), None) => data["tag"] = json!(tag),
-                (None, Some(class)) => data["class"] = json!(class),
-                _ => return Err("invalid_request"),
-            }
-            "queue.status".to_owned()
-        }
-        ["v1", kind @ ("audit" | "evictions")] if method == Method::GET => {
-            let limit = query
-                .get("limit")
-                .map(|s| s.parse::<i64>())
-                .transpose()
-                .map_err(|_| "invalid_request")?
-                .unwrap_or(20);
-            data["limit"] = json!(limit);
-            if *kind == "audit" {
-                if let Some(before) = query.get("before_sequence") {
-                    data["before_sequence"] =
-                        json!(before.parse::<i64>().map_err(|_| "invalid_request")?);
-                }
-                "audit.list".to_owned()
-            } else {
-                if let Some(lease) = query.get("lease_id") {
-                    data["lease_id"] = json!(lease);
-                }
-                "eviction.list".to_owned()
-            }
-        }
-        ["v1", "resources"] if method == Method::POST => {
-            read_body(false)?;
-            "resource.add".to_owned()
-        }
-        ["v1", "rbac", "grants"] => {
-            if method == Method::GET {
-                for key in ["subject", "scope"] {
-                    if let Some(value) = query.get(key) {
-                        data[key] = json!(value);
-                    }
-                }
-                "rbac.list".to_owned()
-            } else if method == Method::POST {
-                read_body(false)?;
-                "rbac.grant".to_owned()
-            } else if method == Method::DELETE {
-                read_body(true)?;
-                for key in ["subject", "role", "scope"] {
-                    if let Some(value) = query.get(key) {
-                        data[key] = json!(value);
-                    }
-                }
-                "rbac.revoke".to_owned()
-            } else {
-                return Err("invalid_request");
-            }
-        }
-        ["v1", "leases", "acquire"] if method == Method::POST => {
-            read_body(false)?;
-            id = match data.as_object_mut().and_then(|o| o.remove("request_id")) {
-                Some(Value::String(id)) => id,
-                Some(_) => return Err("invalid_request"),
-                None => query
-                    .get("request_id")
-                    .cloned()
-                    .unwrap_or_else(|| hex::encode(rand::random::<[u8; 16]>())),
-            };
-            "lease.acquire".to_owned()
-        }
-        ["v1", "leases", lease]
-            if method == Method::GET && haligward_lease_wire::valid_lease_id(lease) =>
-        {
-            data["lease_id"] = json!(lease);
-            "lease.status".to_owned()
-        }
-        ["v1", "requests", request]
-            if method == Method::GET && haligward_lease_wire::valid_request_id(request) =>
-        {
-            data["request_id"] = json!(request);
-            "lease.status".to_owned()
-        }
-        ["v1", "requests", request, action @ ("wait" | "cancel")]
-            if method == Method::POST && haligward_lease_wire::valid_request_id(request) =>
-        {
-            id = (*request).to_owned();
-            format!("lease.{action}")
-        }
-        [
-            "v1",
-            "leases",
-            lease,
-            action @ ("renew" | "release" | "evict"),
-        ] if method == Method::POST && haligward_lease_wire::valid_lease_id(lease) => {
-            if *action != "release" {
-                read_body(*action == "evict")?;
-            }
-            data["lease_id"] = json!(lease);
-            format!("lease.{action}")
-        }
-        [
-            "v1",
-            "resources",
-            resource,
-            action @ ("enable" | "disable" | "recover"),
-        ] if method == Method::POST && haligward_lease_wire::valid_tag_or_resource_id(resource) => {
-            read_body(*action != "recover")?;
-            data["resource_id"] = json!(resource);
-            format!("resource.{action}")
-        }
-        ["v1", "pools", tag, "policy"]
-            if method == Method::POST && haligward_lease_wire::valid_tag_or_resource_id(tag) =>
-        {
-            read_body(false)?;
-            data["tag"] = json!(tag);
-            "pool.configure".to_owned()
-        }
-        _ => return Err("invalid_request"),
-    };
-    let mut request = json!({"version":1,"type":"request","op":op,"data":data});
-    if is_key_operation(&op) {
-        request["request_id"] = json!(id);
-    }
-    Ok(request)
+fn raw_json(value: Value) -> Result<Box<serde_json::value::RawValue>, &'static str> {
+    serde_json::value::RawValue::from_string(value.to_string()).map_err(|_| "invalid_request")
 }
 
-/// Serve cleartext or TLS connections through the same Axum router.
-pub async fn serve(
-    listener: TcpListener,
-    router: Router,
-    tls: Option<Arc<rustls::ServerConfig>>,
-    cancel: CancellationToken,
-) -> io::Result<()> {
-    let mut workers = JoinSet::new();
-    let result = loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break Ok(()),
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    let router = router.clone(); let tls = tls.clone(); let shutdown = cancel.child_token();
-                    workers.spawn(async move {
-                        let io: Box<dyn AsyncStream> = if let Some(tls) = tls {
-                            let accept = tokio_rustls::TlsAcceptor::from(tls);
-                            let stream = tokio::select! { biased; _ = shutdown.cancelled() => return, result = tokio::time::timeout(Duration::from_secs(5), accept.accept(stream)) => match result { Ok(Ok(stream)) => stream, _ => return } };
-                            Box::new(stream)
-                        } else { Box::new(stream) };
-                        let mut builder = Builder::new(TokioExecutor::new());
-                        builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5));
-                        let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(router));
-                        tokio::pin!(connection);
-                        tokio::select! {
-                            _ = &mut connection => {},
-                            _ = shutdown.cancelled() => {
-                                connection.as_mut().graceful_shutdown();
-                                let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
-                            }
+// The wire validator has a 64 KiB frame limit; verify accepts 256 KiB.
+// Validate duplicate keys recursively before decoding the ordinary SSO JSON value.
+fn strict_sso_object(bytes: &[u8]) -> Result<(), serde_json::Error> {
+    use serde::Deserialize;
+    struct Unique;
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Unique;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON with unique object keys")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Unique, A::Error> {
+                    let mut keys = std::collections::HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !keys.insert(key) {
+                            return Err(serde::de::Error::custom("duplicate key"));
                         }
-                    });
+                        map.next_value::<Unique>()?;
+                    }
+                    Ok(Unique)
                 }
-                Err(e) => break Err(e),
-            },
-            Some(_) = workers.join_next(), if !workers.is_empty() => {},
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Unique, A::Error> {
+                    while seq.next_element::<Unique>()?.is_some() {}
+                    Ok(Unique)
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Unique, E> {
+                    Ok(Unique)
+                }
+            }
+            de.deserialize_any(Visitor)
         }
-    };
-    cancel.cancel();
-    while workers.join_next().await.is_some() {}
-    result
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    Unique::deserialize(&mut de)?;
+    de.end()
 }
-trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncStream for T {}
