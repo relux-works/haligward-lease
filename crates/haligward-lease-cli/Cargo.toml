@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 haligward-lease-authstub = { path = "../haligward-lease-authstub" }
+haligward-lease-server = { path = "../haligward-lease-server" }
 haligward-lease-wire = { path = "../haligward-lease-wire" }
 ctrlc = { version = "3.4", features = ["termination"] }
 getrandom = "0.3"
@@ -14,7 +15,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
 url = "2"

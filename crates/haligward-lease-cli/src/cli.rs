@@ -444,7 +444,7 @@ pub fn build_request(args: &[String], has_token: bool) -> Result<WireRequest, Bo
 }
 
 pub fn run_env() -> i32 {
-    run_env_with_hooks(&UnavailableHooks, &UnavailableHooks)
+    run_env_with_hooks(&crate::server_hook::ServerServeHook, &crate::authstub_hook::AuthstubTokenHook)
 }
 
 /// Process entrypoint for the integration crate; installs SIGINT/SIGTERM cancellation once.
