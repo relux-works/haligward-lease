@@ -23,3 +23,13 @@ pub use store_api::{
     AcquireInput, EvictionNotice, LeaseStore, PendingEvictionJob, PoolPolicyInput,
     ResolvedAuthTarget, StoreError, StoreOutcome, TerminalEvent,
 };
+pub mod storage;
+pub mod notify;
+pub mod policy;
+pub mod scheduler;
+pub mod lifecycle;
+pub mod rbac;
+pub mod eviction;
+pub mod store;
+pub use store::Store;
+pub use eviction::deliver_pending_evictions;
