@@ -61,6 +61,10 @@ pub fn check_missing_target_authority(
     has_any_grant_for_action: bool,
     action: LeaseAction,
 ) -> Result<(), CoreError> {
+    match global_role {
+        EffectiveRole::None => return Err(CoreError::Forbidden),
+        _ => {}
+    }
     match action {
         LeaseAction::ResourceDisable
         | LeaseAction::ResourceEnable
@@ -76,10 +80,7 @@ pub fn check_missing_target_authority(
             EffectiveRole::Admin | EffectiveRole::Consumer => Ok(()),
             _ => Err(CoreError::Forbidden),
         },
-        LeaseAction::LeaseStatus | LeaseAction::EvictionList => match global_role {
-            EffectiveRole::None => Err(CoreError::Forbidden),
-            _ => Ok(()),
-        },
+        LeaseAction::LeaseStatus | LeaseAction::EvictionList => Ok(()),
         _ => {
             if has_any_grant_for_action {
                 Ok(())
@@ -177,14 +178,29 @@ pub fn evaluate_rbac(inp: RbacEvalInput) -> Result<(), CoreError> {
     }
 }
 
-/// Self-lockout protection (SPEC-002 HL-RBAC-004): refuses revoking the final global `admin` grant.
+/// Self-lockout protection with idempotent missing-grant semantics (SPEC-002 HL-RBAC-004):
+/// returns `Ok(false)` when the grant does not exist, refuses revoking the final global `admin`
+/// grant with `InvalidTransition`, and returns `Ok(true)` otherwise.
+pub fn evaluate_rbac_revoke_checked(
+    grant_exists: bool,
+    is_global_admin_grant: bool,
+    remaining_global_admins: i64,
+) -> Result<bool, CoreError> {
+    if !grant_exists {
+        return Ok(false);
+    }
+    if is_global_admin_grant && remaining_global_admins <= 1 {
+        Err(CoreError::InvalidTransition)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Self-lockout protection (SPEC-002 HL-RBAC-004): refuses revoking an existing final global `admin` grant.
 pub fn evaluate_rbac_revoke(
     is_global_admin_grant: bool,
     remaining_global_admins: i64,
 ) -> Result<(), CoreError> {
-    if is_global_admin_grant && remaining_global_admins <= 1 {
-        Err(CoreError::InvalidTransition)
-    } else {
-        Ok(())
-    }
+    let _ = evaluate_rbac_revoke_checked(true, is_global_admin_grant, remaining_global_admins)?;
+    Ok(())
 }

@@ -41,10 +41,17 @@ mod wire_tests {
         assert!(valid_uuid("12345678-1234-5678-9abc-def012345678"));
         assert!(!valid_uuid("12345678-1234-5678-9ABC-def012345678"));
 
+        assert!(valid_tag_or_resource_id(&"a".repeat(129)));
         assert!(valid_webhook_url("https://hooks.example.test/evict"));
+        assert!(!valid_webhook_url("http:example.com"));
+        assert!(!valid_webhook_url("https://hooks.example.test\\evil"));
         assert!(!valid_webhook_url("ftp://hooks.example.test/evict"));
         assert!(!valid_webhook_url("https://hooks.example.test/\n"));
         assert!(!valid_webhook_url(""));
+
+        assert!(valid_requester_id("alice-1 😀"));
+        assert!(!valid_requester_id("\u{0378}"));
+        assert!(!valid_requester_id("bad\u{200B}zwsp"));
 
         assert_eq!(parse_cli_duration("20m"), Ok(1_200_000_000_000));
         assert_eq!(parse_cli_duration("4h"), Ok(14_400_000_000_000));
@@ -69,14 +76,33 @@ mod wire_tests {
             validate_strict_json_object(br#"{"a":{"x":1,"x":2}}"#),
             Err(CoreError::InvalidJson)
         );
+        // Generic frame scanner matches Go's encoding/json (permits unpaired surrogates so
+        // field-level validators return field-specific codes like invalid_requester_id).
         assert_eq!(
             validate_strict_json_object(br#"{"a":"\uD800"}"#),
-            Err(CoreError::InvalidJson)
+            Ok(())
         );
+        // Field-level strict JSON string validator rejects unpaired UTF-16 surrogates.
+        assert!(!valid_json_string_unicode(r#""\uD800""#));
+        assert!(!valid_json_string_unicode(r#""\uDC00""#));
+        assert!(!valid_json_string_unicode(r#""\uD800\u0041""#));
+        assert!(valid_json_string_unicode(r#""\uD83D\uDE00""#));
         assert_eq!(
             validate_strict_json_object(br#"{"a":"\uD83D\uDE00"}"#),
             Ok(())
         );
+        // Deep nesting (> 65 arrays) within Go's 10,000 limit must succeed without stack overflow.
+        let deep = format!(
+            "{{\"a\":{}1{}}}",
+            "[".repeat(120),
+            "]".repeat(120)
+        );
+        assert_eq!(validate_strict_json_object(deep.as_bytes()), Ok(()));
+        // Adversarial near-64 KiB string must complete in O(N) time (no quadratic UTF-8 rescan).
+        let huge = format!("{{\"s\":\"{}\"}}", "a".repeat(65_000));
+        let t0 = std::time::Instant::now();
+        assert_eq!(validate_strict_json_object(huge.as_bytes()), Ok(()));
+        assert!(t0.elapsed().as_millis() < 250, "strict JSON scan exceeded linear budget");
         assert_eq!(
             validate_strict_json_object(br#"{"a":1} {"b":2}"#),
             Err(CoreError::InvalidJson)

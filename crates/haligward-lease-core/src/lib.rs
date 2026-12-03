@@ -4,6 +4,7 @@
     clippy::collapsible_match,
     clippy::manual_range_contains,
     clippy::match_like_matches_macro,
+    clippy::single_match,
     clippy::too_many_arguments
 )]
 

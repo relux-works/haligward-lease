@@ -62,7 +62,7 @@ pub struct RenewVerdict {
 
 pub fn check_renew_duration_positive(duration_ns: i64) -> Result<(), CoreError> {
     if duration_ns <= 0 {
-        Err(CoreError::InvalidDuration)
+        Err(CoreError::InvalidRequest)
     } else {
         Ok(())
     }
@@ -141,11 +141,13 @@ pub fn evaluate_renew(inp: RenewInput) -> Result<RenewVerdict, CoreError> {
     })
 }
 
-/// Evaluates `lease.cancel` with strict mutual exclusion against granted/terminal requests.
-pub fn evaluate_cancel(
+/// Evaluates `lease.cancel` with strict mutual exclusion against granted/terminal requests,
+/// replaying `stored_refusal` when the request is already `Refused` (matching Go `scheduler.go`).
+pub fn evaluate_cancel_with_outcome(
     req_state: RequestState,
     monotonic_now: i64,
     wait_deadline_monotonic_ns: i64,
+    stored_refusal: CoreError,
 ) -> Result<RequestState, CoreError> {
     match req_state {
         RequestState::Queued => {
@@ -161,8 +163,22 @@ pub fn evaluate_cancel(
         | RequestState::Evicted => Err(CoreError::RequestNotCancellable),
         RequestState::Cancelled => Err(CoreError::RequestCancelled),
         RequestState::TimedOut => Err(CoreError::RequestTimedOut),
-        RequestState::Refused => Err(CoreError::InvalidTransition),
+        RequestState::Refused => Err(stored_refusal),
     }
+}
+
+/// Evaluates `lease.cancel` with strict mutual exclusion against granted/terminal requests.
+pub fn evaluate_cancel(
+    req_state: RequestState,
+    monotonic_now: i64,
+    wait_deadline_monotonic_ns: i64,
+) -> Result<RequestState, CoreError> {
+    evaluate_cancel_with_outcome(
+        req_state,
+        monotonic_now,
+        wait_deadline_monotonic_ns,
+        CoreError::InvalidTransition,
+    )
 }
 
 /// Evaluates `lease.release`: active non-overdue becomes `Released`, overdue becomes `Expired`,

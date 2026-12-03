@@ -4,23 +4,28 @@ use haligward_lease_core::CoreError;
 
 use crate::MAX_FRAME_BYTES;
 
-/// Validates a wire JSON object frame:
+/// Maximum container nesting depth matching Go's `encoding/json` (`maxNestingDepth = 10000`).
+const MAX_NESTING: usize = 10_000;
+
+/// Validates a wire JSON object frame in O(N) time and iterative O(depth) heap memory:
 /// - size <= `MAX_FRAME_BYTES` (65,536)
 /// - valid UTF-8
 /// - strictly one JSON object, no trailing tokens
 /// - unique object keys at every nesting level
-/// - no unpaired UTF-16 surrogates in `\uXXXX` escapes
+/// - matches Go's `encoding/json` frame boundary (unpaired `\uXXXX` surrogates inside
+///   strings are decoded as U+FFFD at the frame layer so field-specific validators like
+///   `valid_json_string_unicode` return field-specific errors such as `invalid_requester_id`).
 pub fn validate_strict_json_object(raw: &[u8]) -> Result<(), CoreError> {
     if raw.len() > MAX_FRAME_BYTES {
         return Err(CoreError::FrameTooLarge);
     }
     let text = std::str::from_utf8(raw).map_err(|_| CoreError::InvalidJson)?;
-    let mut parser = StrictJsonScanner::new(text.as_bytes());
+    let mut parser = StrictJsonScanner::new(text);
     parser.skip_ws();
     if parser.peek() != Some(b'{') {
         return Err(CoreError::InvalidJson);
     }
-    parser.scan_object(0)?;
+    parser.scan_root_object()?;
     parser.skip_ws();
     if parser.pos != parser.src.len() {
         return Err(CoreError::InvalidJson);
@@ -53,6 +58,12 @@ pub fn parse_strict_i64(raw: &str) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
+/// Returns true iff `raw` is a valid JSON string literal containing valid UTF-8
+/// with NO unpaired UTF-16 surrogates (matching Go's `validJSONStringUnicode`).
+pub fn valid_json_string_unicode(raw: &str) -> bool {
+    parse_strict_json_string(raw).is_some()
+}
+
 /// Decodes a JSON string token and verifies valid UTF-8 with no unpaired UTF-16 surrogates.
 pub fn parse_strict_json_string(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -60,24 +71,38 @@ pub fn parse_strict_json_string(raw: &str) -> Option<String> {
     if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
         return None;
     }
-    let mut scanner = StrictJsonScanner::new(bytes);
-    let decoded = scanner.scan_string().ok()?;
+    let mut scanner = StrictJsonScanner::new(trimmed);
+    let decoded = scanner.scan_string(true).ok()?;
     if scanner.pos != bytes.len() {
         return None;
     }
     Some(decoded)
 }
 
-const MAX_NESTING: usize = 64;
+enum Container {
+    Object {
+        keys: HashSet<String>,
+        expect_key_or_end: bool,
+        first: bool,
+    },
+    Array {
+        first: bool,
+    },
+}
 
 struct StrictJsonScanner<'a> {
+    text: &'a str,
     src: &'a [u8],
     pos: usize,
 }
 
 impl<'a> StrictJsonScanner<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0 }
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            src: text.as_bytes(),
+            pos: 0,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -100,19 +125,131 @@ impl<'a> StrictJsonScanner<'a> {
         }
     }
 
-    fn scan_value(&mut self, depth: usize) -> Result<(), CoreError> {
-        if depth > MAX_NESTING {
+    fn scan_root_object(&mut self) -> Result<(), CoreError> {
+        if self.next() != Some(b'{') {
             return Err(CoreError::InvalidJson);
         }
+        let mut stack: Vec<Container> = vec![Container::Object {
+            keys: HashSet::new(),
+            expect_key_or_end: true,
+            first: true,
+        }];
+
+        while let Some(top) = stack.last_mut() {
+            self.skip_ws();
+            match top {
+                Container::Object {
+                    keys,
+                    expect_key_or_end,
+                    first,
+                } => {
+                    if *expect_key_or_end {
+                        if *first && self.peek() == Some(b'}') {
+                            self.pos += 1;
+                            stack.pop();
+                            continue;
+                        }
+                        if self.peek() != Some(b'"') {
+                            return Err(CoreError::InvalidJson);
+                        }
+                        let key = self.scan_string(false)?;
+                        if !keys.insert(key) {
+                            return Err(CoreError::InvalidJson);
+                        }
+                        self.skip_ws();
+                        if self.next() != Some(b':') {
+                            return Err(CoreError::InvalidJson);
+                        }
+                        *expect_key_or_end = false;
+                        *first = false;
+                        self.skip_ws();
+                        if let Some(child) = self.scan_value_or_open(stack.len())? {
+                            stack.push(child);
+                        }
+                    } else {
+                        match self.next() {
+                            Some(b',') => {
+                                *expect_key_or_end = true;
+                            }
+                            Some(b'}') => {
+                                stack.pop();
+                            }
+                            _ => return Err(CoreError::InvalidJson),
+                        }
+                    }
+                }
+                Container::Array { first } => {
+                    if *first {
+                        if self.peek() == Some(b']') {
+                            self.pos += 1;
+                            stack.pop();
+                            continue;
+                        }
+                        *first = false;
+                        if let Some(child) = self.scan_value_or_open(stack.len())? {
+                            stack.push(child);
+                        }
+                    } else {
+                        match self.next() {
+                            Some(b',') => {
+                                self.skip_ws();
+                                if let Some(child) = self.scan_value_or_open(stack.len())? {
+                                    stack.push(child);
+                                }
+                            }
+                            Some(b']') => {
+                                stack.pop();
+                            }
+                            _ => return Err(CoreError::InvalidJson),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_value_or_open(&mut self, current_depth: usize) -> Result<Option<Container>, CoreError> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.scan_object(depth + 1),
-            Some(b'[') => self.scan_array(depth + 1),
-            Some(b'"') => self.scan_string().map(|_| ()),
-            Some(b't') => self.expect_bytes(b"true"),
-            Some(b'f') => self.expect_bytes(b"false"),
-            Some(b'n') => self.expect_bytes(b"null"),
-            Some(b'-') | Some(b'0'..=b'9') => self.scan_number(),
+            Some(b'{') => {
+                if current_depth >= MAX_NESTING {
+                    return Err(CoreError::InvalidJson);
+                }
+                self.pos += 1;
+                Ok(Some(Container::Object {
+                    keys: HashSet::new(),
+                    expect_key_or_end: true,
+                    first: true,
+                }))
+            }
+            Some(b'[') => {
+                if current_depth >= MAX_NESTING {
+                    return Err(CoreError::InvalidJson);
+                }
+                self.pos += 1;
+                Ok(Some(Container::Array { first: true }))
+            }
+            Some(b'"') => {
+                let _ = self.scan_string(false)?;
+                Ok(None)
+            }
+            Some(b't') => {
+                self.expect_bytes(b"true")?;
+                Ok(None)
+            }
+            Some(b'f') => {
+                self.expect_bytes(b"false")?;
+                Ok(None)
+            }
+            Some(b'n') => {
+                self.expect_bytes(b"null")?;
+                Ok(None)
+            }
+            Some(b'-') | Some(b'0'..=b'9') => {
+                self.scan_number()?;
+                Ok(None)
+            }
             _ => Err(CoreError::InvalidJson),
         }
     }
@@ -128,60 +265,7 @@ impl<'a> StrictJsonScanner<'a> {
         Ok(())
     }
 
-    fn scan_object(&mut self, depth: usize) -> Result<(), CoreError> {
-        if self.next() != Some(b'{') {
-            return Err(CoreError::InvalidJson);
-        }
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
-        let mut keys = HashSet::new();
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(CoreError::InvalidJson);
-            }
-            let key = self.scan_string()?;
-            if !keys.insert(key) {
-                return Err(CoreError::InvalidJson);
-            }
-            self.skip_ws();
-            if self.next() != Some(b':') {
-                return Err(CoreError::InvalidJson);
-            }
-            self.scan_value(depth)?;
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b'}') => return Ok(()),
-                _ => return Err(CoreError::InvalidJson),
-            }
-        }
-    }
-
-    fn scan_array(&mut self, depth: usize) -> Result<(), CoreError> {
-        if self.next() != Some(b'[') {
-            return Err(CoreError::InvalidJson);
-        }
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            self.scan_value(depth)?;
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b']') => return Ok(()),
-                _ => return Err(CoreError::InvalidJson),
-            }
-        }
-    }
-
-    fn scan_string(&mut self) -> Result<String, CoreError> {
+    fn scan_string(&mut self, strict_surrogates: bool) -> Result<String, CoreError> {
         if self.next() != Some(b'"') {
             return Err(CoreError::InvalidJson);
         }
@@ -204,20 +288,38 @@ impl<'a> StrictJsonScanner<'a> {
                         b'u' => {
                             let code = self.scan_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                let saved = self.pos;
+                                let paired = if self.peek() == Some(b'\\')
+                                    && self.src.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    match self.scan_hex4() {
+                                        Ok(low) if (0xDC00..=0xDFFF).contains(&low) => Some(low),
+                                        Ok(_) => {
+                                            self.pos = saved;
+                                            None
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some(low) = paired {
+                                    let cp = 0x10000
+                                        + (((u32::from(code) - 0xD800) << 10)
+                                            | (u32::from(low) - 0xDC00));
+                                    let ch = char::from_u32(cp).ok_or(CoreError::InvalidJson)?;
+                                    out.push(ch);
+                                } else if strict_surrogates {
                                     return Err(CoreError::InvalidJson);
+                                } else {
+                                    out.push('\u{FFFD}');
                                 }
-                                let low = self.scan_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(CoreError::InvalidJson);
-                                }
-                                let cp = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                let ch = char::from_u32(cp).ok_or(CoreError::InvalidJson)?;
-                                out.push(ch);
                             } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(CoreError::InvalidJson);
+                                if strict_surrogates {
+                                    return Err(CoreError::InvalidJson);
+                                }
+                                out.push('\u{FFFD}');
                             } else {
                                 let ch = char::from_u32(u32::from(code))
                                     .ok_or(CoreError::InvalidJson)?;
@@ -227,12 +329,16 @@ impl<'a> StrictJsonScanner<'a> {
                         _ => return Err(CoreError::InvalidJson),
                     }
                 }
+                0x20..=0x7F => {
+                    out.push(b as char);
+                }
                 _ => {
-                    // Already validated UTF-8 slice; decode full char cleanly.
+                    // O(1) decode from the already-validated UTF-8 `&str`.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.src[start..])
-                        .map_err(|_| CoreError::InvalidJson)?;
-                    let ch = rest.chars().next().ok_or(CoreError::InvalidJson)?;
+                    let ch = self.text[start..]
+                        .chars()
+                        .next()
+                        .ok_or(CoreError::InvalidJson)?;
                     out.push(ch);
                     self.pos = start + ch.len_utf8();
                 }
@@ -260,10 +366,9 @@ impl<'a> StrictJsonScanner<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
+        match self.next() {
+            Some(b'0') => {}
             Some(b'1'..=b'9') => {
-                self.pos += 1;
                 while matches!(self.peek(), Some(b'0'..=b'9')) {
                     self.pos += 1;
                 }
@@ -272,7 +377,7 @@ impl<'a> StrictJsonScanner<'a> {
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if !matches!(self.next(), Some(b'0'..=b'9')) {
                 return Err(CoreError::InvalidJson);
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -284,7 +389,7 @@ impl<'a> StrictJsonScanner<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if !matches!(self.next(), Some(b'0'..=b'9')) {
                 return Err(CoreError::InvalidJson);
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {

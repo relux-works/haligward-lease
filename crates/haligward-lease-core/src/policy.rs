@@ -97,13 +97,45 @@ pub fn check_acquire_duration(duration_ns: i64, max_lease_ns: i64) -> Result<(),
     }
 }
 
+pub fn check_acquire_wait_strict(
+    wait_mode: WaitMode,
+    has_wait_timeout: bool,
+    wait_timeout_ns: i64,
+    max_wait_ns: i64,
+) -> Result<(), CoreError> {
+    match wait_mode {
+        WaitMode::NoWait => {
+            if has_wait_timeout || wait_timeout_ns != 0 {
+                Err(CoreError::InvalidWaitTimeout)
+            } else {
+                Ok(())
+            }
+        }
+        WaitMode::Wait => {
+            if !has_wait_timeout || wait_timeout_ns <= 0 {
+                Err(CoreError::InvalidWaitTimeout)
+            } else if wait_timeout_ns > max_wait_ns {
+                Err(CoreError::WaitExceedsMax)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 pub fn check_acquire_wait(
     wait_mode: WaitMode,
     wait_timeout_ns: i64,
     max_wait_ns: i64,
 ) -> Result<(), CoreError> {
     match wait_mode {
-        WaitMode::NoWait => Ok(()),
+        WaitMode::NoWait => {
+            if wait_timeout_ns != 0 {
+                Err(CoreError::InvalidWaitTimeout)
+            } else {
+                Ok(())
+            }
+        }
         WaitMode::Wait => {
             if wait_timeout_ns <= 0 {
                 Err(CoreError::InvalidWaitTimeout)

@@ -1,10 +1,11 @@
 use haligward_lease_core::{CoreError, LeaseClass};
+use unicode_general_category::{GeneralCategory, get_general_category};
 use url::Url;
 
-/// Canonical tag or resource ID: `^[a-z0-9]+([._-][a-z0-9]+)*$`, 1..=128 ASCII bytes.
+/// Canonical tag or resource ID: `^[a-z0-9]+([._-][a-z0-9]+)*$` (matches Go `tagIDPattern`).
 pub fn valid_tag_or_resource_id(value: &str) -> bool {
     let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
+    if bytes.is_empty() {
         return false;
     }
     let mut prev_sep = true;
@@ -66,33 +67,35 @@ pub fn valid_uuid(value: &str) -> bool {
 }
 
 /// Returns true iff `c` is printable UTF-8 matching Go's `unicode.IsPrint`
-/// (rejects control characters, non-ASCII whitespace/separators, and zero-width format chars).
+/// (categories L, M, N, P, S, plus ASCII space `0x20`).
 fn is_go_printable(c: char) -> bool {
     if c == ' ' {
         return true;
     }
-    if c.is_control() || c.is_whitespace() {
-        return false;
-    }
-    // Reject Unicode Format (Cf), Private Use (Co) is non-printable in Go, Surrogates impossible in char.
-    !matches!(
-        c as u32,
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0xE000..=0xF8FF
-            | 0xF0000..=0xFFFFD
-            | 0x100000..=0x10FFFD
+    matches!(
+        get_general_category(c),
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::NonspacingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::EnclosingMark
+            | GeneralCategory::DecimalNumber
+            | GeneralCategory::LetterNumber
+            | GeneralCategory::OtherNumber
+            | GeneralCategory::ConnectorPunctuation
+            | GeneralCategory::DashPunctuation
+            | GeneralCategory::OpenPunctuation
+            | GeneralCategory::ClosePunctuation
+            | GeneralCategory::InitialPunctuation
+            | GeneralCategory::FinalPunctuation
+            | GeneralCategory::OtherPunctuation
+            | GeneralCategory::MathSymbol
+            | GeneralCategory::CurrencySymbol
+            | GeneralCategory::ModifierSymbol
+            | GeneralCategory::OtherSymbol
     )
 }
 
@@ -106,12 +109,26 @@ pub fn valid_printable_reason(value: &str) -> bool {
     valid_requester_id(value)
 }
 
-/// Canonical webhook URL: `<= 512` bytes, no control chars, valid `http://` or `https://` with host.
+/// Canonical webhook URL: `<= 512` bytes, no control chars/whitespace/backslashes,
+/// explicit `http://` or `https://` authority with non-empty host (matching Go `url.ParseRequestURI`).
 pub fn valid_webhook_url(value: &str) -> bool {
     if value.is_empty() || value.len() > 512 {
         return false;
     }
-    if value.chars().any(char::is_control) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let Some(rest) = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
         return false;
     }
     match Url::parse(value) {

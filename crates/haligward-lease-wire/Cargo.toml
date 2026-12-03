@@ -8,6 +8,7 @@ license.workspace = true
 haligward-lease-core = { path = "../haligward-lease-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+unicode-general-category = "1"
 url = "2"
 
 [lints]

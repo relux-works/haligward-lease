@@ -225,7 +225,7 @@ def lease_fsm.check_renew_duration_positive
   Result (core.result.Result Unit types.CoreError)
   := do
   if duration_ns <= 0#i64
-  then ok (core.result.Result.Err types.CoreError.InvalidDuration)
+  then ok (core.result.Result.Err types.CoreError.InvalidRequest)
   else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::lease_fsm::check_renew_clocks_non_negative]:
@@ -362,12 +362,12 @@ def lease_fsm.evaluate_renew
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       lease_fsm.RenewVerdict (core.convert.FromSame types.CoreError) residual
 
-/-- [haligward_lease_core::lease_fsm::evaluate_cancel]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 145:0-166:1
+/-- [haligward_lease_core::lease_fsm::evaluate_cancel_with_outcome]:
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 146:0-168:1
     Visibility: public -/
-def lease_fsm.evaluate_cancel
+def lease_fsm.evaluate_cancel_with_outcome
   (req_state : types.RequestState) (monotonic_now : Std.I64)
-  (wait_deadline_monotonic_ns : Std.I64) :
+  (wait_deadline_monotonic_ns : Std.I64) (stored_refusal : types.CoreError) :
   Result (core.result.Result types.RequestState types.CoreError)
   := do
   match req_state with
@@ -389,11 +389,21 @@ def lease_fsm.evaluate_cancel
     ok (core.result.Result.Err types.CoreError.RequestCancelled)
   | types.RequestState.TimedOut =>
     ok (core.result.Result.Err types.CoreError.RequestTimedOut)
-  | types.RequestState.Refused =>
-    ok (core.result.Result.Err types.CoreError.InvalidTransition)
+  | types.RequestState.Refused => ok (core.result.Result.Err stored_refusal)
+
+/-- [haligward_lease_core::lease_fsm::evaluate_cancel]:
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 171:0-182:1
+    Visibility: public -/
+def lease_fsm.evaluate_cancel
+  (req_state : types.RequestState) (monotonic_now : Std.I64)
+  (wait_deadline_monotonic_ns : Std.I64) :
+  Result (core.result.Result types.RequestState types.CoreError)
+  := do
+  lease_fsm.evaluate_cancel_with_outcome req_state monotonic_now
+    wait_deadline_monotonic_ns types.CoreError.InvalidTransition
 
 /-- [haligward_lease_core::lease_fsm::evaluate_release]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 170:0-185:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 186:0-201:1
     Visibility: public -/
 def lease_fsm.evaluate_release
   (lease_state : types.LeaseState) (monotonic_now : Std.I64)
@@ -411,7 +421,7 @@ def lease_fsm.evaluate_release
   | types.LeaseState.Evicted => ok types.LeaseState.Evicted
 
 /-- [haligward_lease_core::lease_fsm::evaluate_evict]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 189:0-204:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 205:0-220:1
     Visibility: public -/
 def lease_fsm.evaluate_evict
   (lease_state : types.LeaseState) (monotonic_now : Std.I64)
@@ -429,7 +439,7 @@ def lease_fsm.evaluate_evict
   | types.LeaseState.Evicted => ok types.LeaseState.Evicted
 
 /-- [haligward_lease_core::lease_fsm::LeaseStepOp]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 209:0-213:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 225:0-229:1
     Visibility: public -/
 @[discriminant isize]
 inductive lease_fsm.LeaseStepOp where
@@ -438,14 +448,14 @@ inductive lease_fsm.LeaseStepOp where
 | Evict : lease_fsm.LeaseStepOp
 
 /-- [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::LeaseStepOp}::clone]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 207:9-207:14
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 223:9-223:14
     Visibility: public -/
 def lease_fsm.LeaseStepOp.Insts.CoreCloneClone.clone
   (self : lease_fsm.LeaseStepOp) : Result lease_fsm.LeaseStepOp := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::LeaseStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 207:9-207:14 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 223:9-223:14 -/
 @[reducible]
 def lease_fsm.LeaseStepOp.Insts.CoreCloneClone : core.clone.Clone
   lease_fsm.LeaseStepOp := {
@@ -453,7 +463,7 @@ def lease_fsm.LeaseStepOp.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::marker::Copy for haligward_lease_core::lease_fsm::LeaseStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 207:16-207:20 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 223:16-223:20 -/
 @[reducible]
 def lease_fsm.LeaseStepOp.Insts.CoreMarkerCopy : core.marker.Copy
   lease_fsm.LeaseStepOp := {
@@ -461,7 +471,7 @@ def lease_fsm.LeaseStepOp.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::lease_fsm::step_lease]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 216:0-236:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 232:0-252:1
     Visibility: public -/
 def lease_fsm.step_lease
   (lease_state : types.LeaseState) (op : lease_fsm.LeaseStepOp)
@@ -486,7 +496,7 @@ def lease_fsm.step_lease
     lease_fsm.evaluate_evict lease_state monotonic_now hard_end_monotonic_ns
 
 /-- [haligward_lease_core::lease_fsm::RequestStepOp]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 241:0-248:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 257:0-264:1
     Visibility: public -/
 @[discriminant isize]
 inductive lease_fsm.RequestStepOp where
@@ -498,14 +508,14 @@ inductive lease_fsm.RequestStepOp where
 | Evict : lease_fsm.RequestStepOp
 
 /-- [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RequestStepOp}::clone]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 239:9-239:14
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 255:9-255:14
     Visibility: public -/
 def lease_fsm.RequestStepOp.Insts.CoreCloneClone.clone
   (self : lease_fsm.RequestStepOp) : Result lease_fsm.RequestStepOp := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RequestStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 239:9-239:14 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 255:9-255:14 -/
 @[reducible]
 def lease_fsm.RequestStepOp.Insts.CoreCloneClone : core.clone.Clone
   lease_fsm.RequestStepOp := {
@@ -513,7 +523,7 @@ def lease_fsm.RequestStepOp.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::marker::Copy for haligward_lease_core::lease_fsm::RequestStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 239:16-239:20 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 255:16-255:20 -/
 @[reducible]
 def lease_fsm.RequestStepOp.Insts.CoreMarkerCopy : core.marker.Copy
   lease_fsm.RequestStepOp := {
@@ -521,7 +531,7 @@ def lease_fsm.RequestStepOp.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::lease_fsm::step_request]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 251:0-306:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 267:0-322:1
     Visibility: public -/
 def lease_fsm.step_request
   (req_state : types.RequestState) (op : lease_fsm.RequestStepOp)
@@ -814,8 +824,35 @@ def policy.check_acquire_duration
     then ok (core.result.Result.Err types.CoreError.DurationExceedsMax)
     else ok (core.result.Result.Ok ())
 
+/-- [haligward_lease_core::policy::check_acquire_wait_strict]:
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 100:0-124:1
+    Visibility: public -/
+def policy.check_acquire_wait_strict
+  (wait_mode : types.WaitMode) (has_wait_timeout : Bool)
+  (wait_timeout_ns : Std.I64) (max_wait_ns : Std.I64) :
+  Result (core.result.Result Unit types.CoreError)
+  := do
+  match wait_mode with
+  | types.WaitMode.Wait =>
+    if has_wait_timeout
+    then
+      if wait_timeout_ns <= 0#i64
+      then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+      else
+        if wait_timeout_ns > max_wait_ns
+        then ok (core.result.Result.Err types.CoreError.WaitExceedsMax)
+        else ok (core.result.Result.Ok ())
+    else ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+  | types.WaitMode.NoWait =>
+    if has_wait_timeout
+    then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+    else
+      if wait_timeout_ns != 0#i64
+      then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+      else ok (core.result.Result.Ok ())
+
 /-- [haligward_lease_core::policy::check_acquire_wait]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 100:0-117:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 126:0-149:1
     Visibility: public -/
 def policy.check_acquire_wait
   (wait_mode : types.WaitMode) (wait_timeout_ns : Std.I64)
@@ -830,10 +867,13 @@ def policy.check_acquire_wait
       if wait_timeout_ns > max_wait_ns
       then ok (core.result.Result.Err types.CoreError.WaitExceedsMax)
       else ok (core.result.Result.Ok ())
-  | types.WaitMode.NoWait => ok (core.result.Result.Ok ())
+  | types.WaitMode.NoWait =>
+    if wait_timeout_ns != 0#i64
+    then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+    else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::policy::check_tag_exists]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 119:0-125:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 151:0-157:1
     Visibility: public -/
 def policy.check_tag_exists
   (tag_exists : Bool) : Result (core.result.Result Unit types.CoreError) := do
@@ -842,7 +882,7 @@ def policy.check_tag_exists
   else ok (core.result.Result.Err types.CoreError.UnknownTag)
 
 /-- [haligward_lease_core::policy::check_pool_mode_admissible]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 127:0-132:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 159:0-164:1
     Visibility: public -/
 def policy.check_pool_mode_admissible
   (mode : types.PoolMode) :
@@ -854,7 +894,7 @@ def policy.check_pool_mode_admissible
     ok (core.result.Result.Err types.CoreError.AdapterRequired)
 
 /-- [haligward_lease_core::policy::check_pool_not_disabled]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 134:0-140:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 166:0-172:1
     Visibility: public -/
 def policy.check_pool_not_disabled
   (all_resources_disabled : Bool) :
@@ -865,7 +905,7 @@ def policy.check_pool_not_disabled
   else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::policy::check_queue_capacity]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 142:0-154:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 174:0-186:1
     Visibility: public -/
 def policy.check_queue_capacity
   (tag_next_queue_seq : Std.I64) (has_class : Bool)
@@ -890,7 +930,7 @@ def policy.check_queue_capacity
       else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::policy::evaluate_acquire_policy]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 159:0-179:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 191:0-211:1
     Visibility: public -/
 def policy.evaluate_acquire_policy
   (inp : policy.AcquirePolicyInput) :
@@ -957,7 +997,7 @@ def policy.evaluate_acquire_policy
       policy.AcquireVerdict (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::policy::waiter_outranks]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 182:0-188:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 214:0-220:1
     Visibility: public -/
 def policy.waiter_outranks
   (priority_a : Std.I64) (seq_a : Std.I64) (priority_b : Std.I64)
@@ -1088,135 +1128,175 @@ def rbac.check_requester_bound
   else ok (core.result.Result.Err types.CoreError.Forbidden)
 
 /-- [haligward_lease_core::rbac::check_missing_target_authority]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 59:0-91:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 59:0-92:1
     Visibility: public -/
 def rbac.check_missing_target_authority
   (global_role : types.EffectiveRole) (has_any_grant_for_action : Bool)
   (action : types.LeaseAction) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  match action with
-  | types.LeaseAction.ResourceAdd =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.ResourceDisable =>
-    match global_role with
-    | types.EffectiveRole.None =>
+  match global_role with
+  | types.EffectiveRole.None =>
+    ok (core.result.Result.Err types.CoreError.Forbidden)
+  | types.EffectiveRole.Watcher =>
+    match action with
+    | types.LeaseAction.ResourceAdd =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.ResourceDisable =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
+    | types.LeaseAction.ResourceEnable =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer =>
+    | types.LeaseAction.ResourceRecover =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.ResourceEnable =>
-    match global_role with
-    | types.EffectiveRole.None =>
+    | types.LeaseAction.PoolConfigure =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseAcquire =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseWait =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
+    | types.LeaseAction.LeaseRenew =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer =>
+    | types.LeaseAction.LeaseCancel =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.ResourceRecover =>
-    match global_role with
-    | types.EffectiveRole.None =>
+    | types.LeaseAction.LeaseRelease =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
+    | types.LeaseAction.LeaseEvict =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer =>
+    | types.LeaseAction.LeaseStatus => ok (core.result.Result.Ok ())
+    | types.LeaseAction.ServiceStatus =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.QueueStatus =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.AuditList =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.EvictionList => ok (core.result.Result.Ok ())
+    | types.LeaseAction.RbacGrant =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacRevoke =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacList =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+  | types.EffectiveRole.Consumer =>
+    match action with
+    | types.LeaseAction.ResourceAdd =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.ResourceDisable =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.PoolConfigure =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.LeaseAcquire =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.LeaseWait =>
-    match global_role with
-    | types.EffectiveRole.None =>
+    | types.LeaseAction.ResourceEnable =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
+    | types.LeaseAction.ResourceRecover =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.LeaseRenew =>
-    match global_role with
-    | types.EffectiveRole.None =>
+    | types.LeaseAction.PoolConfigure =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseAcquire =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseWait => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseRenew => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseCancel => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseRelease => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseEvict =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.LeaseCancel =>
-    match global_role with
-    | types.EffectiveRole.None =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.LeaseRelease =>
-    match global_role with
-    | types.EffectiveRole.None =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.LeaseEvict =>
-    match global_role with
-    | types.EffectiveRole.None =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Consumer =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.LeaseStatus =>
-    match global_role with
-    | types.EffectiveRole.None =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Consumer => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.ServiceStatus =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.QueueStatus =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.AuditList =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.EvictionList =>
-    match global_role with
-    | types.EffectiveRole.None =>
-      ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.EffectiveRole.Watcher => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Consumer => ok (core.result.Result.Ok ())
-    | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
-  | types.LeaseAction.RbacGrant =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.RbacRevoke =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
-  | types.LeaseAction.RbacList =>
-    if has_any_grant_for_action
-    then ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseStatus => ok (core.result.Result.Ok ())
+    | types.LeaseAction.ServiceStatus =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.QueueStatus =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.AuditList =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.EvictionList => ok (core.result.Result.Ok ())
+    | types.LeaseAction.RbacGrant =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacRevoke =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacList =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+  | types.EffectiveRole.Admin =>
+    match action with
+    | types.LeaseAction.ResourceAdd =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.ResourceDisable => ok (core.result.Result.Ok ())
+    | types.LeaseAction.ResourceEnable => ok (core.result.Result.Ok ())
+    | types.LeaseAction.ResourceRecover => ok (core.result.Result.Ok ())
+    | types.LeaseAction.PoolConfigure =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseAcquire =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.LeaseWait => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseRenew => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseCancel => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseRelease => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseEvict => ok (core.result.Result.Ok ())
+    | types.LeaseAction.LeaseStatus => ok (core.result.Result.Ok ())
+    | types.LeaseAction.ServiceStatus =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.QueueStatus =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.AuditList =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.EvictionList => ok (core.result.Result.Ok ())
+    | types.LeaseAction.RbacGrant =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacRevoke =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacList =>
+      if has_any_grant_for_action
+      then ok (core.result.Result.Ok ())
+      else ok (core.result.Result.Err types.CoreError.Forbidden)
 
 /-- [haligward_lease_core::rbac::check_found_target_authority]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 93:0-161:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 94:0-162:1
     Visibility: public -/
 def rbac.check_found_target_authority
   (global_role : types.EffectiveRole) (scoped_role : types.EffectiveRole)
@@ -1406,7 +1486,7 @@ def rbac.check_found_target_authority
     | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::rbac::evaluate_rbac]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 164:0-178:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 165:0-179:1
     Visibility: public -/
 def rbac.evaluate_rbac
   (inp : rbac.RbacEvalInput) :
@@ -1434,19 +1514,41 @@ def rbac.evaluate_rbac
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Unit (core.convert.FromSame types.CoreError) residual
 
+/-- [haligward_lease_core::rbac::evaluate_rbac_revoke_checked]:
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 184:0-197:1
+    Visibility: public -/
+def rbac.evaluate_rbac_revoke_checked
+  (grant_exists : Bool) (is_global_admin_grant : Bool)
+  (remaining_global_admins : Std.I64) :
+  Result (core.result.Result Bool types.CoreError)
+  := do
+  if grant_exists
+  then
+    if is_global_admin_grant
+    then
+      if remaining_global_admins <= 1#i64
+      then ok (core.result.Result.Err types.CoreError.InvalidTransition)
+      else ok (core.result.Result.Ok true)
+    else ok (core.result.Result.Ok true)
+  else ok (core.result.Result.Ok false)
+
 /-- [haligward_lease_core::rbac::evaluate_rbac_revoke]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 181:0-190:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 200:0-206:1
     Visibility: public -/
 def rbac.evaluate_rbac_revoke
   (is_global_admin_grant : Bool) (remaining_global_admins : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  if is_global_admin_grant
-  then
-    if remaining_global_admins <= 1#i64
-    then ok (core.result.Result.Err types.CoreError.InvalidTransition)
-    else ok (core.result.Result.Ok ())
-  else ok (core.result.Result.Ok ())
+  let r ←
+    rbac.evaluate_rbac_revoke_checked true is_global_admin_grant
+      remaining_global_admins
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::types::ResourceState]
     Source: 'crates/haligward-lease-core/src/types.rs', lines 140:0-146:1
@@ -1522,24 +1624,44 @@ def resource.check_fencing_below_max
     then ok (core.result.Result.Err types.CoreError.InvalidTransition)
     else ok (core.result.Result.Ok ())
 
+/-- [haligward_lease_core::resource::check_pool_mode_manual]:
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 27:0-32:1
+    Visibility: public -/
+def resource.check_pool_mode_manual
+  (mode : types.PoolMode) :
+  Result (core.result.Result Unit types.CoreError)
+  := do
+  match mode with
+  | types.PoolMode.Manual => ok (core.result.Result.Ok ())
+  | types.PoolMode.Command =>
+    ok (core.result.Result.Err types.CoreError.AdapterRequired)
+
 /-- [haligward_lease_core::resource::grant_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 29:0-37:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 36:0-45:1
     Visibility: public -/
 def resource.grant_resource
   (res : resource.ResourceSnapshot) :
   Result (core.result.Result resource.ResourceSnapshot types.CoreError)
   := do
-  let r ← resource.check_resource_available res.state
+  let r ← resource.check_pool_mode_manual res.mode
   let cf ← core.result.Result.Insts.CoreOpsTry.branch r
   match cf with
   | core.ops.control_flow.ControlFlow.Continue _ =>
-    let r1 ← resource.check_fencing_below_max res.fencing_token
+    let r1 ← resource.check_resource_available res.state
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      let i ← res.fencing_token + 1#i64
-      ok (core.result.Result.Ok
-        { res with state := types.ResourceState.Leased, fencing_token := i })
+      let r2 ← resource.check_fencing_below_max res.fencing_token
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let i ← res.fencing_token + 1#i64
+        ok (core.result.Result.Ok
+          { res with state := types.ResourceState.Leased, fencing_token := i })
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          resource.ResourceSnapshot (core.convert.FromSame types.CoreError)
+          residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         resource.ResourceSnapshot (core.convert.FromSame types.CoreError)
@@ -1550,7 +1672,7 @@ def resource.grant_resource
       residual
 
 /-- [haligward_lease_core::resource::end_resource_lease]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 41:0-64:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 49:0-72:1
     Visibility: public -/
 def resource.end_resource_lease
   (res : resource.ResourceSnapshot) :
@@ -1583,7 +1705,7 @@ def resource.end_resource_lease
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
 
 /-- [haligward_lease_core::resource::disable_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 68:0-79:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 76:0-87:1
     Visibility: public -/
 def resource.disable_resource
   (res : resource.ResourceSnapshot) :
@@ -1602,7 +1724,7 @@ def resource.disable_resource
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
 
 /-- [haligward_lease_core::resource::enable_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 83:0-95:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 91:0-103:1
     Visibility: public -/
 def resource.enable_resource
   (res : resource.ResourceSnapshot) :
@@ -1629,7 +1751,7 @@ def resource.enable_resource
       residual
 
 /-- [haligward_lease_core::resource::recover_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 99:0-127:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 107:0-135:1
     Visibility: public -/
 def resource.recover_resource
   (res : resource.ResourceSnapshot) (confirm_stopped : Bool) :
@@ -1664,7 +1786,7 @@ def resource.recover_resource
   else ok (core.result.Result.Err types.CoreError.InvalidRequest)
 
 /-- [haligward_lease_core::resource::disable_if_saturated]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 130:0-145:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 138:0-153:1
     Visibility: public -/
 def resource.disable_if_saturated
   (res : resource.ResourceSnapshot) : Result resource.ResourceSnapshot := do

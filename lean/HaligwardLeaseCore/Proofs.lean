@@ -55,10 +55,11 @@ private theorem i64_sub_ok_val {a b c : Std.I64} (h : a - b = ok c) :
 
 /-! ## 1. `fencing_strictly_monotonic` (`HL-THM-001`) -/
 
-/-- Every accepted `grant_resource` requires `Available` and `0 <= token < MAX_INT64`,
+/-- Every accepted `grant_resource` requires `Manual`, `Available`, and `0 <= token < MAX_INT64`,
     transitions to `Leased`, and strictly increments `fencing_token` by 1 without wrap. -/
 theorem fencing_strictly_monotonic (res res' : resource.ResourceSnapshot)
     (h : resource.grant_resource res = ok (core.result.Result.Ok res')) :
+    res.mode = types.PoolMode.Manual ∧
     res.state = types.ResourceState.Available ∧
     res'.state = types.ResourceState.Leased ∧
     0 ≤ res.fencing_token.val ∧
@@ -66,55 +67,64 @@ theorem fencing_strictly_monotonic (res res' : resource.ResourceSnapshot)
     res'.fencing_token.val = res.fencing_token.val + 1 ∧
     res.fencing_token.val < res'.fencing_token.val := by
   unfold resource.grant_resource at h
-  obtain ⟨r0, hr0, h⟩ := result_bind_eq_ok h
-  cases r0 with
+  obtain ⟨rm, hrm, h⟩ := result_bind_eq_ok h
+  cases rm with
   | Err e => simp [try_branch_err, from_residual_err] at h
   | Ok _ =>
     simp only [try_branch_ok, bind_ok] at h
-    have h_avail : res.state = types.ResourceState.Available := by
-      unfold resource.check_resource_available at hr0
-      cases hs : res.state <;> simp [hs] at hr0 ⊢
-    obtain ⟨r1, hr1, h⟩ := result_bind_eq_ok h
-    cases r1 with
+    have h_man : res.mode = types.PoolMode.Manual := by
+      unfold resource.check_pool_mode_manual at hrm
+      cases hm : res.mode <;> simp [hm] at hrm ⊢
+    obtain ⟨r0, hr0, h⟩ := result_bind_eq_ok h
+    cases r0 with
     | Err e => simp [try_branch_err, from_residual_err] at h
     | Ok _ =>
       simp only [try_branch_ok, bind_ok] at h
-      have h_bounds : 0 ≤ res.fencing_token.val ∧ res.fencing_token.val < types.MAX_INT64.val := by
-        unfold resource.check_fencing_below_max at hr1
-        split at hr1
-        · simp at hr1
-        · split at hr1
+      have h_avail : res.state = types.ResourceState.Available := by
+        unfold resource.check_resource_available at hr0
+        cases hs : res.state <;> simp [hs] at hr0 ⊢
+      obtain ⟨r1, hr1, h⟩ := result_bind_eq_ok h
+      cases r1 with
+      | Err e => simp [try_branch_err, from_residual_err] at h
+      | Ok _ =>
+        simp only [try_branch_ok, bind_ok] at h
+        have h_bounds : 0 ≤ res.fencing_token.val ∧ res.fencing_token.val < types.MAX_INT64.val := by
+          unfold resource.check_fencing_below_max at hr1
+          split at hr1
           · simp at hr1
-          · rename_i h_nlt h_neq
-            have h_lt_bound : res.fencing_token.val < 2 ^ (IScalarTy.I64.numBits - 1) := res.fencing_token.hBounds.2
-            simp [IScalarTy.numBits] at h_lt_bound
-            have h_max_val : types.MAX_INT64.val = 9223372036854775807 := by
-              unfold types.MAX_INT64; decide
-            have h_ne_val : res.fencing_token.val ≠ 9223372036854775807 := by
-              intro heq
-              apply h_neq
-              apply IScalar.eq_of_val_eq
+          · split at hr1
+            · simp at hr1
+            · rename_i h_nlt h_neq
+              have h_lt_bound : res.fencing_token.val < 2 ^ (IScalarTy.I64.numBits - 1) := res.fencing_token.hBounds.2
+              simp [IScalarTy.numBits] at h_lt_bound
+              have h_max_val : types.MAX_INT64.val = 9223372036854775807 := by
+                unfold types.MAX_INT64; decide
+              have h_ne_val : res.fencing_token.val ≠ 9223372036854775807 := by
+                intro heq
+                apply h_neq
+                apply IScalar.eq_of_val_eq
+                rw [h_max_val]
+                exact heq
+              have h_ge : 0 ≤ res.fencing_token.val := by
+                have : ¬ (res.fencing_token.val < 0) := fun hlt => h_nlt hlt
+                omega
               rw [h_max_val]
-              exact heq
-            have h_ge : 0 ≤ res.fencing_token.val := by
-              have : ¬ (res.fencing_token.val < 0) := fun hlt => h_nlt hlt
               omega
-            rw [h_max_val]
-            omega
-      obtain ⟨tok', htok, h⟩ := result_bind_eq_ok h
-      simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
-      subst h
-      have hval := i64_add_ok_val htok
-      have h1 : (1#i64).val = 1 := by decide
-      rw [h1] at hval
-      refine ⟨h_avail, rfl, h_bounds.1, h_bounds.2, hval, ?_⟩
-      dsimp only
-      omega
+        obtain ⟨tok', htok, h⟩ := result_bind_eq_ok h
+        simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
+        subst h
+        have hval := i64_add_ok_val htok
+        have h1 : (1#i64).val = 1 := by decide
+        rw [h1] at hval
+        refine ⟨h_man, h_avail, rfl, h_bounds.1, h_bounds.2, hval, ?_⟩
+        dsimp only
+        omega
 
 /-! ## 2. `fencing_saturation_disables` (`HL-THM-002`) -/
 
 /-- Ending a manual lease at `MAX_INT64` transitions the resource to `Disabled` (never `Available`),
-    and both `enable_resource` and `grant_resource` refuse `InvalidTransition` at `MAX_INT64`. -/
+    `enable_resource` refuses `InvalidTransition` at `MAX_INT64`, and `grant_resource` NEVER succeeds
+    at `MAX_INT64` (refusing `InvalidTransition` on manual pools). -/
 theorem fencing_saturation_disables (res : resource.ResourceSnapshot)
     (h_max : res.fencing_token = types.MAX_INT64) :
     (res.mode = types.PoolMode.Manual → res.state = types.ResourceState.Leased →
@@ -122,8 +132,10 @@ theorem fencing_saturation_disables (res : resource.ResourceSnapshot)
         ok (core.result.Result.Ok { res with state := types.ResourceState.Disabled })) ∧
     resource.enable_resource res =
       ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
-    resource.grant_resource res =
-      ok (core.result.Result.Err types.CoreError.InvalidTransition) := by
+    (∀ res', resource.grant_resource res ≠ ok (core.result.Result.Ok res')) ∧
+    (res.mode = types.PoolMode.Manual →
+      resource.grant_resource res =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition)) := by
   have h_not_lt_zero : ¬ (types.MAX_INT64 < 0#i64) := by
     unfold types.MAX_INT64; decide
   have h_not_lt_one : ¬ (types.MAX_INT64 < 1#i64) := by
@@ -133,49 +145,98 @@ theorem fencing_saturation_disables (res : resource.ResourceSnapshot)
     unfold resource.check_fencing_below_max
     rw [h_max]
     simp [h_not_lt_zero]
-  refine ⟨?_, ?_, ?_⟩
+  have h_manual_err : res.mode = types.PoolMode.Manual →
+      resource.grant_resource res =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition) := by
+    intro hmode
+    unfold resource.grant_resource
+    cases hs : res.state with
+    | Available =>
+      simp [hmode, resource.check_pool_mode_manual, resource.check_resource_available,
+        try_branch_ok, bind_ok, h_check_max, try_branch_err, from_residual_err]
+    | Leased | Disabled | CleanupPending | Quarantined =>
+      simp [hmode, resource.check_pool_mode_manual, resource.check_resource_available,
+        try_branch_ok, try_branch_err, bind_ok, from_residual_err]
+  refine ⟨?_, ?_, ?_, h_manual_err⟩
   · intro hmode hstate
     unfold resource.end_resource_lease
     simp [hstate, hmode, h_max, h_not_lt_one]
   · unfold resource.enable_resource
     simp [h_check_max, try_branch_err, from_residual_err, bind_ok]
-  · unfold resource.grant_resource
-    cases hs : res.state with
-    | Available =>
-      simp [resource.check_resource_available, try_branch_ok, bind_ok,
-        h_check_max, try_branch_err, from_residual_err]
-    | Leased | Disabled | CleanupPending | Quarantined =>
-      simp [resource.check_resource_available, try_branch_err, bind_ok, from_residual_err]
+  · intro res' hok
+    have hmono := fencing_strictly_monotonic res res' hok
+    rw [h_max] at hmono
+    omega
 
 /-! ## 3. `manual_single_active_lease_exclusion` (`HL-THM-003`) -/
 
-/-- A `Leased` resource can never be granted again or disabled while leased. -/
-theorem manual_single_active_lease_exclusion (res : resource.ResourceSnapshot)
-    (h_leased : res.state = types.ResourceState.Leased) :
-    resource.grant_resource res =
-      ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
-    resource.disable_resource res =
-      ok (core.result.Result.Err types.CoreError.InvalidTransition) := by
+/-- Single-active-lease exclusion (state-level and two-contender atomic-grant trace):
+    (1) Any `Leased` manual resource refuses both `grant_resource` and `disable_resource`;
+    (2) After any committed `grant_resource r0 = ok (Ok r1)`, a second `grant_resource r1`
+        ALWAYS fails with `InvalidTransition` and `r1` has strictly incremented `fencing_token`. -/
+theorem manual_single_active_lease_exclusion (res r0 r1 : resource.ResourceSnapshot) :
+    (res.mode = types.PoolMode.Manual → res.state = types.ResourceState.Leased →
+      resource.grant_resource res =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
+      resource.disable_resource res =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition)) ∧
+    (resource.grant_resource r0 = ok (core.result.Result.Ok r1) →
+      resource.grant_resource r1 =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
+      r1.fencing_token.val = r0.fencing_token.val + 1) := by
   constructor
-  · unfold resource.grant_resource
-    simp [h_leased, resource.check_resource_available, try_branch_err, bind_ok, from_residual_err]
-  · unfold resource.disable_resource
-    simp [h_leased]
+  · intro hmode h_leased
+    constructor
+    · unfold resource.grant_resource
+      simp [hmode, h_leased, resource.check_pool_mode_manual, resource.check_resource_available,
+        try_branch_ok, try_branch_err, bind_ok, from_residual_err]
+    · unfold resource.disable_resource
+      simp [h_leased]
+  · intro hgrant
+    have hmono := fencing_strictly_monotonic r0 r1 hgrant
+    have hmode1 : r1.mode = types.PoolMode.Manual := by
+      unfold resource.grant_resource at hgrant
+      obtain ⟨rm, _, hgrant⟩ := result_bind_eq_ok hgrant
+      cases rm with
+      | Err _ => simp [try_branch_err, from_residual_err] at hgrant
+      | Ok _ =>
+        simp only [try_branch_ok, bind_ok] at hgrant
+        obtain ⟨r_av, _, hgrant⟩ := result_bind_eq_ok hgrant
+        cases r_av with
+        | Err _ => simp [try_branch_err, from_residual_err] at hgrant
+        | Ok _ =>
+          simp only [try_branch_ok, bind_ok] at hgrant
+          obtain ⟨r_f, _, hgrant⟩ := result_bind_eq_ok hgrant
+          cases r_f with
+          | Err _ => simp [try_branch_err, from_residual_err] at hgrant
+          | Ok _ =>
+            simp only [try_branch_ok, bind_ok] at hgrant
+            obtain ⟨_, _, hgrant⟩ := result_bind_eq_ok hgrant
+            simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at hgrant
+            subst hgrant
+            exact hmono.1
+    refine ⟨?_, hmono.2.2.2.2.2.1⟩
+    unfold resource.grant_resource
+    simp [hmode1, hmono.2.2.1, resource.check_pool_mode_manual, resource.check_resource_available,
+      try_branch_ok, try_branch_err, bind_ok, from_residual_err]
 
 /-! ## 4. `command_pool_fail_closed` (`HL-THM-004`) -/
 
-/-- `evaluate_acquire_policy` NEVER accepts a `Command`-mode pool (refusing `AdapterRequired`
-    after duration/wait/tag checks), and `recover_resource` accepts ONLY `Command` + `Quarantined`
-    with `confirm_stopped = true`. -/
+/-- Both `evaluate_acquire_policy` AND raw `grant_resource` fail closed on `Command`-mode pools
+    (`grant_resource` unconditionally returns `AdapterRequired`), and `recover_resource` accepts
+    ONLY `Command` + `Quarantined` with `confirm_stopped = true`. -/
 theorem command_pool_fail_closed
     (inp : policy.AcquirePolicyInput) (v : policy.AcquireVerdict)
     (res res' : resource.ResourceSnapshot) (confirm : Bool) :
     (inp.pool_mode = types.PoolMode.Command →
       policy.evaluate_acquire_policy inp ≠ ok (core.result.Result.Ok v)) ∧
+    (res.mode = types.PoolMode.Command →
+      resource.grant_resource res =
+        ok (core.result.Result.Err types.CoreError.AdapterRequired)) ∧
     (resource.recover_resource res confirm = ok (core.result.Result.Ok res') →
       confirm = true ∧ res.mode = types.PoolMode.Command ∧
       res.state = types.ResourceState.Quarantined) := by
-  constructor
+  refine ⟨?_, ?_, ?_⟩
   · intro hcmd h
     unfold policy.evaluate_acquire_policy at h
     obtain ⟨r0, _, h⟩ := result_bind_eq_ok h
@@ -194,6 +255,9 @@ theorem command_pool_fail_closed
         | Ok _ =>
           simp only [try_branch_ok, bind_ok] at h
           simp [hcmd, policy.check_pool_mode_admissible, try_branch_err, from_residual_err] at h
+  · intro hcmd
+    unfold resource.grant_resource
+    simp [hcmd, resource.check_pool_mode_manual, try_branch_err, bind_ok, from_residual_err]
   · intro h
     unfold resource.recover_resource at h
     cases hconf : confirm with
@@ -398,22 +462,27 @@ theorem renewal_bounded_by_caps (inp : lease_fsm.RenewInput) (v : lease_fsm.Rene
 
 /-! ## 8. `cancel_vs_grant_mutual_exclusion` (`HL-THM-008`) -/
 
-/-- `evaluate_cancel` succeeds ONLY on non-overdue `Queued` requests (yielding `Cancelled`),
-    and ALWAYS refuses `Leased`, `Released`, `Expired`, and `Evicted` requests with
-    `RequestNotCancellable`. -/
+/-- Mutual exclusion across BOTH grant-vs-cancel race orders:
+    (1) `evaluate_cancel` succeeds ONLY on non-overdue `Queued` requests -> `Cancelled`,
+        and any resulting cancelled request can NEVER be promoted (`can_promote_waiter = false`);
+    (2) Any `Leased`/`Released`/`Expired`/`Evicted` request is ALWAYS refused `RequestNotCancellable`;
+    (3) `evaluate_cancel_with_outcome` replays the exact stored refusal code for `Refused` requests. -/
 theorem cancel_vs_grant_mutual_exclusion
-    (s s' : types.RequestState) (now deadline : Std.I64) :
+    (s s' : types.RequestState) (now deadline now2 deadline2 : Std.I64) (stored : types.CoreError) :
     (lease_fsm.evaluate_cancel s now deadline = ok (core.result.Result.Ok s') →
       s = types.RequestState.Queued ∧
       s' = types.RequestState.Cancelled ∧
-      now.val < deadline.val) ∧
+      now.val < deadline.val ∧
+      lease_fsm.can_promote_waiter s' now2 deadline2 = ok false) ∧
     ((s = types.RequestState.Leased ∨ s = types.RequestState.Released ∨
       s = types.RequestState.Expired ∨ s = types.RequestState.Evicted) →
       lease_fsm.evaluate_cancel s now deadline =
-        ok (core.result.Result.Err types.CoreError.RequestNotCancellable)) := by
-  constructor
+        ok (core.result.Result.Err types.CoreError.RequestNotCancellable)) ∧
+    (lease_fsm.evaluate_cancel_with_outcome types.RequestState.Refused now deadline stored =
+      ok (core.result.Result.Err stored)) := by
+  refine ⟨?_, ?_, ?_⟩
   · intro h
-    unfold lease_fsm.evaluate_cancel at h
+    unfold lease_fsm.evaluate_cancel lease_fsm.evaluate_cancel_with_outcome at h
     cases s with
     | Queued =>
       unfold lease_fsm.is_deadline_reached at h
@@ -425,21 +494,24 @@ theorem cancel_vs_grant_mutual_exclusion
         have hlt : now.val < deadline.val := by
           have : ¬ (now.val ≥ deadline.val) := fun hge => hnotge (by simpa using hge)
           omega
-        exact ⟨rfl, h.symm, hlt⟩
+        subst h
+        exact ⟨rfl, rfl, hlt, rfl⟩
     | Leased | Released | Expired | Evicted | Cancelled | TimedOut | Refused =>
       simp at h
   · intro hgr
     rcases hgr with rfl | rfl | rfl | rfl <;> rfl
+  · rfl
 
 /-! ## 9. `rbac_default_deny_and_ownership_isolation` (`HL-THM-009`) -/
 
-/-- Strict default-deny & ownership isolation:
+/-- Strict default-deny, missing-target existence-oracle closure, and ownership isolation:
     (1) `guest` or disabled callers are ALWAYS refused `Forbidden`;
     (2) mismatched `requester_id != sub` is ALWAYS refused `Forbidden`;
     (3) zero-role callers on a found target are ALWAYS refused `Forbidden`;
     (4) `Watcher` on a found target is ALWAYS refused `Forbidden` on every mutating action;
     (5) `Consumer` on `LeaseRenew`/`LeaseCancel`/`LeaseRelease` with `is_owner = false`
-        is ALWAYS refused `Forbidden`. -/
+        is ALWAYS refused `Forbidden`;
+    (6) callers with `global_role = None` on a missing target are ALWAYS refused `Forbidden`. -/
 theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
     (inp.is_guest_or_disabled = true →
       rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) ∧
@@ -460,8 +532,11 @@ theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
       (inp.action = types.LeaseAction.LeaseRenew ∨
        inp.action = types.LeaseAction.LeaseCancel ∨
        inp.action = types.LeaseAction.LeaseRelease) →
+      rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) ∧
+    (inp.target_found = false →
+      inp.global_role = types.EffectiveRole.None →
       rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hg
     unfold rbac.evaluate_rbac
     simp [hg, rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
@@ -504,16 +579,35 @@ theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
           try_branch_ok, bind_ok, rbac.check_found_target_authority]
         rcases hact with ha | ha | ha <;> cases inp.has_target_tag <;> simp [ha, bind_ok]
     · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
+  · intro htf hgr
+    unfold rbac.evaluate_rbac
+    cases hg : inp.is_guest_or_disabled
+    · cases hreq : inp.requester_matches_sub
+      · simp [rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
+          try_branch_ok, try_branch_err, from_residual_err, bind_ok]
+      · simp [htf, hgr, rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
+          rbac.check_missing_target_authority, try_branch_ok, bind_ok]
+    · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
 
 /-! ## 10. `last_global_admin_self_lockout_guard` (`HL-THM-010`) -/
 
-/-- Revoking a global `admin` grant when `<= 1` global admin remains ALWAYS refuses
-    `InvalidTransition` (self-lockout protection, SPEC-002 HL-RBAC-004). -/
-theorem last_global_admin_self_lockout_guard (remaining : Std.I64) (h : remaining ≤ 1#i64) :
+/-- Revoking an existing global `admin` grant when `<= 1` global admin remains ALWAYS refuses
+    `InvalidTransition`, while revoking a nonexistent grant is idempotently `Ok(false)` even
+    when `<= 1` global admin remains (SPEC-002 HL-RBAC-004). -/
+theorem last_global_admin_self_lockout_guard (is_admin : Bool) (remaining : Std.I64)
+    (h : remaining ≤ 1#i64) :
     rbac.evaluate_rbac_revoke true remaining =
-      ok (core.result.Result.Err types.CoreError.InvalidTransition) := by
-  unfold rbac.evaluate_rbac_revoke
-  simp [h]
+      ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
+    rbac.evaluate_rbac_revoke_checked true true remaining =
+      ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
+    rbac.evaluate_rbac_revoke_checked false is_admin remaining =
+      ok (core.result.Result.Ok false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold rbac.evaluate_rbac_revoke rbac.evaluate_rbac_revoke_checked
+    simp [h, try_branch_err, from_residual_err, bind_ok]
+  · unfold rbac.evaluate_rbac_revoke_checked
+    simp [h]
+  · rfl
 
 #print axioms fencing_strictly_monotonic
 #print axioms fencing_saturation_disables

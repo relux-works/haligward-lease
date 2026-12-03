@@ -24,9 +24,17 @@ pub fn check_fencing_below_max(fencing_token: i64) -> Result<(), CoreError> {
     }
 }
 
-/// Grants an available resource, incrementing its fencing token strictly by 1.
-/// Refuses any non-available resource or any resource saturated at `MAX_INT64`.
+pub fn check_pool_mode_manual(mode: PoolMode) -> Result<(), CoreError> {
+    match mode {
+        PoolMode::Manual => Ok(()),
+        PoolMode::Command => Err(CoreError::AdapterRequired),
+    }
+}
+
+/// Grants an available manual resource, incrementing its fencing token strictly by 1.
+/// Refuses command-mode pools, any non-available resource, or any resource saturated at `MAX_INT64`.
 pub fn grant_resource(res: ResourceSnapshot) -> Result<ResourceSnapshot, CoreError> {
+    check_pool_mode_manual(res.mode)?;
     check_resource_available(res.state)?;
     check_fencing_below_max(res.fencing_token)?;
     Ok(ResourceSnapshot {

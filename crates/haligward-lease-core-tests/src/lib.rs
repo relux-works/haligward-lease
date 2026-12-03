@@ -57,11 +57,19 @@ mod tests {
         fn prop_fencing_strictly_monotonic(mode in arb_pool_mode(), token in 0i64..(MAX_INT64 - 1)) {
             let snap = ResourceSnapshot { mode, state: ResourceState::Available, fencing_token: token };
             let granted = grant_resource(snap);
-            prop_assert!(granted.is_ok());
-            if let Ok(next) = granted {
-                prop_assert_eq!(next.state, ResourceState::Leased);
-                prop_assert_eq!(next.fencing_token, token + 1);
-                prop_assert!(next.fencing_token > token);
+            match mode {
+                PoolMode::Manual => {
+                    prop_assert!(granted.is_ok());
+                    if let Ok(next) = granted {
+                        prop_assert_eq!(next.state, ResourceState::Leased);
+                        prop_assert_eq!(next.fencing_token, token + 1);
+                        prop_assert!(next.fencing_token > token);
+                        prop_assert_eq!(grant_resource(next), Err(CoreError::InvalidTransition));
+                    }
+                }
+                PoolMode::Command => {
+                    prop_assert_eq!(granted, Err(CoreError::AdapterRequired));
+                }
             }
         }
 
@@ -164,6 +172,14 @@ mod tests {
             class_next_queue_seq: 1,
         });
         assert_eq!(res, Err(CoreError::AdapterRequired));
+        assert_eq!(
+            grant_resource(ResourceSnapshot {
+                mode: PoolMode::Command,
+                state: ResourceState::Available,
+                fencing_token: 0,
+            }),
+            Err(CoreError::AdapterRequired)
+        );
     }
 
     #[test]
@@ -172,5 +188,46 @@ mod tests {
         assert_eq!(evaluate_rbac_revoke(true, 0), Err(CoreError::InvalidTransition));
         assert_eq!(evaluate_rbac_revoke(true, 2), Ok(()));
         assert_eq!(evaluate_rbac_revoke(false, 1), Ok(()));
+        assert_eq!(evaluate_rbac_revoke_checked(false, true, 1), Ok(false));
+        assert_eq!(
+            evaluate_rbac_revoke_checked(true, true, 1),
+            Err(CoreError::InvalidTransition)
+        );
+        assert_eq!(evaluate_rbac_revoke_checked(true, true, 2), Ok(true));
+    }
+
+    #[test]
+    fn review_regressions_wait_renew_cancel_and_missing_target_oracle() {
+        assert_eq!(
+            check_acquire_wait_strict(WaitMode::NoWait, true, 0, DEFAULT_MAX_WAIT_NS),
+            Err(CoreError::InvalidWaitTimeout)
+        );
+        assert_eq!(
+            check_acquire_wait(WaitMode::NoWait, 1, DEFAULT_MAX_WAIT_NS),
+            Err(CoreError::InvalidWaitTimeout)
+        );
+        assert_eq!(
+            check_renew_duration_positive(0),
+            Err(CoreError::InvalidRequest)
+        );
+        assert_eq!(
+            evaluate_cancel_with_outcome(RequestState::Refused, 10, 20, CoreError::UnknownTag),
+            Err(CoreError::UnknownTag)
+        );
+        // Scoped-only caller without a global role MUST be refused Forbidden on missing target.
+        assert_eq!(
+            evaluate_rbac(RbacEvalInput {
+                is_guest_or_disabled: false,
+                requester_matches_sub: true,
+                global_role: EffectiveRole::None,
+                scoped_role: EffectiveRole::Consumer,
+                has_any_grant_for_action: true,
+                target_found: false,
+                has_target_tag: false,
+                is_owner: false,
+                action: LeaseAction::LeaseAcquire,
+            }),
+            Err(CoreError::Forbidden)
+        );
     }
 }
