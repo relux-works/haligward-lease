@@ -1,4 +1,4 @@
-//! Live transport conformance for SPEC-001..004 / CONF-001..004 / TOOL-002.
+//! Live transport conformance for SPEC-001..004 / CONF-001..004.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -2320,7 +2320,7 @@ fn unpaired_surrogates_preserve_field_specific_errors() -> TestResult {
     Ok(())
 }
 
-// Adversarial Workstream 2B regressions: SPEC-001/002/003 -> CONF-001/002/003 -> TOOL-002.
+// Adversarial Workstream 2B regressions: SPEC-001/002/003 -> CONF-001/002/003.
 #[tokio::test]
 async fn stub_discovery_disables_injected_sso_runtime() -> TestResult {
     for explicit in [false, true] {
