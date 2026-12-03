@@ -1,0 +1,14 @@
+[package]
+name = "haligward-lease-core-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+haligward-lease-core = { path = "../haligward-lease-core" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

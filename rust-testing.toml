@@ -1,0 +1,5 @@
+schema_version = 1
+timeout_seconds = 180
+proof_dir = "lean"
+proof_source = "lean/HaligwardLeaseCore"
+proof_modules = ["HaligwardLeaseCore.Proofs", "HaligwardLeaseCore.CheckAxioms"]

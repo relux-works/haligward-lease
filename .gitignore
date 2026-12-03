@@ -12,3 +12,7 @@
 !.claude/skills/swarma-lease
 .local/
 .axiloom.json
+target/
+lean/.lake/
+lean/*.llbc
+rust-test-artifacts/
