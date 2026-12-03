@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod rbac;
 pub mod scheduler;
 pub mod schema;
+pub mod seallink_adapter;
 pub mod server;
 pub mod sso_api;
 pub mod storage;
@@ -29,12 +30,13 @@ pub use config::{
 };
 pub use eviction::{EvictionDispatcher, deliver_pending_evictions, validate_callbacks};
 pub use schema::{SchemaError, ddl, verify};
+pub use seallink_adapter::{SealLinkSdkRuntime, lease_role_catalog};
 pub use server::{EvictionHook, Server};
 pub use sso_api::{
     CAP_LEASES_ACQUIRE, CAP_LEASES_EVICT, CAP_LEASES_READ, CAP_POOLS_CONFIGURE, CAP_RBAC_MANAGE,
-    CAP_RESOURCES_MANAGE, CAP_ROLES_MANAGE, CAP_SSO_APPROVE, CAP_SSO_INVITE,
-    CAP_SUPERADMIN_MANAGE, CAP_USERS_MANAGE, ExternalSsoRuntime, LEASE_CAPABILITIES, SsoCaller,
-    SsoGlobalRole, SsoHttpError, seallink_actor_id, seallink_identity, translate_seallink_scopes,
+    CAP_RESOURCES_MANAGE, CAP_ROLES_MANAGE, CAP_SSO_APPROVE, CAP_SSO_INVITE, CAP_SUPERADMIN_MANAGE,
+    CAP_USERS_MANAGE, ExternalSsoRuntime, LEASE_CAPABILITIES, SsoCaller, SsoGlobalRole,
+    SsoHttpError, seallink_actor_id, seallink_identity, translate_seallink_scopes,
 };
 pub use store::Store;
 pub use store_api::{

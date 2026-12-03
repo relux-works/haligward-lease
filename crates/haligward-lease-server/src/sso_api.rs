@@ -89,11 +89,25 @@ pub fn seallink_actor_id(sub: &str) -> String {
 }
 
 /// Translates SealLink project/pool scopes into haligward-lease RBAC grants.
-/// Maps `admin`/`pool_admin` -> `Admin`, `write`/`consumer` -> `Consumer`, `read`/`watcher` -> `Watcher`.
+/// Normalizes bare `<tag>` to `tag:<tag>` matching Go `translateSealLinkScopes`,
+/// and maps `admin`/`pool_admin` -> `Admin`, `write`/`consumer` -> `Consumer`,
+/// `read`/`watcher` -> `Watcher`.
 pub fn translate_seallink_scopes(subject: &str, scopes: &BTreeMap<String, String>) -> Vec<Grant> {
     let mut out = Vec::new();
-    for (scope, level) in scopes {
-        if !validate_scope(scope) {
+    for (raw_scope, level) in scopes {
+        let trimmed = raw_scope.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let scope = if trimmed == "*"
+            || trimmed.starts_with("tag:")
+            || trimmed.starts_with("prefix:")
+        {
+            trimmed.to_owned()
+        } else {
+            format!("tag:{trimmed}")
+        };
+        if !validate_scope(&scope) {
             continue;
         }
         let role = match level.as_str() {
@@ -105,7 +119,7 @@ pub fn translate_seallink_scopes(subject: &str, scopes: &BTreeMap<String, String
         out.push(Grant {
             subject: subject.to_owned(),
             role,
-            scope: scope.clone(),
+            scope,
             granted_by: "seallink".to_owned(),
             created_at: String::new(),
         });
@@ -135,6 +149,9 @@ pub trait ExternalSsoRuntime: Send + Sync + 'static {
     fn service_id(&self) -> &str;
     fn registry_url(&self) -> &str;
     fn network(&self) -> &str;
+    fn genesis(&self) -> &str {
+        ""
+    }
     fn authenticate_session(&self, raw_token: &str) -> Result<SsoCaller, SsoHttpError>;
     fn create_challenge(&self, body: Value) -> Result<Value, SsoHttpError>;
     fn verify_challenge(&self, body: Value) -> Result<(Value, Option<String>), SsoHttpError>;

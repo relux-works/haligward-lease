@@ -230,20 +230,15 @@ impl Server<Store> {
     /// fail-closed order: acquires `service.lock` and backs up any proven-stale socket inode
     /// before opening/recovering SQLite, restores the stale inode on any earlier failure,
     /// and opens Unix/TCP listeners only after DB recovery and bootstrap admin seeding succeed.
-    pub async fn start_daemon(config: ServerConfig) -> Result<Self, StoreError> {
+    pub async fn start_daemon(mut config: ServerConfig) -> Result<Self, StoreError> {
         if nix::unistd::geteuid().is_root() {
             return Err(StoreError::Startup("unsafe_state_path".to_owned()));
         }
         let mode = auth_provider(&config)?;
         validate_sso_config(mode, &config)?;
-        if mode != AuthProviderMode::Stub && config.seallink_runtime.is_none() {
-            return Err(StoreError::InvalidRequest);
-        }
         validate_server_callbacks(&config)?;
-        let clock: Arc<dyn crate::clock::Clock> = config
-            .clock
-            .clone()
-            .unwrap_or_else(|| Arc::new(OsClock));
+        let clock: Arc<dyn crate::clock::Clock> =
+            config.clock.clone().unwrap_or_else(|| Arc::new(OsClock));
         read_clock_sample(clock.as_ref()).map_err(|_| StoreError::ClockUnavailable)?;
         let tls = tls::prepare_tls(&config)?;
         let bootstrap = parse_bootstrap_admins(&config)?;
@@ -251,6 +246,16 @@ impl Server<Store> {
         let prepared = unix_server::prepare_bind(&socket_path, &state_dir)
             .await
             .map_err(|e| StoreError::Startup(public_startup_code(&e).to_owned()))?;
+        if mode != AuthProviderMode::Stub && config.seallink_runtime.is_none() {
+            let sso_cfg = config.clone();
+            let sso_dir = state_dir.clone();
+            let runtime = tokio::task::spawn_blocking(move || {
+                crate::SealLinkSdkRuntime::open(&sso_cfg, &sso_dir)
+            })
+            .await
+            .map_err(|_| StoreError::StorageUnavailable)??;
+            config.seallink_runtime = Some(Arc::new(runtime));
+        }
         let mut store_cfg = config.clone();
         store_cfg.state_dir = Some(state_dir);
         let store = tokio::task::spawn_blocking(move || Store::open(&store_cfg, clock))

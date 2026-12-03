@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
+seallink-sdk = { git = "https://github.com/relux-works/seallink-sso.git", rev = "b0c4a930ffb5861fbbf712228b7c78b0083a33ae", default-features = false }
 haligward-lease-core = { path = "../haligward-lease-core" }
 haligward-lease-wire = { path = "../haligward-lease-wire" }
 hex = "0.4"
