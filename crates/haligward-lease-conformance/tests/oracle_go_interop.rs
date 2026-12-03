@@ -1,0 +1,1274 @@
+#![forbid(unsafe_code)]
+//! CONF-004 `C4-06`: Rust-vs-Go oracle and bidirectional SQLite v4 interop.
+//!
+//! Builds the Go `./cmd/haligward-lease` into a private temp dir, locates the
+//! built Rust binaries (`haligward-lease`, `archon-lease`, `swarma-lease`), and
+//! drives isolated ephemeral daemons (private `/tmp` state, loopback listeners,
+//! sanitized environment). Never touches a host daemon, home state or keychain.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use haligward_lease_conformance::*;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, Uid};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const ADMIN: &str = "oracle-admin";
+const USER: &str = "oracle-user";
+const FAKE_LEASE: &str = "ffffffffffffffffffffffffffffffff";
+
+// ---------------------------------------------------------------------------
+// Binaries.
+// ---------------------------------------------------------------------------
+
+fn repo_root() -> TestResult<PathBuf> {
+    Ok(fs::canonicalize(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    )?)
+}
+
+fn rust_bin_dir() -> TestResult<PathBuf> {
+    const BINS: [&str; 3] = ["haligward-lease", "archon-lease", "swarma-lease"];
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        candidates.push(PathBuf::from(dir).join("debug"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            candidates.push(ancestor.to_owned());
+            candidates.push(ancestor.join("debug"));
+        }
+    }
+    candidates.push(repo_root()?.join("target/debug"));
+    let find = |candidates: &[PathBuf]| {
+        candidates
+            .iter()
+            .find(|dir| BINS.iter().all(|b| dir.join(b).is_file()))
+            .cloned()
+    };
+    if let Some(dir) = find(&candidates) {
+        return Ok(dir);
+    }
+    // Pre-step: build the CLI binaries when the runner did not.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .args(["build", "--bins", "-p", "haligward-lease-cli"])
+        .current_dir(repo_root()?)
+        .status()?;
+    ensure(status.success(), "cargo build --bins")?;
+    find(&candidates).ok_or_else(|| "built Rust binaries not found".into())
+}
+
+struct Bins {
+    go: PathBuf,
+    rust: PathBuf,
+}
+
+fn bins(root: &Root) -> TestResult<Bins> {
+    let go = root.join("go-haligward-lease");
+    let output = Command::new("go")
+        .args(["build", "-o"])
+        .arg(&go)
+        .arg("./cmd/haligward-lease")
+        .current_dir(repo_root()?)
+        .output()
+        .map_err(|e| format!("go toolchain unavailable: {e}"))?;
+    ensure(
+        output.status.success(),
+        format!(
+            "go build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )?;
+    let dir = rust_bin_dir()?;
+    Ok(Bins {
+        go,
+        rust: dir.join("haligward-lease"),
+    })
+}
+
+/// Removes every inherited lease/SSO variable and pins HOME to the private root.
+fn sanitized(binary: &Path, root: &Root) -> Command {
+    let mut cmd = Command::new(binary);
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy().into_owned();
+        if key.contains("_LEASE_") || key.starts_with("SEALLINK") || key == "XDG_CONFIG_HOME" {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("HOME", root.join("home"))
+        .env("HALIGWARD_LEASE_SESSION_FILE", root.join("sessions.json"))
+        .stdin(Stdio::null());
+    cmd
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral daemons.
+// ---------------------------------------------------------------------------
+
+struct Proc {
+    child: Option<Child>,
+    url: String,
+    state: PathBuf,
+    log: PathBuf,
+    name: String,
+}
+
+impl Proc {
+    fn spawn(
+        binary: &Path,
+        root: &Root,
+        name: &str,
+        state: &Path,
+        env: &[(&str, &str)],
+        bootstrap_flag: bool,
+    ) -> TestResult<Self> {
+        let secret = root.join("hmac.secret");
+        if !secret.exists() {
+            write_private(&secret, HMAC_SECRET, 0o600)?;
+        }
+        fs::create_dir_all(root.join("home"))?;
+        let port = free_port()?;
+        let log = root.join(&format!("{name}.log"));
+        let mut cmd = sanitized(binary, root);
+        cmd.arg("serve")
+            .args(["--listen", &format!("127.0.0.1:{port}")])
+            .arg("--state-dir")
+            .arg(state)
+            .arg("--socket")
+            .arg(state.join("service.sock"))
+            .arg("--hmac-secret-file")
+            .arg(&secret)
+            .args([
+                "--auth-provider",
+                "stub",
+                "--sanctuary-bin",
+                "/usr/bin/true",
+            ]);
+        if bootstrap_flag {
+            cmd.args(["--bootstrap-admin", ADMIN]);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let child = cmd
+            .stdout(fs::File::create(root.join(&format!("{name}.out")))?)
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let mut proc = Self {
+            child: Some(child),
+            url: format!("http://127.0.0.1:{port}"),
+            state: state.to_owned(),
+            log,
+            name: name.to_owned(),
+        };
+        proc.wait_ready()?;
+        Ok(proc)
+    }
+
+    fn wait_ready(&mut self) -> TestResult {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(child) = self.child.as_mut()
+                && let Some(status) = child.try_wait()?
+            {
+                return fail(format!(
+                    "{} exited early ({status}): {}",
+                    self.name,
+                    self.log_tail()
+                ));
+            }
+            if let Ok(resp) = client.get(format!("{}/healthz", self.url)).send()
+                && resp.status().is_success()
+                && self.state.join("service.sock").exists()
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return fail(format!("{} not ready: {}", self.name, self.log_tail()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn log_tail(&self) -> String {
+        fs::read_to_string(&self.log)
+            .map(|s| {
+                s.chars()
+                    .rev()
+                    .take(600)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Graceful SIGTERM shutdown; a clean exit leaves no orphan WAL sidecars.
+    fn stop(mut self) -> TestResult {
+        let mut child = self.child.take().ok_or("already stopped")?;
+        kill(Pid::from_raw(i32::try_from(child.id())?), Signal::SIGTERM)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status: ExitStatus = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return fail(format!("{} did not stop on SIGTERM", self.name));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        ensure(
+            status.success(),
+            format!("{} exit {status}: {}", self.name, self.log_tail()),
+        )
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI execution and normalization.
+// ---------------------------------------------------------------------------
+
+struct Run {
+    code: i32,
+    stdout: Vec<u8>,
+    json: Value,
+}
+
+fn cli(binary: &Path, root: &Root, words: &[String], url: &str, token: &str) -> TestResult<Run> {
+    let output = sanitized(binary, root)
+        .args(words)
+        .env("HALIGWARD_LEASE_URL", url)
+        .env("HALIGWARD_LEASE_TOKEN", token)
+        .output()?;
+    let code = output.status.code().ok_or("CLI terminated by signal")?;
+    let json = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    Ok(Run {
+        code,
+        stdout: output.stdout,
+        json,
+    })
+}
+
+fn is_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 20
+        && b.len() <= 35
+        && b.get(4) == Some(&b'-')
+        && b.get(10) == Some(&b'T')
+        && b.last() == Some(&b'Z')
+        && b.iter().take(4).all(u8::is_ascii_digit)
+}
+
+fn is_lease_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Replaces volatile JSON string values (timestamps, random lease IDs) with
+/// placeholders while preserving every other byte, including key order.
+fn normalize(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        let mut literal = String::new();
+        let mut escaped = false;
+        for d in chars.by_ref() {
+            if escaped {
+                literal.push(d);
+                escaped = false;
+            } else if d == '\\' {
+                literal.push(d);
+                escaped = true;
+            } else if d == '"' {
+                break;
+            } else {
+                literal.push(d);
+            }
+        }
+        out.push('"');
+        if is_timestamp(&literal) {
+            out.push_str("<ts>");
+        } else if is_lease_id(&literal) && literal != FAKE_LEASE {
+            out.push_str("<lease-id>");
+        } else {
+            out.push_str(&literal);
+        }
+        out.push('"');
+    }
+    out
+}
+
+/// Ordered keys of the top-level JSON object (the wire envelope).
+fn envelope_keys(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut keys = Vec::new();
+    let mut depth = 0_i32;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            '"' => {
+                let mut literal = String::new();
+                let mut escaped = false;
+                for d in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if d == '\\' {
+                        escaped = true;
+                        continue;
+                    } else if d == '"' {
+                        break;
+                    }
+                    literal.push(d);
+                }
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                if depth == 1 && chars.peek() == Some(&':') {
+                    keys.push(literal);
+                }
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Canonical (sorted-key) serialization with volatile values normalized.
+fn canonical(raw: &[u8]) -> String {
+    serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|v| serde_json::to_vec(&v).ok())
+        .map_or_else(|| normalize(raw), |bytes| normalize(&bytes))
+}
+
+// ---------------------------------------------------------------------------
+// Oracle quad: {Go, Rust} daemon x {Rust, Go} CLI with identical sequences.
+// ---------------------------------------------------------------------------
+
+struct Lane {
+    label: String,
+    daemon: Proc,
+    cli: PathBuf,
+    leases: Vec<String>,
+}
+
+struct Quad<'a> {
+    root: &'a Root,
+    lanes: Vec<Lane>,
+    tokens: (String, String),
+}
+
+impl Quad<'_> {
+    /// Runs one command on every lane; exit codes and normalized stdout bytes must match.
+    fn step(&mut self, words: &[&str], who: &str, expect_code: i32) -> TestResult<Vec<Value>> {
+        let token = match who {
+            "admin" => self.tokens.0.clone(),
+            "user" => self.tokens.1.clone(),
+            other => other.to_owned(),
+        };
+        let mut reference: Option<(String, String)> = None;
+        let mut results = Vec::new();
+        for lane in &mut self.lanes {
+            let argv: Vec<String> = words
+                .iter()
+                .map(|w| match *w {
+                    "{lease}" => lane.leases.last().cloned().unwrap_or_default(),
+                    other => other.to_owned(),
+                })
+                .collect();
+            let run = cli(&lane.cli, self.root, &argv, &lane.daemon.url, &token)?;
+            ensure_eq(
+                run.code,
+                expect_code,
+                format!(
+                    "{} exit for {words:?}: {}",
+                    lane.label,
+                    String::from_utf8_lossy(&run.stdout)
+                ),
+            )?;
+            let normalized = normalize(&run.stdout);
+            match &reference {
+                None => reference = Some((lane.label.clone(), normalized)),
+                Some((label, want)) => ensure_eq(
+                    &normalized,
+                    want,
+                    format!("{words:?}: {} vs {label}", lane.label),
+                )?,
+            }
+            if let Some(id) = run.json.pointer("/data/lease/id").and_then(Value::as_str)
+                && run.json["op"] == "lease.acquire"
+            {
+                lane.leases.push(id.to_owned());
+            }
+            results.push(run.json);
+        }
+        Ok(results)
+    }
+
+    /// Raw HTTP parity: status, envelope key order and canonical body bytes.
+    ///
+    /// Not compared, as known non-normative divergences between the Go and Rust
+    /// servers: the trailing newline Go's json.Encoder appends, the key order of
+    /// nested `data` objects (Go struct order vs sorted map keys), and
+    /// `WWW-Authenticate` on RPC routes (SPEC-003 requires it on SSO routes only).
+    /// CLI stdout, which both CLIs re-serialize, is compared byte-for-byte in `step`.
+    fn http(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> TestResult<(u16, Value)> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let mut reference: Option<(String, u16, Vec<String>, String)> = None;
+        let mut last = (0, Value::Null);
+        for lane in &self.lanes {
+            let method = reqwest::Method::from_bytes(method.as_bytes())?;
+            let mut request = client.request(method, format!("{}{path}", lane.daemon.url));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            if let Some(body) = &body {
+                request = request.body(body.clone());
+            }
+            let reply = to_reply(request.send()?)?;
+            let envelope = envelope_keys(&reply.raw);
+            let body = canonical(&reply.raw);
+            match &reference {
+                None => reference = Some((lane.label.clone(), reply.status, envelope, body)),
+                Some((label, status, want_envelope, want_body)) => {
+                    ensure_eq(
+                        reply.status,
+                        *status,
+                        format!("{path} status {} vs {label}", lane.label),
+                    )?;
+                    ensure_eq(
+                        &envelope,
+                        want_envelope,
+                        format!("{path} envelope {} vs {label}", lane.label),
+                    )?;
+                    ensure_eq(
+                        &body,
+                        want_body,
+                        format!("{path} body {} vs {label}", lane.label),
+                    )?;
+                }
+            }
+            last = (reply.status, reply.body);
+        }
+        Ok(last)
+    }
+}
+
+// C4-06: identical CLI/RPC/REST sequences against Go and Rust daemons (driven by
+// both the Rust and the Go CLI) yield identical exit codes 0/2/3/4/5/6/75,
+// byte-identical normalized JSON, identical HTTP statuses and refusal codes, the
+// 17-field audit shape, and identical audit columns in SQLite.
+#[test]
+fn c4_06_wire_cli_http_oracle_rust_vs_go() -> TestResult {
+    let root = Root::new()?;
+    let bins = bins(&root)?;
+    let mut lanes = Vec::new();
+    for (label, daemon_bin, cli_bin) in [
+        ("go-daemon/rust-cli", &bins.go, &bins.rust),
+        ("rust-daemon/rust-cli", &bins.rust, &bins.rust),
+        ("go-daemon/go-cli", &bins.go, &bins.go),
+        ("rust-daemon/go-cli", &bins.rust, &bins.go),
+    ] {
+        let short = label.replace("-daemon/", "").replace("-cli", "");
+        let daemon = Proc::spawn(daemon_bin, &root, &short, &root.join(&short), &[], true)?;
+        lanes.push(Lane {
+            label: label.to_owned(),
+            daemon,
+            cli: cli_bin.clone(),
+            leases: Vec::new(),
+        });
+    }
+    let mut q = Quad {
+        root: &root,
+        lanes,
+        tokens: (hs256(ADMIN)?, hs256(USER)?),
+    };
+    q.step(&["service", "status", "--json"], "admin", 0)?;
+    q.step(
+        &[
+            "rbac",
+            "grant",
+            "--subject",
+            USER,
+            "--role",
+            "consumer",
+            "--scope",
+            "tag:qa.pool",
+            "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &[
+            "rbac",
+            "grant",
+            "--subject",
+            "oracle-admin2",
+            "--role",
+            "admin",
+            "--scope",
+            "*",
+            "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    q.step(&["rbac", "list", "--json"], "admin", 0)?;
+    q.step(
+        &[
+            "resource", "add", "--tag", "qa.pool", "--id", "qa-01", "--mode", "manual", "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &[
+            "resource", "add", "--tag", "cmd.pool", "--id", "cmd-01", "--mode", "command", "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &["resource", "disable", "--id", "qa-01", "--json"],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &["resource", "enable", "--id", "qa-01", "--json"],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &[
+            "pool",
+            "configure",
+            "--tag",
+            "qa.pool",
+            "--max-lease",
+            "1m",
+            "--max-total-lease",
+            "4m",
+            "--max-wait",
+            "4h",
+            "--priority",
+            "2",
+            "--max-active",
+            "1",
+            "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    let granted = q.step(
+        &[
+            "lease",
+            "request",
+            "--tag",
+            "qa.pool",
+            "--duration",
+            "30s",
+            "--no-wait",
+            "--request-id",
+            "oracle-1",
+            "--json",
+        ],
+        "user",
+        0,
+    )?;
+    for g in &granted {
+        ensure_eq(&g["state"], &json!("granted"), "granted")?;
+    }
+    q.step(
+        &[
+            "lease",
+            "request",
+            "--tag",
+            "qa.pool",
+            "--duration",
+            "30s",
+            "--no-wait",
+            "--request-id",
+            "oracle-busy",
+            "--json",
+        ],
+        "user",
+        75,
+    )?;
+    q.step(
+        &[
+            "lease",
+            "request",
+            "--tag",
+            "cmd.pool",
+            "--duration",
+            "30s",
+            "--no-wait",
+            "--request-id",
+            "oracle-cmd",
+            "--json",
+        ],
+        "admin",
+        5,
+    )?;
+    q.step(
+        &["resource", "disable", "--id", "qa-01", "--json"],
+        "admin",
+        5,
+    )?;
+    q.step(
+        &[
+            "lease",
+            "renew",
+            "--id",
+            "{lease}",
+            "--duration",
+            "20s",
+            "--json",
+        ],
+        "user",
+        0,
+    )?;
+    q.step(
+        &["lease", "status", "--request-id", "oracle-1", "--json"],
+        "user",
+        0,
+    )?;
+    q.step(
+        &["queue", "status", "--tag", "qa.pool", "--json"],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &["lease", "release", "--id", "{lease}", "--json"],
+        "user",
+        0,
+    )?;
+    q.step(
+        &[
+            "lease",
+            "renew",
+            "--id",
+            "{lease}",
+            "--duration",
+            "1s",
+            "--json",
+        ],
+        "user",
+        4,
+    )?;
+    q.step(
+        &[
+            "lease",
+            "request",
+            "--tag",
+            "qa.pool",
+            "--duration",
+            "30s",
+            "--no-wait",
+            "--request-id",
+            "oracle-2",
+            "--json",
+        ],
+        "user",
+        0,
+    )?;
+    q.step(
+        &[
+            "lease", "evict", "--id", "{lease}", "--reason", "preempt", "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &["eviction", "list", "--lease-id", "{lease}", "--json"],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &["lease", "status", "--id", FAKE_LEASE, "--json"],
+        "admin",
+        3,
+    )?;
+    q.step(
+        &[
+            "resource", "add", "--tag", "qa.pool", "--id", "qa-02", "--mode", "manual", "--json",
+        ],
+        "user",
+        6,
+    )?;
+    q.step(&["service", "status", "--json"], "not-a-token", 6)?;
+    q.step(
+        &[
+            "lease",
+            "request",
+            "--tag",
+            "qa.pool",
+            "--duration",
+            "0s",
+            "--no-wait",
+            "--request-id",
+            "oracle-zero",
+            "--json",
+        ],
+        "user",
+        2,
+    )?;
+    q.step(
+        &[
+            "rbac",
+            "revoke",
+            "--subject",
+            "oracle-admin2",
+            "--role",
+            "admin",
+            "--scope",
+            "*",
+            "--json",
+        ],
+        "admin",
+        0,
+    )?;
+    q.step(
+        &[
+            "rbac",
+            "revoke",
+            "--subject",
+            ADMIN,
+            "--role",
+            "admin",
+            "--scope",
+            "*",
+            "--json",
+        ],
+        "admin",
+        5,
+    )?;
+    let history = q.step(&["history", "--limit", "100", "--json"], "admin", 0)?;
+    for h in &history {
+        let entries = array(h, "/data/entries")?;
+        ensure(!entries.is_empty(), "audit rows present")?;
+        ensure_audit_allowlist(entries)?;
+    }
+    q.step(&["service", "status", "--json"], "admin", 0)?;
+    // Raw HTTP parity (read-only or refused requests keep lanes in lockstep).
+    let admin = q.tokens.0.clone();
+    let status = frame("service.status", "", json!({}));
+    let (code, _) = q.http("POST", "/v1/rpc", None, Some(serde_json::to_vec(&status)?))?;
+    ensure_eq(code, 401, "missing bearer")?;
+    let (code, body) = q.http("POST", "/v1/rpc", Some(&admin), Some(vec![b' '; 65_537]))?;
+    ensure_eq(code, 413, "frame too large")?;
+    refused(&body, "frame_too_large")?;
+    let dup =
+        br#"{"version":1,"version":1,"type":"request","op":"service.status","data":{}}"#.to_vec();
+    let (code, body) = q.http("POST", "/v1/rpc", Some(&admin), Some(dup))?;
+    ensure_eq(code, 400, "duplicate keys")?;
+    refused(&body, "invalid_json")?;
+    let (code, _) = q.http(
+        "GET",
+        &format!("/v1/leases/{FAKE_LEASE}"),
+        Some(&admin),
+        None,
+    )?;
+    ensure_eq(code, 404, "unknown lease")?;
+    let (code, _) = q.http("GET", "/v1/status", Some(&admin), None)?;
+    ensure_eq(code, 200, "REST status")?;
+    let (code, body) = q.http("GET", "/v1/audit?limit=100", Some(&admin), None)?;
+    ensure_eq(code, 200, "REST audit")?;
+    ensure_audit_allowlist(array(&body, "/data/entries")?)?;
+    let (code, _) = q.http(
+        "POST",
+        "/v1/rpc",
+        Some(&q.tokens.1.clone()),
+        Some(serde_json::to_vec(&frame("rbac.list", "", json!({})))?),
+    )?;
+    ensure_eq(code, 403, "consumer rbac.list")?;
+    // Stop all daemons cleanly and compare the persisted audit columns.
+    let mut columns: Vec<(String, Vec<String>)> = Vec::new();
+    let lanes = std::mem::take(&mut q.lanes);
+    for lane in lanes {
+        let db_path = lane.daemon.state.join("leases.sqlite");
+        lane.daemon.stop()?;
+        let db = Connection::open(&db_path)?;
+        let mut stmt = db.prepare("SELECT name FROM pragma_table_info('audit') ORDER BY cid")?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure_eq(
+            haligward_lease_server::schema::verify(&db, Uid::effective().as_raw())?,
+            4,
+            format!("{} schema v4", lane.label),
+        )?;
+        columns.push((lane.label, names));
+    }
+    let (first_label, first) = columns.first().ok_or("columns")?;
+    for field in AUDIT_FIELDS {
+        ensure(
+            first.iter().any(|c| c == field),
+            format!("audit column {field}"),
+        )?;
+    }
+    for (label, names) in &columns {
+        ensure_eq(
+            names,
+            first,
+            format!("audit columns {label} vs {first_label}"),
+        )?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional SQLite v4 interop.
+// ---------------------------------------------------------------------------
+
+fn must(run: Run, code: i32, what: &str) -> TestResult<Value> {
+    ensure_eq(
+        run.code,
+        code,
+        format!("{what}: {}", String::from_utf8_lossy(&run.stdout)),
+    )?;
+    Ok(run.json)
+}
+
+/// Seeds pools, policies, grants and completed leases; returns the last fencing token.
+fn seed(
+    cli_bin: &Path,
+    root: &Root,
+    url: &str,
+    admin: &str,
+    user: &str,
+    tag: &str,
+) -> TestResult<i64> {
+    let a = |w: &[&str]| cli(cli_bin, root, &args(w), url, admin);
+    let u = |w: &[&str]| cli(cli_bin, root, &args(w), url, user);
+    let scope = format!("tag:{tag}");
+    must(
+        a(&[
+            "rbac",
+            "grant",
+            "--subject",
+            USER,
+            "--role",
+            "consumer",
+            "--scope",
+            &scope,
+            "--json",
+        ])?,
+        0,
+        "grant",
+    )?;
+    must(
+        a(&[
+            "resource", "add", "--tag", tag, "--id", "io-1", "--mode", "manual", "--json",
+        ])?,
+        0,
+        "add",
+    )?;
+    must(
+        a(&[
+            "pool",
+            "configure",
+            "--tag",
+            tag,
+            "--max-lease",
+            "2m",
+            "--max-total-lease",
+            "10m",
+            "--priority",
+            "1",
+            "--json",
+        ])?,
+        0,
+        "configure",
+    )?;
+    let mut token = 0;
+    for id in ["seed-1", "seed-2"] {
+        let granted = must(
+            u(&[
+                "lease",
+                "request",
+                "--tag",
+                tag,
+                "--duration",
+                "60s",
+                "--no-wait",
+                "--request-id",
+                id,
+                "--json",
+            ])?,
+            0,
+            id,
+        )?;
+        let lease = text(&granted, "/data/lease/id")?;
+        token = int(&granted, "/data/lease/fencing_token")?;
+        must(
+            u(&[
+                "lease",
+                "renew",
+                "--id",
+                &lease,
+                "--duration",
+                "90s",
+                "--json",
+            ])?,
+            0,
+            "renew",
+        )?;
+        must(
+            u(&["lease", "release", "--id", &lease, "--json"])?,
+            0,
+            "release",
+        )?;
+    }
+    Ok(token)
+}
+
+/// Opens foreign state, verifies it through every read op, then leases with a higher fence.
+fn verify_foreign(
+    cli_bin: &Path,
+    root: &Root,
+    url: &str,
+    admin: &str,
+    user: &str,
+    tag: &str,
+    previous: i64,
+) -> TestResult {
+    let a = |w: &[&str]| cli(cli_bin, root, &args(w), url, admin);
+    let u = |w: &[&str]| cli(cli_bin, root, &args(w), url, user);
+    let status = must(a(&["service", "status", "--json"])?, 0, "service status")?;
+    let pool = array(&status, "/data/pools")?
+        .iter()
+        .find(|p| p["tag"] == tag)
+        .ok_or("seeded pool missing")?;
+    let resource = array(pool, "/resources")?
+        .iter()
+        .find(|r| r["id"] == "io-1")
+        .ok_or("seeded resource missing")?;
+    ensure_eq(
+        &resource["state"],
+        &json!("available"),
+        "resource available",
+    )?;
+    ensure_eq(
+        int(resource, "/fencing_token")?,
+        previous,
+        "persisted fence",
+    )?;
+    must(
+        a(&["queue", "status", "--tag", tag, "--json"])?,
+        0,
+        "queue status",
+    )?;
+    let history = must(a(&["history", "--limit", "100", "--json"])?, 0, "history")?;
+    let entries = array(&history, "/data/entries")?;
+    ensure_audit_allowlist(entries)?;
+    ensure(
+        entries
+            .iter()
+            .filter(|e| e["operation"] == "lease.release")
+            .count()
+            >= 2,
+        "foreign audit rows readable",
+    )?;
+    let grants = must(a(&["rbac", "list", "--json"])?, 0, "rbac list")?;
+    ensure(
+        array(&grants, "/data/grants")?
+            .iter()
+            .any(|g| g["subject"] == USER && g["role"] == "consumer"),
+        "foreign grant readable",
+    )?;
+    ensure(
+        array(&grants, "/data/grants")?
+            .iter()
+            .any(|g| g["subject"] == ADMIN && g["role"] == "admin" && g["scope"] == "*"),
+        "foreign bootstrap admin readable",
+    )?;
+    let granted = must(
+        u(&[
+            "lease",
+            "request",
+            "--tag",
+            tag,
+            "--duration",
+            "60s",
+            "--no-wait",
+            "--request-id",
+            "after-handoff",
+            "--json",
+        ])?,
+        0,
+        "acquire after handoff",
+    )?;
+    let fence = int(&granted, "/data/lease/fencing_token")?;
+    ensure(
+        fence > previous,
+        format!("fencing {fence} > foreign {previous}"),
+    )?;
+    let lease = text(&granted, "/data/lease/id")?;
+    must(
+        u(&[
+            "lease",
+            "renew",
+            "--id",
+            &lease,
+            "--duration",
+            "90s",
+            "--json",
+        ])?,
+        0,
+        "renew after handoff",
+    )?;
+    must(
+        u(&["lease", "release", "--id", &lease, "--json"])?,
+        0,
+        "release after handoff",
+    )?;
+    // Replaying a foreign terminal request is an immutable terminal refusal, not a new grant.
+    let replay = u(&[
+        "lease",
+        "request",
+        "--tag",
+        tag,
+        "--duration",
+        "60s",
+        "--no-wait",
+        "--request-id",
+        "seed-1",
+        "--json",
+    ])?;
+    ensure_eq(replay.code, 4, "foreign request replay")?;
+    refused(&replay.json, "lease_released")
+}
+
+// C4-06: Go state opened by Rust (A) and Rust state opened by Go (B), with service,
+// queue, audit and RBAC reads plus a new lease whose fence exceeds the foreign one.
+#[test]
+fn c4_06_bidirectional_sqlite_v4_interop() -> TestResult {
+    let root = Root::new()?;
+    let bins = bins(&root)?;
+    let admin = hs256(ADMIN)?;
+    let user = hs256(USER)?;
+    for (direction, first, second) in [
+        ("go-to-rust", &bins.go, &bins.rust),
+        ("rust-to-go", &bins.rust, &bins.go),
+    ] {
+        let state = root.join(&format!("{direction}-state"));
+        let writer = Proc::spawn(
+            first,
+            &root,
+            &format!("{direction}-writer"),
+            &state,
+            &[],
+            true,
+        )?;
+        let tag = "io.pool";
+        let previous = seed(first, &root, &writer.url, &admin, &user, tag)?;
+        ensure_eq(previous, 2, format!("{direction}: two seeded grants"))?;
+        writer.stop()?;
+        // WAL sidecars may persist beside the database; a hot rollback journal may not.
+        ensure(
+            !state.join("leases.sqlite-journal").exists(),
+            format!("{direction}: clean shutdown left a hot journal"),
+        )?;
+        // The reader opens the writer's files exactly as left (no checkpoint in between).
+        let reader = Proc::spawn(
+            second,
+            &root,
+            &format!("{direction}-reader"),
+            &state,
+            &[],
+            true,
+        )?;
+        verify_foreign(second, &root, &reader.url, &admin, &user, tag, previous)?;
+        reader.stop()?;
+        ensure_eq(
+            haligward_lease_server::schema::verify(
+                &Connection::open(state.join("leases.sqlite"))?,
+                Uid::effective().as_raw(),
+            )?,
+            4,
+            format!("{direction}: shared state remains schema v4"),
+        )?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Backwards-compatible binaries and environment precedence.
+// ---------------------------------------------------------------------------
+
+/// (name, binary, environment, expected exit code)
+type EnvCase<'a> = (&'a str, &'a Path, Vec<(&'a str, String)>, i32);
+
+fn env_cli(binary: &Path, root: &Root, env: &[(&str, &str)]) -> TestResult<Run> {
+    let mut cmd = sanitized(binary, root);
+    cmd.args(["service", "status", "--json"]);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output()?;
+    Ok(Run {
+        code: output.status.code().ok_or("signal")?,
+        json: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+        stdout: output.stdout,
+    })
+}
+
+// C4-06 / HL-COMPAT: archon-lease and swarma-lease run against the live Rust daemon
+// and honour HALIGWARD_LEASE_* > ARCHON_LEASE_* > SWARMA_LEASE_* for URL, token and
+// serve-time bootstrap admin.
+#[test]
+fn c4_06_compat_binaries_and_env_precedence() -> TestResult {
+    let root = Root::new()?;
+    let dir = rust_bin_dir()?;
+    let (rust, archon, swarma) = (
+        dir.join("haligward-lease"),
+        dir.join("archon-lease"),
+        dir.join("swarma-lease"),
+    );
+    // archon-lease serves; bootstrap admin comes from env with HALIGWARD > ARCHON precedence.
+    let daemon = Proc::spawn(
+        &archon,
+        &root,
+        "compat",
+        &root.join("compat-state"),
+        &[
+            ("HALIGWARD_LEASE_BOOTSTRAP_ADMIN", ADMIN),
+            ("ARCHON_LEASE_BOOTSTRAP_ADMIN", "archon-only-admin"),
+            ("SWARMA_LEASE_BOOTSTRAP_ADMIN", "swarma-only-admin"),
+        ],
+        false,
+    )?;
+    let url = daemon.url.clone();
+    let dead = format!("http://127.0.0.1:{}", free_port()?);
+    let admin = hs256(ADMIN)?;
+    let grants = cli(
+        &rust,
+        &root,
+        &args(&["rbac", "list", "--json"]),
+        &url,
+        &admin,
+    )?;
+    ensure_eq(grants.code, 0, "rbac list")?;
+    let subjects: Vec<&str> = array(&grants.json, "/data/grants")?
+        .iter()
+        .filter_map(|g| g["subject"].as_str())
+        .collect();
+    ensure_eq(subjects, vec![ADMIN], "HALIGWARD bootstrap env wins")?;
+    let cases: Vec<EnvCase> = vec![
+        (
+            "archon env",
+            &archon,
+            vec![
+                ("ARCHON_LEASE_URL", url.clone()),
+                ("ARCHON_LEASE_TOKEN", admin.clone()),
+            ],
+            0,
+        ),
+        (
+            "swarma env",
+            &swarma,
+            vec![
+                ("SWARMA_LEASE_URL", url.clone()),
+                ("SWARMA_LEASE_TOKEN", admin.clone()),
+            ],
+            0,
+        ),
+        (
+            "HALIGWARD token beats ARCHON",
+            &archon,
+            vec![
+                ("HALIGWARD_LEASE_URL", url.clone()),
+                ("HALIGWARD_LEASE_TOKEN", "bogus".into()),
+                ("ARCHON_LEASE_TOKEN", admin.clone()),
+            ],
+            6,
+        ),
+        (
+            "blank HALIGWARD falls through to ARCHON",
+            &swarma,
+            vec![
+                ("ARCHON_LEASE_URL", url.clone()),
+                ("HALIGWARD_LEASE_TOKEN", "  ".into()),
+                ("ARCHON_LEASE_TOKEN", admin.clone()),
+                ("SWARMA_LEASE_TOKEN", "bogus".into()),
+            ],
+            0,
+        ),
+        (
+            "ARCHON URL beats SWARMA",
+            &swarma,
+            vec![
+                ("ARCHON_LEASE_URL", url.clone()),
+                ("SWARMA_LEASE_URL", dead.clone()),
+                ("SWARMA_LEASE_TOKEN", admin.clone()),
+            ],
+            0,
+        ),
+        (
+            "HALIGWARD URL beats ARCHON",
+            &rust,
+            vec![
+                ("HALIGWARD_LEASE_URL", dead.clone()),
+                ("ARCHON_LEASE_URL", url.clone()),
+                ("ARCHON_LEASE_TOKEN", admin.clone()),
+            ],
+            69,
+        ),
+    ];
+    for (name, binary, env, code) in cases {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let run = env_cli(binary, &root, &env)?;
+        ensure_eq(
+            run.code,
+            code,
+            format!("{name}: {}", String::from_utf8_lossy(&run.stdout)),
+        )?;
+        if code == 0 {
+            ensure_eq(&run.json["op"], &json!("service.status"), name)?;
+            ok_state(&run.json, "ok")?;
+        }
+        ensure(
+            !contains_bytes(&run.stdout, admin.as_bytes()),
+            "token echoed",
+        )?;
+    }
+    daemon.stop()
+}
