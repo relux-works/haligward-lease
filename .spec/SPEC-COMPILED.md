@@ -1,7 +1,7 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `220`
+- **Board Sequence (`board_seq`):** `273`
 - **Published Nodes:** `9` (`14` support edges)
 
 ## Table of Contents
@@ -561,7 +561,7 @@ All routes in this section MUST emit `Content-Type: application/json` and `Cache
 
 ### SPEC-004: Verified Rust + Lean 4 Core Architecture, Formal Safety Theorems & Dual-Implementation Parity
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r1` (`rev_43iwikxmqilzk544vd4ptz6xda`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r3` (`rev_wrv37zysckmemewfov24ecnleu`)
 - **Grounded On:** `AXIOM-001`, `SPEC-001`, `SPEC-002`, `SPEC-003`
 - **Supports:** `CONF-004`
 
@@ -645,7 +645,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 
 | Gate | Artifact / Tool | Verification Command | Required Verdict |
 | --- | --- | --- | --- |
-| Formal Proof & Axiom Gate | `CONF-004` (`C4-01`, `C4-02`) | `./scripts/verify-lean.sh` & `rust-test proof` on `work-mac` | 10/10 theorems, `0 sorry`, `{propext, Classical.choice, Quot.sound}` only |
+| Formal Proof & Axiom Gate | `CONF-004` (`C4-01`, `C4-02`) | `./scripts/verify-lean.sh` & `rust-test proof` on build host | 10/10 theorems, `0 sorry`, `{propext, Classical.choice, Quot.sound}` only |
 | Lint & Static Gate | `TOOL-002` | `cargo clippy --workspace --all-targets -- -D warnings` | EXIT `0` (`unsafe_code=forbid`, `unwrap/expect/panic=deny`) |
 | Workspace & Oracle Conformance | `CONF-001..004` (`C4-03..C4-06`) | `cargo test --workspace --all-targets && cargo test --workspace --doc && CGO_ENABLED=1 go test -race -count=1 ./...` | 100% PASS |
 | Epistemic Graph Gate | Board Validation | `axiloom validate --strict` | `0 error(s), 0 warning(s)` |
@@ -755,7 +755,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r1` (`rev_fegrmd4cr5t74ny7uzqp7nfyrq`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `5` · **Revision:** `r1` (`rev_fegrmd4cr5t74ny7uzqp7nfyrq`)
 - **Grounded On:** `SPEC-004`
 
 ## 1. Purpose & Runner Binding
