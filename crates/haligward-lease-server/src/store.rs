@@ -31,7 +31,7 @@ impl From<ClockError> for StoreError {
 }
 impl From<crate::schema::SchemaError> for StoreError {
     fn from(_: crate::schema::SchemaError) -> Self {
-        Self::StorageUnavailable
+        Self::Startup("state_incompatible".into())
     }
 }
 impl From<serde_json::Error> for StoreError {
@@ -390,6 +390,9 @@ impl LeaseStore for Store {
         }))
     }
     fn history(&self, limit: i64, before: Option<i64>) -> StoreOutcome {
+        if !(1..=100).contains(&limit) || !before.is_none_or(|b| b > 0) {
+            return StoreOutcome::error("invalid_request");
+        }
         outcome(self.read(|db| {
             let mut entries = rows(db, "SELECT * FROM audit WHERE (?1 IS NULL OR sequence<?1) ORDER BY sequence DESC LIMIT ?2", params![before,limit])?;
             entries.reverse();
@@ -397,11 +400,13 @@ impl LeaseStore for Store {
         }))
     }
     fn eviction_list(&self, lease_id: Option<&str>, limit: i64) -> StoreOutcome {
-        if !(1..=100).contains(&limit) {
+        if !(1..=100).contains(&limit)
+            || !lease_id.is_none_or(|id| !id.is_empty() && haligward_lease_wire::valid_lease_id(id))
+        {
             return StoreOutcome::error("invalid_request");
         }
         outcome(self.read(|db| {
-            let deliveries = rows(db, "SELECT * FROM eviction_deliveries WHERE (?1 IS NULL OR lease_id=?1) ORDER BY id DESC LIMIT ?2", params![lease_id.filter(|s| !s.is_empty()),limit])?;
+            let deliveries = rows(db, "SELECT * FROM eviction_deliveries WHERE (?1 IS NULL OR lease_id=?1) ORDER BY id DESC LIMIT ?2", params![lease_id,limit])?;
             Ok(ok("ok", json!({"deliveries":deliveries})))
         }))
     }
@@ -459,14 +464,35 @@ impl LeaseStore for Store {
         attempts: i64,
         last_error_code: Option<&str>,
     ) -> Result<()> {
-        if !matches!(status, "delivered" | "failed") || attempts < 1 {
+        if !matches!(
+            (status, last_error_code),
+            ("delivered", None)
+                | (
+                    "failed",
+                    Some(
+                        "http_status"
+                            | "connect_failed"
+                            | "timeout"
+                            | "exec_failed"
+                            | "unconfigured"
+                    )
+                )
+        ) || attempts < 1
+        {
             return Err(StoreError::InvalidRequest);
         }
         // Delivery must still be recorded if the injected clock becomes unavailable.
-        self.read(|db| {
-            let at = self.sample().and_then(|s| Ok(s.wall_timestamp()?)).or_else(|_| crate::clock::system_time_to_rfc3339(std::time::SystemTime::now()).map_err(StoreError::from))?;
-            db.execute("UPDATE eviction_deliveries SET status=?,attempts=?,last_error_code=?,updated_at=? WHERE id=? AND status='pending'", params![status,attempts,last_error_code,at,id])?;
-            Ok(())
-        })
+        let mut db = self.db.lock().map_err(|_| StoreError::StorageUnavailable)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let at = self
+            .sample()
+            .and_then(|s| Ok(s.wall_timestamp()?))
+            .or_else(|_| {
+                crate::clock::system_time_to_rfc3339(std::time::SystemTime::now())
+                    .map_err(StoreError::from)
+            })?;
+        tx.execute("UPDATE eviction_deliveries SET status=?,attempts=?,last_error_code=?,updated_at=? WHERE id=? AND status='pending'", params![status,attempts,last_error_code,at,id])?;
+        tx.commit()?;
+        Ok(())
     }
 }

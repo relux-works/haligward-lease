@@ -2,7 +2,10 @@
 use haligward_lease_core::{
     DEFAULT_MAX_LEASE_NS, DEFAULT_MAX_WAIT_NS, PoolPolicyBounds, validate_pool_policy,
 };
-use haligward_lease_wire::{PoolPolicyRecord, valid_requester_id, valid_tag_or_resource_id};
+use haligward_lease_wire::{
+    PoolPolicyRecord, valid_hook_name_or_clear, valid_requester_id, valid_tag_or_resource_id,
+    valid_webhook_url,
+};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -82,7 +85,19 @@ pub(crate) fn can_grant(db: &Connection, tag: &str, class: Option<&str>) -> Resu
     }
 }
 pub(crate) fn configure(store: &Store, input: PoolPolicyInput) -> StoreOutcome {
-    if !valid_requester_id(&input.requester_id) || !valid_tag_or_resource_id(&input.tag) {
+    if !valid_requester_id(&input.requester_id)
+        || !valid_tag_or_resource_id(&input.tag)
+        || input
+            .default_webhook_url
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && !valid_webhook_url(v))
+        || [
+            &input.default_sanctuary_supervisor,
+            &input.default_callback_name,
+        ]
+        .into_iter()
+        .any(|v| v.as_deref().is_some_and(|v| !valid_hook_name_or_clear(v)))
+    {
         return StoreOutcome::error("invalid_request");
     }
     outcome(store.transaction(true, |db,sample,events| {

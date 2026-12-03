@@ -19,6 +19,9 @@ fn unsafe_path() -> StoreError {
 /// state directory in compatibility order. The account database is the only
 /// source of the default home directory.
 pub fn resolve_state_dir(config: &ServerConfig) -> Result<PathBuf> {
+    if Uid::effective().is_root() {
+        return Err(unsafe_path());
+    }
     if let Some(path) = config
         .state_dir
         .as_ref()
@@ -103,8 +106,11 @@ pub fn ensure_state_dir(path: &Path, owner_uid: u32) -> Result<()> {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(unsafe_path());
         }
-        if last && (metadata.uid() != owner_uid || metadata.mode() & 0o7777 != 0o700) {
+        if last && metadata.uid() != owner_uid {
             return Err(unsafe_path());
+        }
+        if last && metadata.mode() & 0o7777 != 0o700 {
+            return Err(StoreError::Startup("permissions_invalid".into()));
         }
     }
     Ok(())
@@ -113,12 +119,11 @@ pub fn ensure_state_dir(path: &Path, owner_uid: u32) -> Result<()> {
 /// Verify a database or SQLite sidecar before it is opened.
 pub fn check_owned_file(path: &Path, owner_uid: u32) -> Result<()> {
     let metadata = fs::symlink_metadata(path).map_err(|_| unsafe_path())?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.uid() != owner_uid
-        || metadata.mode() & 0o7777 != 0o600
-    {
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.uid() != owner_uid {
         return Err(unsafe_path());
+    }
+    if metadata.mode() & 0o7777 != 0o600 {
+        return Err(StoreError::Startup("permissions_invalid".into()));
     }
     Ok(())
 }
@@ -138,7 +143,7 @@ fn sidecars(dir: &Path, uid: u32, exists: bool) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
         let path = dir.join(format!("leases.sqlite{suffix}"));
         match fs::symlink_metadata(&path) {
-            Ok(_) if !exists || suffix == "-journal" => return Err(StoreError::StorageUnavailable),
+            Ok(_) if !exists || suffix == "-journal" => return Err(state_corrupt()),
             Ok(_) => check_owned_file(&path, uid)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(unsafe_path()),
@@ -147,7 +152,12 @@ fn sidecars(dir: &Path, uid: u32, exists: bool) -> Result<()> {
     Ok(())
 }
 
+fn state_corrupt() -> StoreError {
+    StoreError::Startup("state_corrupt".into())
+}
+
 fn cleanup_bootstrap(dir: &Path, uid: u32) -> Result<()> {
+    let mut bases = std::collections::BTreeSet::new();
     for entry in fs::read_dir(dir).map_err(|_| unsafe_path())? {
         let entry = entry.map_err(|_| unsafe_path())?;
         let name = entry.file_name();
@@ -155,27 +165,86 @@ fn cleanup_bootstrap(dir: &Path, uid: u32) -> Result<()> {
         let Some(nonce) = name.strip_prefix(".leases.sqlite.init-") else {
             continue;
         };
-        let nonce = nonce.strip_suffix("-journal").unwrap_or(nonce);
+        let nonce = ["-journal", "-wal", "-shm"]
+            .into_iter()
+            .find_map(|suffix| nonce.strip_suffix(suffix))
+            .unwrap_or(nonce);
         if !haligward_lease_wire::valid_lease_id(nonce) {
-            return Err(StoreError::StorageUnavailable);
+            return Err(state_corrupt());
         }
-        let base = dir.join(format!(".leases.sqlite.init-{nonce}"));
-        for suffix in ["-wal", "-shm", "-journal", ""] {
-            let path = base.with_file_name(format!(".leases.sqlite.init-{nonce}{suffix}"));
+        bases.insert(format!(".leases.sqlite.init-{nonce}"));
+    }
+    // Preflight the entire recovery set before removing even a valid journal.
+    let mut removable = Vec::new();
+    for base in bases {
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let path = dir.join(format!("{base}{suffix}"));
             match fs::symlink_metadata(&path) {
-                Ok(_) if matches!(suffix, "-wal" | "-shm") => {
-                    return Err(StoreError::StorageUnavailable);
-                }
+                Ok(_) if matches!(suffix, "-wal" | "-shm") => return Err(state_corrupt()),
                 Ok(_) => {
                     check_owned_file(&path, uid)?;
-                    fs::remove_file(path).map_err(|_| StoreError::StorageUnavailable)?;
+                    removable.push(path);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(_) => return Err(unsafe_path()),
             }
         }
     }
+    for path in removable {
+        fs::remove_file(path).map_err(|_| state_corrupt())?;
+    }
     Ok(())
+}
+
+// SchemaError intentionally has no detail. Diagnose its refusal here without
+// weakening the canonical verifier or changing its public contract.
+fn verify_schema(db: &Connection, uid: u32) -> Result<u32> {
+    if let Ok(version) = schema::verify(db, uid) {
+        return Ok(version);
+    }
+    let incompatible = || StoreError::Startup("state_incompatible".into());
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| state_corrupt())?;
+    let ddl = schema::ddl(version).map_err(|_| incompatible())?;
+    let integrity: String = db
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|_| state_corrupt())?;
+    if integrity != "ok" {
+        return Err(state_corrupt());
+    }
+    fn definitions(db: &Connection) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = db.prepare("SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, String>(2)?
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(&ddl)?;
+    if definitions(db)? != definitions(&expected)? {
+        return Err(incompatible());
+    }
+    let owner: u32 = db
+        .query_row(
+            "SELECT owner_uid FROM settings WHERE singleton_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| state_corrupt())?;
+    if owner != uid {
+        return Err(unsafe_path());
+    }
+    // With canonical structure and ownership, verification failed on data,
+    // integrity, foreign keys, or boot epochs: all are corrupt state.
+    Err(state_corrupt())
 }
 
 pub(crate) fn seed_classes(db: &Connection, at: &str) -> Result<()> {
@@ -232,7 +301,7 @@ fn bootstrap(dir: &Path, uid: u32, clock: &dyn Clock) -> Result<()> {
                 params![resource, tag, at, at],
             )?;
         }
-        schema::verify(&tx, uid)?;
+        verify_schema(&tx, uid)?;
         tx.commit()?;
         db.close().map_err(|_| StoreError::StorageUnavailable)?;
         file.sync_all()
@@ -252,6 +321,16 @@ fn bootstrap(dir: &Path, uid: u32, clock: &dyn Clock) -> Result<()> {
 /// Open only a verified private database. Migration and boot recovery share one
 /// immediate transaction, so a failed clock sample or recovery rolls both back.
 pub(crate) fn open_database(config: &ServerConfig, clock: &dyn Clock) -> Result<Connection> {
+    if Uid::effective().is_root() {
+        return Err(unsafe_path());
+    }
+    open_database_inner(config, clock).map_err(|error| match error {
+        StoreError::StorageUnavailable => state_corrupt(),
+        other => other,
+    })
+}
+
+fn open_database_inner(config: &ServerConfig, clock: &dyn Clock) -> Result<Connection> {
     let dir = resolve_state_dir(config)?;
     let uid = Uid::effective().as_raw();
     ensure_state_dir(&dir, uid)?;
@@ -276,11 +355,11 @@ pub(crate) fn open_database(config: &ServerConfig, clock: &dyn Clock) -> Result<
         migrate(&tx, uid)?;
         let sample = read_clock_sample(clock)?;
         recover_boot(&tx, &sample)?;
-        schema::verify(&tx, uid)?;
+        verify_schema(&tx, uid)?;
         tx.commit()?;
     }
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
-    schema::verify(&db, uid)?;
+    verify_schema(&db, uid)?;
     sidecars(&dir, uid, true)?;
     Ok(db)
 }
@@ -296,7 +375,7 @@ fn recover_boot(db: &Connection, sample: &ClockSample) -> Result<()> {
 }
 
 fn migrate(db: &Connection, uid: u32) -> Result<()> {
-    let mut version = schema::verify(db, uid)?;
+    let mut version = verify_schema(db, uid)?;
     if version == 1 {
         db.execute_batch("ALTER TABLE settings RENAME TO settings_v1;")?;
         let ddl = schema::ddl(2)?;
@@ -306,15 +385,15 @@ fn migrate(db: &Connection, uid: u32) -> Result<()> {
             .ok_or(StoreError::StorageUnavailable)?;
         db.execute_batch(settings)?;
         db.execute_batch("INSERT INTO settings SELECT singleton_id,2,owner_uid,max_lease_ns,14400000000000,boot_session_id,created_at FROM settings_v1; DROP TABLE settings_v1; PRAGMA user_version=2;")?;
-        version = schema::verify(db, uid)?;
+        version = verify_schema(db, uid)?;
     }
     if version == 2 {
         migrate_v2(db)?;
-        version = schema::verify(db, uid)?;
+        version = verify_schema(db, uid)?;
     }
     if version == 3 {
         migrate_v3(db)?;
-        schema::verify(db, uid)?;
+        verify_schema(db, uid)?;
     }
     Ok(())
 }

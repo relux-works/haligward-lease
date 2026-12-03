@@ -1,39 +1,172 @@
 //! Delivery of eviction notices to configured hooks.
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use haligward_lease_wire::{valid_short_id, valid_webhook_url};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{DEFAULT_HOOK_TIMEOUT, ServerConfig};
 use crate::store_api::{LeaseStore, PendingEvictionJob};
 
-/// Deliver the current pending batch and persist each outcome.
-pub async fn deliver_pending_evictions<S: LeaseStore + ?Sized>(store: &S, config: &ServerConfig) {
-    let Ok(jobs) = store.pending_eviction_jobs() else {
-        return;
-    };
-    for job in jobs {
-        let (attempts, result) = deliver(&job, config).await;
-        let (status, code) = match result {
-            Ok(()) => ("delivered", None),
-            Err(code) => ("failed", Some(code)),
-        };
-        let _ = store.record_eviction_result(job.id, status, attempts, code);
+/// One dispatcher per store, shared by all polling callers. Database work runs
+/// on blocking workers; the eight permits cover delivery and outcome recording.
+pub struct EvictionDispatcher<S: LeaseStore + ?Sized> {
+    store: Arc<S>,
+    config: Arc<ServerConfig>,
+    client: reqwest::Client,
+    semaphore: Arc<Semaphore>,
+    in_flight: Mutex<HashSet<i64>>,
+    cancellation: CancellationToken,
+    tasks: tokio::sync::Mutex<JoinSet<i64>>,
+}
+
+impl<S: LeaseStore + ?Sized + 'static> EvictionDispatcher<S> {
+    pub fn new(store: Arc<S>, config: &ServerConfig) -> Result<Self, reqwest::Error> {
+        // An injected client has an opaque redirect policy. Build our own so a
+        // signed payload can never be forwarded to a redirect destination.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            store,
+            config: Arc::new(config.clone()),
+            client,
+            semaphore: Arc::new(Semaphore::new(8)),
+            in_flight: Mutex::new(HashSet::new()),
+            cancellation: CancellationToken::new(),
+            tasks: tokio::sync::Mutex::new(JoinSet::new()),
+        })
     }
+
+    /// Enqueue a pending snapshot without redelivering jobs from earlier polls.
+    pub async fn dispatch_pending(&self) {
+        let mut tasks = self.tasks.lock().await;
+        if self.cancellation.is_cancelled() {
+            return;
+        }
+        // Only retire IDs before fetching a new snapshot. Retiring them inside
+        // delivery tasks would race a snapshot that still contained those IDs.
+        while let Some(result) = tasks.try_join_next() {
+            if let Ok(id) = result {
+                self.in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
+        }
+        let store = self.store.clone();
+        let Ok(Ok(jobs)) = tokio::task::spawn_blocking(move || store.pending_eviction_jobs()).await
+        else {
+            return;
+        };
+        for job in jobs {
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            let inserted = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(job.id);
+            if !inserted {
+                continue;
+            }
+            let store = self.store.clone();
+            let config = self.config.clone();
+            let client = self.client.clone();
+            let semaphore = self.semaphore.clone();
+            let cancellation = self.cancellation.clone();
+            tasks.spawn(async move {
+                let id = job.id;
+                let _permit = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return id,
+                    permit = semaphore.acquire_owned() => match permit { Ok(p) => p, Err(_) => return id },
+                };
+                let (attempts, result) = deliver(&job, &config, &client).await;
+                let (status, code) = match result {
+                    Ok(()) => ("delivered", None),
+                    Err(code) => ("failed", Some(code)),
+                };
+                let _ = tokio::task::spawn_blocking(move || store.record_eviction_result(id, status, attempts, code)).await;
+                id
+            });
+        }
+    }
+
+    /// Finish the currently queued batch. New dispatches wait for this join.
+    pub async fn join(&self) {
+        let mut tasks = self.tasks.lock().await;
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(id) = result {
+                self.in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
+        }
+    }
+
+    /// Stop admitting jobs, cancel queued deliveries, and join started work.
+    pub async fn stop(&self) {
+        self.cancellation.cancel();
+        self.join().await;
+    }
+}
+
+/// Deliver a single batch. Repeated/overlapping polls should share a dispatcher
+/// and use `dispatch_pending` followed by `stop` at shutdown.
+pub async fn deliver_pending_evictions<S: LeaseStore + ?Sized + 'static>(
+    store: Arc<S>,
+    config: &ServerConfig,
+) {
+    if let Ok(dispatcher) = EvictionDispatcher::new(store, config) {
+        dispatcher.dispatch_pending().await;
+        dispatcher.join().await;
+        dispatcher.stop().await;
+    }
+}
+
+/// Validate the callback allowlist using the same grammar as the Go server.
+pub fn validate_callbacks(callbacks: &BTreeMap<String, Vec<String>>) -> Result<(), &'static str> {
+    for (name, argv) in callbacks {
+        if !valid_short_id(name)
+            || argv.first().is_none_or(|p| !Path::new(p).is_absolute())
+            || argv.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err("invalid_request");
+        }
+    }
+    Ok(())
 }
 
 async fn deliver(
     job: &PendingEvictionJob,
     config: &ServerConfig,
+    client: &reqwest::Client,
 ) -> (i64, Result<(), &'static str>) {
+    let valid_target = match job.channel.as_str() {
+        "webhook" => valid_webhook_url(&job.target),
+        "sanctuary_holder" | "sanctuary_supervisor" | "callback" => valid_short_id(&job.target),
+        _ => false,
+    };
+    if !valid_target {
+        return (1, Err("unconfigured"));
+    }
     let Ok(payload) = serde_json::to_vec(&job.notice) else {
-        return (1, Err("invalid_request"));
+        return (1, Err("exec_failed"));
     };
     let duration = if config.hook_timeout.is_zero() {
         DEFAULT_HOOK_TIMEOUT
@@ -41,18 +174,21 @@ async fn deliver(
         config.hook_timeout
     };
     match job.channel.as_str() {
-        "webhook" => webhook(job, config, &payload, duration).await,
+        "webhook" => webhook(job, config, client, &payload, duration).await,
         "sanctuary_holder" | "sanctuary_supervisor" => {
             if let Some(notifier) = &config.sanctuary_notifier {
                 let notifier = notifier.clone();
                 let target = job.target.clone();
                 let notice = job.notice.clone();
                 let prompt = String::from_utf8_lossy(&payload).into_owned();
-                let result = timeout(
-                    duration,
-                    tokio::task::spawn_blocking(move || notifier.notify(&target, &notice, &prompt)),
-                )
-                .await;
+                let mut task =
+                    tokio::task::spawn_blocking(move || notifier.notify(&target, &notice, &prompt));
+                let result = timeout(duration, &mut task).await;
+                if result.is_err() {
+                    // Synchronous notifiers cannot be forcibly cancelled. Keep
+                    // their permit and join them before shutdown can complete.
+                    let _ = task.await;
+                }
                 return (
                     1,
                     match result {
@@ -116,10 +252,10 @@ async fn deliver(
 async fn webhook(
     job: &PendingEvictionJob,
     config: &ServerConfig,
+    client: &reqwest::Client,
     payload: &[u8],
     duration: Duration,
 ) -> (i64, Result<(), &'static str>) {
-    let client = config.http_client.clone().unwrap_or_default();
     for attempt in 1..=2 {
         let mut request = client
             .post(&job.target)
@@ -142,21 +278,38 @@ async fn webhook(
                 .header("X-Haligward-Lease-Signature", &signature)
                 .header("X-Archon-Lease-Signature", signature);
         }
-        match request.send().await {
-            Ok(response) if response.status().is_success() => return (attempt, Ok(())),
-            Ok(response) if response.status().is_server_error() && attempt == 1 => continue,
-            Ok(_) => return (attempt, Err("http_status")),
-            Err(error) if error.is_timeout() => return (attempt, Err("timeout")),
-            Err(_) if attempt == 1 => continue,
-            Err(_) => return (attempt, Err("connect_failed")),
+        let operation = async {
+            let mut response = request.send().await?;
+            let status = response.status();
+            let mut remaining = 4096;
+            while remaining > 0 {
+                let Some(chunk) = response.chunk().await? else {
+                    break;
+                };
+                remaining -= remaining.min(chunk.len());
+            }
+            Ok::<_, reqwest::Error>(status)
+        };
+        match timeout(duration, operation).await {
+            Ok(Ok(status)) if status.is_success() => return (attempt, Ok(())),
+            Ok(Ok(status)) if status.is_server_error() && attempt == 1 => continue,
+            Ok(Ok(_)) => return (attempt, Err("http_status")),
+            Err(_) => return (attempt, Err("timeout")),
+            Ok(Err(error)) if error.is_timeout() => return (attempt, Err("timeout")),
+            Ok(Err(_)) if attempt == 1 => continue,
+            Ok(Err(_)) => return (attempt, Err("connect_failed")),
         }
     }
     (2, Err("connect_failed"))
 }
 
 fn find_binary(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
+        return None;
+    }
     std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(name))
             .find(|candidate| {
                 candidate

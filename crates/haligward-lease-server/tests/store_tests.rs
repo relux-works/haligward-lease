@@ -99,7 +99,7 @@ struct Fixture {
     _dir: tempfile::TempDir,
     config: ServerConfig,
     clock: Arc<FakeClock>,
-    store: Store,
+    store: Arc<Store>,
 }
 impl Fixture {
     fn new() -> TestResult<Self> {
@@ -111,7 +111,7 @@ impl Fixture {
             ..ServerConfig::default()
         };
         let clock = Arc::new(FakeClock::new());
-        let store = Store::open(&config, clock.clone())?;
+        let store = Arc::new(Store::open(&config, clock.clone())?);
         Ok(Self {
             _dir: dir,
             config,
@@ -972,7 +972,7 @@ async fn eviction_webhook_retry_signature_sanctuary_and_callback() -> TestResult
     let id = lease_id(&granted)?;
     success(f.store.evict(&id, "operator", "capacity"), "evicted")?;
     assert_eq!(f.store.pending_eviction_jobs()?.len(), 4);
-    deliver_pending_evictions(&f.store, &config).await;
+    deliver_pending_evictions(f.store.clone(), &config).await;
     assert!(f.store.pending_eviction_jobs()?.is_empty());
     let captured = tokio::time::timeout(Duration::from_secs(3), server)
         .await???
@@ -1002,8 +1002,8 @@ async fn eviction_webhook_retry_signature_sanctuary_and_callback() -> TestResult
     {
         let notices = notifier.0.lock().map_err(|_| "notifier")?;
         assert_eq!(notices.len(), 2);
-        assert_eq!(notices[0]["target"], "holder-job");
-        assert_eq!(notices[1]["target"], "supervisor-job");
+        assert!(notices.iter().any(|n| n["target"] == "holder-job"));
+        assert!(notices.iter().any(|n| n["target"] == "supervisor-job"));
     }
     let deliveries = success(f.store.eviction_list(Some(&id), 100), "ok")?;
     for row in deliveries["deliveries"].as_array().ok_or("deliveries")? {
@@ -1015,7 +1015,7 @@ async fn eviction_webhook_retry_signature_sanctuary_and_callback() -> TestResult
         assert!(row["last_error_code"].is_null());
     }
     // A second pass cannot redeliver persisted terminal jobs.
-    deliver_pending_evictions(&f.store, &config).await;
+    deliver_pending_evictions(f.store.clone(), &config).await;
     assert_eq!(notifier.0.lock().map_err(|_| "notifier")?.len(), 2);
     Ok(())
 }
@@ -1041,7 +1041,7 @@ async fn expiry_defaults_override_and_delivery_failures() -> TestResult {
     assert!(jobs[0].notice.evicted_by.is_empty());
     let notice = serde_json::to_value(&jobs[0].notice)?;
     assert!(notice.get("evicted_by").is_none());
-    deliver_pending_evictions(&f.store, &f.config).await;
+    deliver_pending_evictions(f.store.clone(), &f.config).await;
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), server)
             .await???
@@ -1070,7 +1070,7 @@ async fn expiry_defaults_override_and_delivery_failures() -> TestResult {
         "slow".to_owned(),
         vec!["/bin/sleep".to_owned(), "1".to_owned()],
     );
-    deliver_pending_evictions(&f.store, &config).await;
+    deliver_pending_evictions(f.store.clone(), &config).await;
     assert_eq!(
         success(f.store.eviction_list(Some(&lease_id(&granted)?), 20), "ok")?["deliveries"][0]["last_error_code"],
         "timeout"
@@ -1100,7 +1100,7 @@ async fn sanctuary_executable_receives_exact_enqueue_arguments() -> TestResult {
     let granted = success(f.store.acquire(req), "granted")?;
     let id = lease_id(&granted)?;
     success(f.store.evict(&id, "operator", ""), "evicted")?;
-    deliver_pending_evictions(&f.store, &config).await;
+    deliver_pending_evictions(f.store.clone(), &config).await;
     let args = fs::read_to_string(output)?;
     let lines: Vec<_> = args.lines().collect();
     assert_eq!(
@@ -1270,5 +1270,942 @@ fn opening_rejects_orphan_journals_and_schema_drift() -> TestResult {
     };
     assert!(Store::open(&config, Arc::new(FakeClock::new())).is_err());
     assert!(!state.join("leases.sqlite").exists());
+    Ok(())
+}
+
+use haligward_lease_server::StoreError;
+use haligward_lease_server::eviction::{EvictionDispatcher, validate_callbacks};
+
+fn startup_code<T>(result: Result<T, StoreError>, expected: &str) {
+    assert!(matches!(result, Err(StoreError::Startup(ref code)) if code == expected));
+}
+
+#[test]
+fn acquire_validates_identifiers_and_hooks_before_any_transaction() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let mut valid = input("valid", "qa.pool", false);
+    valid.notify_webhook = Some("https://example.com/hook".into());
+    valid.notify_sanctuary_holder = Some("holder-1".into());
+    valid.notify_sanctuary_supervisor = Some("supervisor-1".into());
+    valid.notify_callback = Some("callback-1".into());
+    success(f.store.acquire(valid), "granted")?;
+    let before: i64 = f
+        .db()?
+        .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))?;
+    *f.clock.0.lock().map_err(|_| "clock")? = Err(ClockError);
+    for bad in ["", "bad id", "../bad", "bad/id", "bad\0id"] {
+        let mut req = input(bad, "qa.pool", false);
+        code(f.store.acquire(req.clone()), "invalid_request_id");
+        req.request_id = "unreserved".into();
+        req.tag = bad.into();
+        code(f.store.acquire(req), "invalid_tag");
+    }
+    for field in 0..4 {
+        for bad in ["", "bad value", "../hook", "file:///tmp/hook", "bad\0hook"] {
+            let mut req = input("unreserved", "qa.pool", false);
+            let target = match field {
+                0 => &mut req.notify_webhook,
+                1 => &mut req.notify_sanctuary_holder,
+                2 => &mut req.notify_sanctuary_supervisor,
+                _ => &mut req.notify_callback,
+            };
+            *target = Some(bad.into());
+            code(f.store.acquire(req), "invalid_request");
+        }
+    }
+    assert_eq!(
+        f.db()?
+            .query_row("SELECT count(*) FROM requests", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        f.db()?
+            .query_row("SELECT count(*) FROM audit", [], |r| r.get::<_, i64>(0))?,
+        before
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_hook_defaults_validate_and_clear_before_writing() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let mut p = policy("qa.pool");
+    p.default_webhook_url = Some("https://example.com/hook".into());
+    p.default_sanctuary_supervisor = Some("supervisor-1".into());
+    p.default_callback_name = Some("callback-1".into());
+    success(f.store.configure_pool(p), "configured")?;
+    let before = f.db()?.query_row("SELECT default_webhook_url || default_sanctuary_supervisor || default_callback_name FROM pool_policies WHERE tag='qa.pool'", [], |r| r.get::<_, String>(0))?;
+    *f.clock.0.lock().map_err(|_| "clock")? = Err(ClockError);
+    for field in 0..3 {
+        for bad in ["bad value", "../hook", "file:///tmp/hook", "bad\0hook"] {
+            let mut p = policy("qa.pool");
+            let target = match field {
+                0 => &mut p.default_webhook_url,
+                1 => &mut p.default_sanctuary_supervisor,
+                _ => &mut p.default_callback_name,
+            };
+            *target = Some(bad.into());
+            code(f.store.configure_pool(p), "invalid_request");
+        }
+    }
+    *f.clock.0.lock().map_err(|_| "clock")? = FakeClock::new().sample();
+    assert_eq!(f.db()?.query_row("SELECT default_webhook_url || default_sanctuary_supervisor || default_callback_name FROM pool_policies WHERE tag='qa.pool'", [], |r| r.get::<_, String>(0))?, before);
+    let mut clear = policy("qa.pool");
+    clear.default_webhook_url = Some(String::new());
+    clear.default_sanctuary_supervisor = Some(String::new());
+    clear.default_callback_name = Some(String::new());
+    let cleared = success(f.store.configure_pool(clear), "configured")?;
+    for key in [
+        "default_webhook_url",
+        "default_sanctuary_supervisor",
+        "default_callback_name",
+    ] {
+        assert!(cleared["policy"][key].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn history_and_eviction_filters_reject_invalid_boundaries() -> TestResult {
+    let f = Fixture::new()?;
+    for limit in [i64::MIN, -1, 0, 101, i64::MAX] {
+        code(f.store.history(limit, None), "invalid_request");
+        code(f.store.eviction_list(None, limit), "invalid_request");
+    }
+    for before in [i64::MIN, -1, 0] {
+        code(f.store.history(1, Some(before)), "invalid_request");
+    }
+    for id in ["", "bad", "../lease", "fffffffffffffffffffffffffffffffff"] {
+        code(f.store.eviction_list(Some(id), 1), "invalid_request");
+    }
+    for limit in [1, 100] {
+        success(f.store.history(limit, None), "ok")?;
+        success(f.store.history(limit, Some(1)), "ok")?;
+        success(f.store.eviction_list(None, limit), "ok")?;
+        success(
+            f.store
+                .eviction_list(Some("0123456789abcdef0123456789abcdef"), limit),
+            "ok",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn startup_refusals_have_exact_codes() -> TestResult {
+    let f = Fixture::new()?;
+    let uid = Uid::effective().as_raw();
+    let dir = f.config.state_dir.as_ref().ok_or("state dir")?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    startup_code(
+        Store::open(&f.config, f.clock.clone()),
+        "permissions_invalid",
+    );
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(f.path()?, fs::Permissions::from_mode(0o644))?;
+    startup_code(
+        Store::open(&f.config, f.clock.clone()),
+        "permissions_invalid",
+    );
+    fs::set_permissions(f.path()?, fs::Permissions::from_mode(0o600))?;
+    startup_code(
+        check_owned_file(&f.path()?, uid.wrapping_add(1)),
+        "unsafe_state_path",
+    );
+    startup_code(
+        ensure_state_dir(dir, uid.wrapping_add(1)),
+        "unsafe_state_path",
+    );
+    let alias = dir.join("alias");
+    symlink(f.path()?, &alias)?;
+    startup_code(check_owned_file(&alias, uid), "unsafe_state_path");
+    Store::open(&f.config, f.clock.clone())?;
+    for (sql, expected) in [
+        ("PRAGMA user_version=5", "state_incompatible"),
+        ("CREATE TABLE extra(value TEXT)", "state_incompatible"),
+        (
+            "DROP INDEX requests_tag_queue_sequence",
+            "state_incompatible",
+        ),
+        (
+            "PRAGMA foreign_keys=OFF; UPDATE resources SET tag='missing'",
+            "state_corrupt",
+        ),
+        (
+            "PRAGMA ignore_check_constraints=ON; UPDATE resources SET fencing_token=-1",
+            "state_corrupt",
+        ),
+        (
+            "UPDATE settings SET owner_uid=owner_uid+1",
+            "unsafe_state_path",
+        ),
+    ] {
+        let f = Fixture::new()?;
+        f.db()?.execute_batch(sql)?;
+        startup_code(Store::open(&f.config, f.clock.clone()), expected);
+    }
+    let Fixture {
+        _dir,
+        config,
+        clock,
+        store,
+    } = Fixture::new()?;
+    drop(store);
+    fs::write(
+        config
+            .state_dir
+            .as_ref()
+            .ok_or("dir")?
+            .join("leases.sqlite"),
+        b"not a database",
+    )?;
+    startup_code(Store::open(&config, clock), "state_corrupt");
+    Ok(())
+}
+
+#[test]
+fn root_execution_is_refused_before_resolving_or_creating_state() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = fs::canonicalize(dir.path())?.join("state");
+    let config = ServerConfig {
+        state_dir: Some(path.clone()),
+        ..ServerConfig::default()
+    };
+    if Uid::effective().is_root() {
+        startup_code(
+            haligward_lease_server::storage::resolve_state_dir(&config),
+            "unsafe_state_path",
+        );
+        startup_code(
+            Store::open(&config, Arc::new(FakeClock::new())),
+            "unsafe_state_path",
+        );
+        assert!(!path.exists());
+    } else {
+        assert_eq!(
+            haligward_lease_server::storage::resolve_state_dir(&config)?,
+            path
+        );
+        Store::open(&config, Arc::new(FakeClock::new()))?;
+        assert!(path.join("leases.sqlite").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn orphan_sidecars_and_bootstrap_cleanup_are_fail_closed() -> TestResult {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let root = tempfile::tempdir()?;
+        let state = fs::canonicalize(root.path())?.join("state");
+        ensure_state_dir(&state, Uid::effective().as_raw())?;
+        let path = state.join(format!("leases.sqlite{suffix}"));
+        fs::write(&path, [])?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let config = ServerConfig {
+            state_dir: Some(state.clone()),
+            ..ServerConfig::default()
+        };
+        startup_code(
+            Store::open(&config, Arc::new(FakeClock::new())),
+            "state_corrupt",
+        );
+        assert!(path.exists());
+        assert!(!state.join("leases.sqlite").exists());
+    }
+    for defect in [
+        "none",
+        "base_mode",
+        "journal_mode",
+        "base_link",
+        "journal_link",
+        "wal",
+        "shm",
+    ] {
+        let root = tempfile::tempdir()?;
+        let state = fs::canonicalize(root.path())?.join("state");
+        ensure_state_dir(&state, Uid::effective().as_raw())?;
+        let base = state.join(".leases.sqlite.init-0123456789abcdef0123456789abcdef");
+        let journal =
+            base.with_file_name(".leases.sqlite.init-0123456789abcdef0123456789abcdef-journal");
+        for path in [&base, &journal] {
+            fs::write(path, b"unfinished")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
+        let expected = match defect {
+            "base_mode" | "journal_mode" => {
+                fs::set_permissions(
+                    if defect == "base_mode" {
+                        &base
+                    } else {
+                        &journal
+                    },
+                    fs::Permissions::from_mode(0o644),
+                )?;
+                "permissions_invalid"
+            }
+            "base_link" | "journal_link" => {
+                let path = if defect == "base_link" {
+                    &base
+                } else {
+                    &journal
+                };
+                fs::remove_file(path)?;
+                symlink("missing", path)?;
+                "unsafe_state_path"
+            }
+            "wal" | "shm" => {
+                fs::write(
+                    state.join(format!(
+                        ".leases.sqlite.init-0123456789abcdef0123456789abcdef-{defect}"
+                    )),
+                    [],
+                )?;
+                "state_corrupt"
+            }
+            _ => "",
+        };
+        let config = ServerConfig {
+            state_dir: Some(state.clone()),
+            ..ServerConfig::default()
+        };
+        let result = Store::open(&config, Arc::new(FakeClock::new()));
+        if defect == "none" {
+            result?;
+            assert!(!base.exists() && !journal.exists());
+            assert!(state.join("leases.sqlite").exists());
+        } else {
+            startup_code(result, expected);
+            assert!(
+                fs::symlink_metadata(&base).is_ok(),
+                "base removed for {defect}"
+            );
+            assert!(
+                fs::symlink_metadata(&journal).is_ok(),
+                "journal removed for {defect}"
+            );
+            assert!(!state.join("leases.sqlite").exists());
+        }
+    }
+    Ok(())
+}
+
+fn pending_callback(f: &Fixture, id: &str, name: &str) -> TestResult<i64> {
+    let mut req = input(id, "qa.pool", false);
+    req.notify_callback = Some(name.into());
+    let granted = success(f.store.acquire(req), "granted")?;
+    success(
+        f.store.evict(&lease_id(&granted)?, "operator", ""),
+        "evicted",
+    )?;
+    Ok(f.store.pending_eviction_jobs()?.last().ok_or("job")?.id)
+}
+
+#[test]
+fn eviction_result_allowlist_and_clock_fallback() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let id = pending_callback(&f, "pending", "callback")?;
+    for (status, error) in [
+        ("pending", None),
+        ("unknown", None),
+        ("failed", None),
+        ("delivered", Some("timeout")),
+        ("failed", Some("invalid_request")),
+        ("failed", Some("")),
+        ("failed", Some("arbitrary")),
+    ] {
+        assert!(matches!(
+            f.store.record_eviction_result(id, status, 1, error),
+            Err(StoreError::InvalidRequest)
+        ));
+        assert_eq!(f.store.pending_eviction_jobs()?.len(), 1);
+    }
+    for attempts in [-1, 0] {
+        assert!(matches!(
+            f.store
+                .record_eviction_result(id, "delivered", attempts, None),
+            Err(StoreError::InvalidRequest)
+        ));
+    }
+    for error in [
+        None,
+        Some("http_status"),
+        Some("connect_failed"),
+        Some("timeout"),
+        Some("exec_failed"),
+        Some("unconfigured"),
+    ] {
+        f.db()?.execute("UPDATE eviction_deliveries SET status='pending',attempts=0,last_error_code=NULL WHERE id=?", [id])?;
+        *f.clock.0.lock().map_err(|_| "clock")? = Err(ClockError);
+        f.store.record_eviction_result(
+            id,
+            if error.is_none() {
+                "delivered"
+            } else {
+                "failed"
+            },
+            2,
+            error,
+        )?;
+        assert!(f.store.pending_eviction_jobs()?.is_empty());
+        let row = &success(f.store.eviction_list(None, 1), "ok")?["deliveries"][0];
+        assert_eq!(row["last_error_code"], json!(error));
+        assert_eq!(row["attempts"], 2);
+        assert!(row["updated_at"].as_str().is_some_and(|v| !v.is_empty()));
+        f.store.record_eviction_result(id, "delivered", 1, None)?;
+        assert_eq!(
+            success(f.store.eviction_list(None, 1), "ok")?["deliveries"][0],
+            *row
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn callback_allowlist_validation_matches_go() {
+    assert!(validate_callbacks(&BTreeMap::new()).is_ok());
+    assert!(
+        validate_callbacks(&BTreeMap::from([(
+            "hook-1".into(),
+            vec!["/bin/echo".into(), "".into(), "hello world".into()]
+        )]))
+        .is_ok()
+    );
+    for (key, argv) in [
+        ("", vec!["/bin/true"]),
+        ("Bad", vec!["/bin/true"]),
+        ("../bad", vec!["/bin/true"]),
+        ("hook", vec![]),
+        ("hook", vec![""]),
+        ("hook", vec!["true"]),
+        ("hook", vec!["./true"]),
+        ("hook", vec!["/bin/tr\0ue"]),
+        ("hook", vec!["/bin/echo", "bad\0arg"]),
+    ] {
+        assert_eq!(
+            validate_callbacks(&BTreeMap::from([(
+                key.into(),
+                argv.into_iter().map(str::to_owned).collect()
+            )])),
+            Err("invalid_request")
+        );
+    }
+}
+
+#[test]
+fn scheduler_rejects_corrupt_class_membership_and_preserves_queue() -> TestResult {
+    for classified in [false, true] {
+        let f = Fixture::new()?;
+        success(
+            f.store.add_resource_with_class(
+                "qa.pool",
+                classified.then_some("go-test"),
+                "resource-1",
+                "manual",
+                "operator",
+            ),
+            "added",
+        )?;
+        let granted = success(
+            f.store.acquire(input("holder", "qa.pool", false)),
+            "granted",
+        )?;
+        success(f.store.acquire(input("waiter", "qa.pool", true)), "queued")?;
+        if classified {
+            f.db()?
+                .execute("UPDATE pools SET class='jvm-build' WHERE tag='qa.pool'", [])?;
+        } else {
+            f.db()?.execute("UPDATE requests SET class='go-test',class_queue_sequence=1 WHERE request_id='waiter'", [])?;
+        }
+        code(f.store.release(&lease_id(&granted)?), "storage_unavailable");
+        assert_eq!(
+            f.db()?.query_row(
+                "SELECT state FROM requests WHERE request_id='waiter'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "queued"
+        );
+        if classified {
+            f.db()?
+                .execute("UPDATE pools SET class='go-test' WHERE tag='qa.pool'", [])?;
+        } else {
+            f.db()?.execute("UPDATE requests SET class=NULL,class_queue_sequence=NULL WHERE request_id='waiter'", [])?;
+        }
+        success(f.store.release(&lease_id(&granted)?), "released")?;
+        success(f.store.status(Some("waiter"), None), "leased")?;
+    }
+    Ok(())
+}
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+struct GatedNotifier {
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    released: Mutex<bool>,
+    gate: std::sync::Condvar,
+}
+impl haligward_lease_server::SanctuaryNotifier for GatedNotifier {
+    fn notify(
+        &self,
+        _: &str,
+        _: &haligward_lease_server::EvictionNotice,
+        _: &str,
+    ) -> Result<(), String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(active, Ordering::SeqCst);
+        let guard = self.released.lock().map_err(|_| "gate")?;
+        // A bounded wait also keeps a failing assertion from hanging the runtime.
+        let _guard = self
+            .gate
+            .wait_timeout_while(guard, Duration::from_secs(5), |v| !*v)
+            .map_err(|_| "gate")?;
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dispatcher_bounds_deduplicates_and_joins_shutdown() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    for i in 0..12 {
+        let mut req = input(&format!("job-{i}"), "qa.pool", false);
+        req.notify_sanctuary_holder = Some("holder".into());
+        let granted = success(f.store.acquire(req), "granted")?;
+        success(
+            f.store.evict(&lease_id(&granted)?, "operator", ""),
+            "evicted",
+        )?;
+    }
+    let notifier = Arc::new(GatedNotifier {
+        calls: AtomicUsize::new(0),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        released: Mutex::new(false),
+        gate: std::sync::Condvar::new(),
+    });
+    let config = ServerConfig {
+        sanctuary_notifier: Some(notifier.clone()),
+        hook_timeout: Duration::from_secs(3),
+        ..f.config.clone()
+    };
+    let dispatcher = Arc::new(EvictionDispatcher::new(f.store.clone(), &config)?);
+    tokio::join!(dispatcher.dispatch_pending(), dispatcher.dispatch_pending());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while notifier.active.load(Ordering::SeqCst) != 8 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    dispatcher.dispatch_pending().await;
+    assert_eq!(notifier.calls.load(Ordering::SeqCst), 8);
+    let stopping = {
+        let dispatcher = dispatcher.clone();
+        tokio::spawn(async move { dispatcher.stop().await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !stopping.is_finished(),
+        "shutdown must join active deliveries"
+    );
+    *notifier.released.lock().map_err(|_| "gate")? = true;
+    notifier.gate.notify_all();
+    tokio::time::timeout(Duration::from_secs(2), stopping).await??;
+    assert_eq!(notifier.active.load(Ordering::SeqCst), 0);
+    assert_eq!(notifier.peak.load(Ordering::SeqCst), 8);
+    assert_eq!(notifier.calls.load(Ordering::SeqCst), 8);
+    assert_eq!(f.store.pending_eviction_jobs()?.len(), 4);
+    dispatcher.dispatch_pending().await;
+    dispatcher.stop().await;
+    assert_eq!(f.store.pending_eviction_jobs()?.len(), 4);
+    let next = EvictionDispatcher::new(f.store.clone(), &config)?;
+    next.dispatch_pending().await;
+    next.join().await;
+    next.dispatch_pending().await;
+    next.stop().await;
+    assert_eq!(notifier.calls.load(Ordering::SeqCst), 12);
+    assert!(f.store.pending_eviction_jobs()?.is_empty());
+    Ok(())
+}
+
+struct WriterProbeClock {
+    inner: FakeClock,
+    path: PathBuf,
+    enabled: AtomicBool,
+    saw_writer_lock: AtomicBool,
+    caller_thread: std::thread::ThreadId,
+    saw_blocking_thread: AtomicBool,
+}
+impl Clock for WriterProbeClock {
+    fn sample(&self) -> Result<ClockSample, ClockError> {
+        if self.enabled.load(Ordering::SeqCst) {
+            let db = Connection::open(&self.path).map_err(|_| ClockError)?;
+            db.busy_timeout(Duration::ZERO).map_err(|_| ClockError)?;
+            let locked = matches!(db.execute_batch("BEGIN IMMEDIATE"), Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::DatabaseBusy);
+            self.saw_writer_lock.store(locked, Ordering::SeqCst);
+            self.saw_blocking_thread.store(
+                std::thread::current().id() != self.caller_thread,
+                Ordering::SeqCst,
+            );
+            return Err(ClockError);
+        }
+        self.inner.sample()
+    }
+}
+
+#[tokio::test]
+async fn result_recording_owns_immediate_transaction_on_blocking_worker() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    pending_callback(&f, "pending", "missing")?;
+    let clock = Arc::new(WriterProbeClock {
+        inner: FakeClock::new(),
+        path: f.path()?,
+        enabled: AtomicBool::new(false),
+        saw_writer_lock: AtomicBool::new(false),
+        caller_thread: std::thread::current().id(),
+        saw_blocking_thread: AtomicBool::new(false),
+    });
+    let store = Arc::new(Store::open(&f.config, clock.clone())?);
+    clock.enabled.store(true, Ordering::SeqCst);
+    deliver_pending_evictions(store, &f.config).await;
+    assert!(clock.saw_writer_lock.load(Ordering::SeqCst));
+    assert!(clock.saw_blocking_thread.load(Ordering::SeqCst));
+    assert!(f.store.pending_eviction_jobs()?.is_empty());
+    Ok(())
+}
+
+async fn response_server(
+    headers: String,
+    body: Vec<u8>,
+) -> TestResult<(String, tokio::task::JoinHandle<TestResult>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/hook", listener.local_addr()?);
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut received = Vec::new();
+        loop {
+            let mut buf = [0; 2048];
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                return Err("short request".into());
+            }
+            received.extend_from_slice(&buf[..n]);
+            if let Some(end) = received.windows(4).position(|v| v == b"\r\n\r\n") {
+                let text = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
+                let length: usize = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .ok_or("content length")?
+                    .parse()?;
+                if received.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        stream.write_all(headers.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        // Leave the response open to distinguish bounded drainage from EOF reads.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Ok(())
+    });
+    Ok((url, task))
+}
+
+async fn evict_to_webhook(f: &Fixture, url: String, config: &ServerConfig) -> TestResult<Value> {
+    f.add("qa.pool", "resource-1")?;
+    let mut req = input("webhook", "qa.pool", false);
+    req.notify_webhook = Some(url);
+    let granted = success(f.store.acquire(req), "granted")?;
+    success(
+        f.store.evict(&lease_id(&granted)?, "operator", ""),
+        "evicted",
+    )?;
+    deliver_pending_evictions(f.store.clone(), config).await;
+    Ok(success(f.store.eviction_list(None, 1), "ok")?["deliveries"][0].clone())
+}
+
+#[tokio::test]
+async fn webhook_never_redirects_signed_payload_even_with_injected_client() -> TestResult {
+    let f = Fixture::new()?;
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let (url, server) = response_server(
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/secret\r\nContent-Length: 0\r\n\r\n",
+            sink.local_addr()?
+        ),
+        vec![],
+    )
+    .await?;
+    let config = ServerConfig {
+        webhook_secret: Some(b"test-secret".to_vec()),
+        http_client: Some(reqwest::Client::new()),
+        ..f.config.clone()
+    };
+    let row = evict_to_webhook(&f, url, &config).await?;
+    server.abort();
+    assert_eq!(row["last_error_code"], "http_status");
+    assert_eq!(row["attempts"], 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), sink.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn webhook_response_drain_is_bounded_and_inside_attempt_timeout() -> TestResult {
+    for (length, expected) in [(1, "timeout"), (4096, ""), (8192, "")] {
+        let f = Fixture::new()?;
+        let (url, server) = response_server(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n".into(),
+            vec![b'x'; length],
+        )
+        .await?;
+        let config = ServerConfig {
+            hook_timeout: Duration::from_millis(150),
+            ..f.config.clone()
+        };
+        let row = tokio::time::timeout(Duration::from_secs(1), evict_to_webhook(&f, url, &config))
+            .await??;
+        server.abort();
+        if expected.is_empty() {
+            assert_eq!(row["status"], "delivered");
+        } else {
+            assert_eq!(row["last_error_code"], expected);
+        }
+        assert_eq!(row["attempts"], 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_invalid_delivery_targets_fail_closed() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let notifier = Arc::new(CaptureNotifier(Mutex::new(Vec::new())));
+    let config = ServerConfig {
+        sanctuary_notifier: Some(notifier.clone()),
+        callbacks: BTreeMap::from([("Bad".into(), vec!["/bin/true".into()])]),
+        ..f.config.clone()
+    };
+    for (i, (channel, target)) in [
+        ("webhook", ""),
+        ("webhook", "file:///tmp/hook"),
+        ("webhook", "http://localhost/bad path"),
+        ("sanctuary_holder", ""),
+        ("sanctuary_supervisor", "../job"),
+        ("callback", "Bad"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = pending_callback(&f, &format!("invalid-{i}"), "hook")?;
+        f.db()?.execute(
+            "UPDATE eviction_deliveries SET channel=?,target=? WHERE id=?",
+            params![channel, target, id],
+        )?;
+        deliver_pending_evictions(f.store.clone(), &config).await;
+        let row = &success(f.store.eviction_list(None, 1), "ok")?["deliveries"][0];
+        assert_eq!(row["last_error_code"], "unconfigured");
+        assert_eq!(row["attempts"], 1);
+    }
+    assert!(notifier.0.lock().map_err(|_| "notifier")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sanctuary_path_resolution_ignores_relative_entries_and_paths() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let root_path = fs::canonicalize(root.path())?;
+    let bin = root_path.join("bin");
+    fs::create_dir(&bin)?;
+    for dir in [&root_path, &bin] {
+        for name in ["haligward-sanctuary", "archon-sanctuary"] {
+            let path = dir.join(name);
+            fs::write(&path, b"#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    for (path, configured, expected) in [
+        (":", "", "unconfigured"),
+        (".", "", "unconfigured"),
+        ("bin", "", "unconfigured"),
+        (
+            bin.to_str().ok_or("bin")?,
+            "./haligward-sanctuary",
+            "unconfigured",
+        ),
+        (
+            root_path.to_str().ok_or("root")?,
+            "bin/haligward-sanctuary",
+            "unconfigured",
+        ),
+        (
+            bin.to_str().ok_or("bin")?,
+            "haligward-sanctuary",
+            "delivered",
+        ),
+        (bin.to_str().ok_or("bin")?, "", "delivered"),
+    ] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "sanctuary_path_resolution_child", "--nocapture"])
+            .current_dir(&root_path)
+            .env("PATH", path)
+            .env("HL_TEST_SANCTUARY_BIN", configured)
+            .env("HL_TEST_SANCTUARY_EXPECTED", expected)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sanctuary_path_resolution_child() -> TestResult {
+    let Ok(expected) = std::env::var("HL_TEST_SANCTUARY_EXPECTED") else {
+        return Ok(());
+    };
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let mut req = input("path", "qa.pool", false);
+    req.notify_sanctuary_holder = Some("holder".into());
+    let granted = success(f.store.acquire(req), "granted")?;
+    success(
+        f.store.evict(&lease_id(&granted)?, "operator", ""),
+        "evicted",
+    )?;
+    let configured = std::env::var("HL_TEST_SANCTUARY_BIN")?;
+    let config = ServerConfig {
+        sanctuary_bin: (!configured.is_empty()).then_some(configured),
+        ..f.config.clone()
+    };
+    deliver_pending_evictions(f.store.clone(), &config).await;
+    let row = &success(f.store.eviction_list(None, 1), "ok")?["deliveries"][0];
+    if expected == "delivered" {
+        assert_eq!(row["status"], expected);
+    } else {
+        assert_eq!(row["last_error_code"], expected);
+    }
+    Ok(())
+}
+
+struct BlockingClock {
+    inner: FakeClock,
+    enabled: AtomicBool,
+    entered: AtomicBool,
+    released: Mutex<bool>,
+    gate: std::sync::Condvar,
+}
+impl Clock for BlockingClock {
+    fn sample(&self) -> Result<ClockSample, ClockError> {
+        if self.enabled.load(Ordering::SeqCst) {
+            self.entered.store(true, Ordering::SeqCst);
+            let guard = self.released.lock().map_err(|_| ClockError)?;
+            let _guard = self
+                .gate
+                .wait_timeout_while(guard, Duration::from_secs(3), |v| !*v)
+                .map_err(|_| ClockError)?;
+        }
+        self.inner.sample()
+    }
+}
+
+#[tokio::test]
+async fn pending_snapshot_does_not_block_the_async_runtime() -> TestResult {
+    let f = Fixture::new()?;
+    let clock = Arc::new(BlockingClock {
+        inner: FakeClock::new(),
+        enabled: AtomicBool::new(false),
+        entered: AtomicBool::new(false),
+        released: Mutex::new(false),
+        gate: std::sync::Condvar::new(),
+    });
+    let store = Arc::new(Store::open(&f.config, clock.clone())?);
+    clock.enabled.store(true, Ordering::SeqCst);
+    let writer = {
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || store.run_scheduler_pass())
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !clock.entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let dispatcher = Arc::new(EvictionDispatcher::new(store, &f.config)?);
+    let dispatch = {
+        let dispatcher = dispatcher.clone();
+        tokio::spawn(async move { dispatcher.dispatch_pending().await })
+    };
+    let start = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "SQLite snapshot blocked the runtime"
+    );
+    assert!(!dispatch.is_finished());
+    *clock.released.lock().map_err(|_| "gate")? = true;
+    clock.gate.notify_all();
+    writer.await??;
+    dispatch.await?;
+    dispatcher.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_notifier_is_joined_before_dispatcher_shutdown() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let mut req = input("timeout", "qa.pool", false);
+    req.notify_sanctuary_holder = Some("holder".into());
+    let granted = success(f.store.acquire(req), "granted")?;
+    success(
+        f.store.evict(&lease_id(&granted)?, "operator", ""),
+        "evicted",
+    )?;
+    let notifier = Arc::new(GatedNotifier {
+        calls: AtomicUsize::new(0),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        released: Mutex::new(false),
+        gate: std::sync::Condvar::new(),
+    });
+    let config = ServerConfig {
+        sanctuary_notifier: Some(notifier.clone()),
+        hook_timeout: Duration::from_millis(20),
+        ..f.config.clone()
+    };
+    let dispatcher = Arc::new(EvictionDispatcher::new(f.store.clone(), &config)?);
+    dispatcher.dispatch_pending().await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while notifier.active.load(Ordering::SeqCst) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stopping = tokio::spawn(async move { dispatcher.stop().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!stopping.is_finished());
+    *notifier.released.lock().map_err(|_| "gate")? = true;
+    notifier.gate.notify_all();
+    tokio::time::timeout(Duration::from_secs(1), stopping).await??;
+    assert_eq!(notifier.active.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        success(f.store.eviction_list(None, 1), "ok")?["deliveries"][0]["last_error_code"],
+        "timeout"
+    );
     Ok(())
 }

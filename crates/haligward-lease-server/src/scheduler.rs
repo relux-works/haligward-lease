@@ -1,6 +1,9 @@
 //! Deadline processing and priority/FIFO scheduling in the writer transaction.
 use haligward_lease_core::*;
-use haligward_lease_wire::{valid_lease_class, valid_requester_id};
+use haligward_lease_wire::{
+    valid_lease_class, valid_request_id, valid_requester_id, valid_short_id,
+    valid_tag_or_resource_id, valid_webhook_url,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -156,6 +159,11 @@ pub(crate) fn schedule_queued(
         let tag = string(&row, "tag")?;
         while policy::can_grant(db, tag, None)? {
             let Some(head) = rows(db,"SELECT request_id FROM requests WHERE tag=? AND state='queued' ORDER BY queue_sequence LIMIT 1",[tag])?.pop() else { break };
+            let req =
+                request(db, string(&head, "request_id")?)?.ok_or(StoreError::StorageUnavailable)?;
+            if req.class.is_some() {
+                return Err(StoreError::StorageUnavailable);
+            }
             let Some(resource_id) = available(db, tag)? else {
                 break;
             };
@@ -186,14 +194,20 @@ pub(crate) fn schedule_queued(
             if !policy::can_grant(db, tag, Some(class))? {
                 break;
             }
-            let Some(resource_id) = available(db, tag)? else {
-                break;
-            };
+            let req =
+                request(db, string(&head, "request_id")?)?.ok_or(StoreError::StorageUnavailable)?;
+            if req.class.as_deref() != Some(class)
+                || policy::pool_class(db, tag)?.as_deref() != Some(class)
+            {
+                return Err(StoreError::StorageUnavailable);
+            }
+            let Some(row) = rows(db, "SELECT r.id FROM resources r JOIN pools p ON p.tag=r.tag WHERE p.class=? AND r.tag=? AND r.state='available' ORDER BY r.id COLLATE BINARY LIMIT 1", params![class, tag])?.pop() else { break };
+            let resource_id = string(&row, "id")?;
             promote(
                 db,
                 sample,
                 string(&head, "request_id")?,
-                &resource_id,
+                resource_id,
                 events,
             )?;
         }
@@ -346,6 +360,26 @@ fn save_hooks(db: &Connection, sample: &ClockSample, input: &AcquireInput) -> Re
     Ok(())
 }
 pub(crate) fn acquire(store: &Store, input: AcquireInput) -> StoreOutcome {
+    if !valid_request_id(&input.request_id) {
+        return StoreOutcome::error("invalid_request_id");
+    }
+    if !valid_tag_or_resource_id(&input.tag) {
+        return StoreOutcome::error("invalid_tag");
+    }
+    if input
+        .notify_webhook
+        .as_deref()
+        .is_some_and(|v| !valid_webhook_url(v))
+        || [
+            &input.notify_sanctuary_holder,
+            &input.notify_sanctuary_supervisor,
+            &input.notify_callback,
+        ]
+        .into_iter()
+        .any(|v| v.as_deref().is_some_and(|v| !valid_short_id(v)))
+    {
+        return StoreOutcome::error("invalid_request");
+    }
     if !valid_requester_id(&input.requester_id) {
         return StoreOutcome::error("invalid_requester_id");
     }
