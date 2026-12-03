@@ -449,6 +449,10 @@ impl Daemon {
                 server.close().await.map_err(|e| startup_code(&e))
             })
         });
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let ready = ready_rx
             .recv_timeout(Duration::from_secs(30))
             .map_err(|_| "daemon did not report readiness")?;
@@ -459,10 +463,6 @@ impl Daemon {
                 return Ok(Err(code));
             }
         };
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
         Ok(Ok(Self {
             http,
             socket,

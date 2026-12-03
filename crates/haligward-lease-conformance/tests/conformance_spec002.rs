@@ -407,22 +407,25 @@ fn c2_02_rotation_cli_token_roundtrip_and_key_file_refusals() -> TestResult {
         "world-readable secret",
     )?;
     let bad_secret = root.join("bad.secret").to_string_lossy().into_owned();
-    let (code, out, err) = token_cli(args(&[
-        "token",
-        "issue",
-        "--sub",
-        "x",
-        "--kind",
-        "human",
-        "--hmac-secret-file",
-        &bad_secret,
-        "--json",
-    ]));
-    ensure_ne(code, 0, "missing secret file refused")?;
-    ensure(
-        !contains_bytes(&out, HMAC_SECRET) && !contains_bytes(&err, HMAC_SECRET),
-        "secret not reflected",
-    )?;
+    let open_secret = open.to_string_lossy().into_owned();
+    for (label, path) in [("missing secret file refused", &bad_secret), ("world-readable secret file refused", &open_secret)] {
+        let (code, out, err) = token_cli(args(&[
+            "token",
+            "issue",
+            "--sub",
+            "x",
+            "--kind",
+            "human",
+            "--hmac-secret-file",
+            path,
+            "--json",
+        ]));
+        ensure_ne(code, 0, label)?;
+        ensure(
+            !contains_bytes(&out, HMAC_SECRET) && !contains_bytes(&err, HMAC_SECRET),
+            format!("{label}: secret not reflected"),
+        )?;
+    }
     Ok(())
 }
 

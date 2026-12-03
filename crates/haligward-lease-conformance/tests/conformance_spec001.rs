@@ -758,7 +758,7 @@ fn c1_05_eviction_hooks_deliver_and_fail_closed() -> TestResult {
         vec![script.to_string_lossy().into_owned()],
     );
     let config = ServerConfig {
-        webhook_secret: Some(secret.clone()),
+        webhook_secret: Some(secret.clone().into()),
         sanctuary_notifier: Some(sanctuary.clone()),
         callbacks,
         hook_timeout: Duration::from_millis(700),

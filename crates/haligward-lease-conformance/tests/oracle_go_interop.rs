@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use haligward_lease_conformance::*;
@@ -33,34 +34,47 @@ fn repo_root() -> TestResult<PathBuf> {
 
 fn rust_bin_dir() -> TestResult<PathBuf> {
     const BINS: [&str; 3] = ["haligward-lease", "archon-lease", "swarma-lease"];
-    let mut candidates = Vec::new();
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        candidates.push(PathBuf::from(dir).join("debug"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors() {
-            candidates.push(ancestor.to_owned());
-            candidates.push(ancestor.join("debug"));
+    static BUILT_DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let res = BUILT_DIR.get_or_init(|| {
+        let root = repo_root().map_err(|e| e.to_string())?;
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut cmd = Command::new(cargo);
+        cmd.args(["build", "--bins", "-p", "haligward-lease-cli"]);
+        if cfg!(not(debug_assertions)) {
+            cmd.arg("--release");
         }
-    }
-    candidates.push(repo_root()?.join("target/debug"));
-    let find = |candidates: &[PathBuf]| {
+        let status = cmd
+            .current_dir(&root)
+            .status()
+            .map_err(|e| format!("cargo build --bins spawn failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("cargo build --bins failed: {status}"));
+        }
+        let profile = if cfg!(not(debug_assertions)) {
+            "release"
+        } else {
+            "debug"
+        };
+        let mut candidates = Vec::new();
+        if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            candidates.push(PathBuf::from(dir).join(profile));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors() {
+                candidates.push(ancestor.to_owned());
+                candidates.push(ancestor.join(profile));
+            }
+        }
+        candidates.push(root.join("target").join(profile));
         candidates
-            .iter()
+            .into_iter()
             .find(|dir| BINS.iter().all(|b| dir.join(b).is_file()))
-            .cloned()
-    };
-    if let Some(dir) = find(&candidates) {
-        return Ok(dir);
+            .ok_or_else(|| "built Rust binaries not found".to_owned())
+    });
+    match res {
+        Ok(dir) => Ok(dir.clone()),
+        Err(msg) => fail(msg),
     }
-    // Pre-step: build the CLI binaries when the runner did not.
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(["build", "--bins", "-p", "haligward-lease-cli"])
-        .current_dir(repo_root()?)
-        .status()?;
-    ensure(status.success(), "cargo build --bins")?;
-    find(&candidates).ok_or_else(|| "built Rust binaries not found".into())
 }
 
 struct Bins {
@@ -214,16 +228,22 @@ impl Proc {
 
     /// Graceful SIGTERM shutdown; a clean exit leaves no orphan WAL sidecars.
     fn stop(mut self) -> TestResult {
-        let mut child = self.child.take().ok_or("already stopped")?;
-        kill(Pid::from_raw(i32::try_from(child.id())?), Signal::SIGTERM)?;
+        let pid = {
+            let child = self.child.as_ref().ok_or("already stopped")?;
+            Pid::from_raw(i32::try_from(child.id())?)
+        };
+        kill(pid, Signal::SIGTERM)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         let status: ExitStatus = loop {
+            let child = self.child.as_mut().ok_or("already stopped")?;
             if let Some(status) = child.try_wait()? {
+                self.child = None;
                 break status;
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
+                self.child = None;
                 return fail(format!("{} did not stop on SIGTERM", self.name));
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -867,7 +887,7 @@ fn must(run: Run, code: i32, what: &str) -> TestResult<Value> {
     Ok(run.json)
 }
 
-/// Seeds pools, policies, grants and completed leases; returns the last fencing token.
+/// Seeds pools, policies, grants, completed leases, plus one active lease and queued waiter.
 fn seed(
     cli_bin: &Path,
     root: &Root,
@@ -875,7 +895,7 @@ fn seed(
     admin: &str,
     user: &str,
     tag: &str,
-) -> TestResult<i64> {
+) -> TestResult<(i64, String)> {
     let a = |w: &[&str]| cli(cli_bin, root, &args(w), url, admin);
     let u = |w: &[&str]| cli(cli_bin, root, &args(w), url, user);
     let scope = format!("tag:{tag}");
@@ -957,10 +977,56 @@ fn seed(
             "release",
         )?;
     }
-    Ok(token)
+    // Leave an active lease and a queued waiter across the Go <-> Rust handoff.
+    let active = must(
+        u(&[
+            "lease",
+            "request",
+            "--tag",
+            tag,
+            "--duration",
+            "90s",
+            "--no-wait",
+            "--request-id",
+            "seed-active",
+            "--json",
+        ])?,
+        0,
+        "seed active lease",
+    )?;
+    let active_lease = text(&active, "/data/lease/id")?;
+    token = int(&active, "/data/lease/fencing_token")?;
+    let waiter_body = json!({
+        "version": 1,
+        "type": "request",
+        "id": "rpc-waiter",
+        "op": "lease.acquire",
+        "data": {
+            "request_id": "seed-waiter",
+            "tag": tag,
+            "duration_ms": 60_000,
+            "wait_timeout_ms": 60_000,
+        }
+    });
+    let http = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let wait_resp = http
+        .post(format!("{url}/v1/rpc"))
+        .bearer_auth(user)
+        .json(&waiter_body)
+        .send()?;
+    ensure_eq(wait_resp.status().as_u16(), 200, "seed queued waiter rpc")?;
+    let wait_json: Value = wait_resp.json()?;
+    ensure_eq(
+        text(&wait_json, "/data/status")?,
+        "queued",
+        "seed waiter queued",
+    )?;
+    Ok((token, active_lease))
 }
 
-/// Opens foreign state, verifies it through every read op, then leases with a higher fence.
+/// Opens foreign state, verifies active lease + queued waiter promotion, then leases with higher fence.
 fn verify_foreign(
     cli_bin: &Path,
     root: &Root,
@@ -969,6 +1035,7 @@ fn verify_foreign(
     user: &str,
     tag: &str,
     previous: i64,
+    active_lease: &str,
 ) -> TestResult {
     let a = |w: &[&str]| cli(cli_bin, root, &args(w), url, admin);
     let u = |w: &[&str]| cli(cli_bin, root, &args(w), url, user);
@@ -981,20 +1048,68 @@ fn verify_foreign(
         .iter()
         .find(|r| r["id"] == "io-1")
         .ok_or("seeded resource missing")?;
-    ensure_eq(
-        &resource["state"],
-        &json!("available"),
-        "resource available",
-    )?;
+    ensure_eq(&resource["state"], &json!("leased"), "resource leased")?;
     ensure_eq(
         int(resource, "/fencing_token")?,
         previous,
         "persisted fence",
     )?;
-    must(
+    let q = must(
         a(&["queue", "status", "--tag", tag, "--json"])?,
         0,
         "queue status",
+    )?;
+    ensure_eq(
+        int(&q, "/data/queued_count")?,
+        1,
+        "foreign queued waiter preserved",
+    )?;
+    let waiter_before = must(
+        u(&["lease", "status", "--request-id", "seed-waiter", "--json"])?,
+        0,
+        "foreign waiter status before release",
+    )?;
+    ensure_eq(
+        text(&waiter_before, "/data/status")?,
+        "queued",
+        "foreign waiter queued before release",
+    )?;
+    // Release the foreign active lease and verify the foreign queued waiter is promoted.
+    must(
+        u(&["lease", "release", "--id", active_lease, "--json"])?,
+        0,
+        "release foreign active lease",
+    )?;
+    let q_after = must(
+        a(&["queue", "status", "--tag", tag, "--json"])?,
+        0,
+        "queue status after promotion",
+    )?;
+    ensure_eq(
+        int(&q_after, "/data/queued_count")?,
+        0,
+        "foreign waiter promoted out of queue",
+    )?;
+    let promoted = must(
+        u(&["lease", "status", "--request-id", "seed-waiter", "--json"])?,
+        0,
+        "foreign waiter promoted status",
+    )?;
+    ensure_eq(
+        text(&promoted, "/data/status")?,
+        "leased",
+        "foreign waiter promoted to leased",
+    )?;
+    let promoted_id = text(&promoted, "/data/lease/id")?;
+    let promoted_fence = int(&promoted, "/data/lease/fencing_token")?;
+    ensure(
+        promoted_fence > previous,
+        format!("promoted fence {promoted_fence} > foreign {previous}"),
+    )?;
+    must(
+        u(&["lease", "release", "--id", &promoted_id, "--json"])?,
+        0,
+        "release promoted foreign waiter",
     )?;
     let history = must(a(&["history", "--limit", "100", "--json"])?, 0, "history")?;
     let entries = array(&history, "/data/entries")?;
@@ -1038,8 +1153,8 @@ fn verify_foreign(
     )?;
     let fence = int(&granted, "/data/lease/fencing_token")?;
     ensure(
-        fence > previous,
-        format!("fencing {fence} > foreign {previous}"),
+        fence > promoted_fence,
+        format!("fencing {fence} > promoted {promoted_fence}"),
     )?;
     let lease = text(&granted, "/data/lease/id")?;
     must(
@@ -1099,24 +1214,33 @@ fn c4_06_bidirectional_sqlite_v4_interop() -> TestResult {
             true,
         )?;
         let tag = "io.pool";
-        let previous = seed(first, &root, &writer.url, &admin, &user, tag)?;
-        ensure_eq(previous, 2, format!("{direction}: two seeded grants"))?;
+        let (previous, active_lease) = seed(first, &root, &writer.url, &admin, &user, tag)?;
+        ensure_eq(previous, 3, format!("{direction}: three seeded grants"))?;
         writer.stop()?;
         // WAL sidecars may persist beside the database; a hot rollback journal may not.
         ensure(
             !state.join("leases.sqlite-journal").exists(),
             format!("{direction}: clean shutdown left a hot journal"),
         )?;
-        // The reader opens the writer's files exactly as left (no checkpoint in between).
+        // The reader opens the writer's files without re-bootstrapping admin.
         let reader = Proc::spawn(
             second,
             &root,
             &format!("{direction}-reader"),
             &state,
             &[],
-            true,
+            false,
         )?;
-        verify_foreign(second, &root, &reader.url, &admin, &user, tag, previous)?;
+        verify_foreign(
+            second,
+            &root,
+            &reader.url,
+            &admin,
+            &user,
+            tag,
+            previous,
+            &active_lease,
+        )?;
         reader.stop()?;
         ensure_eq(
             haligward_lease_server::schema::verify(

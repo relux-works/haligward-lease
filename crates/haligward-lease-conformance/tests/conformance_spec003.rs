@@ -119,6 +119,15 @@ impl MockSso {
                     scopes(&[("tag:sc.pool", "write")]),
                 ),
                 (
+                    "dbuser",
+                    "sub-dbuser",
+                    "id/dbuser",
+                    SsoGlobalRole::User,
+                    false,
+                    false,
+                    scopes(&[]),
+                ),
+                (
                     "reader",
                     "sub-reader",
                     "id/reader",
@@ -318,8 +327,8 @@ impl ExternalSsoRuntime for MockSso {
             .get_mut(&token)
             .ok_or_else(|| err(404, "NOT_FOUND"))?;
         match invite.1 {
-            "revoked" => Err(err(409, "INVITE_REVOKED")),
-            "redeemed" => Err(err(409, "INVITE_REPLAYED")),
+            "revoked" => Err(err(409, "CONFLICT")),
+            "redeemed" => Err(err(409, "CONFLICT")),
             _ => {
                 invite.1 = "redeemed";
                 Ok(json!({"record":{"name":caller.name,"role":"user"}}))
@@ -605,7 +614,13 @@ fn c3_02_sessions_me_expiry_and_logout() -> TestResult {
     }
     ensure_eq(LEASE_CAPABILITIES.len(), 11, "closed capability catalog")?;
     let expired = session_token("expired");
-    expect(&d.get("/auth/me", Some(&expired))?, 401, "expired /auth/me")?;
+    let expired_me = d.get("/auth/me", Some(&expired))?;
+    expect(&expired_me, 401, "expired /auth/me")?;
+    ensure_eq(
+        expired_me.header("www-authenticate"),
+        "Bearer realm=\"seallink-sso\"",
+        "sso challenge header",
+    )?;
     let rpc = d.rpc(&expired, &status_frame())?;
     expect(&rpc, 401, "expired rpc")?;
     ensure_eq(
@@ -761,6 +776,36 @@ fn c3_03_guest_disabled_escalation_and_scope_mapping() -> TestResult {
         403,
         "consumer cannot manage",
     )?;
+    // SQLite rbac_grants union for an SSO user with empty external scopes.
+    let dbuser = session_token("dbuser");
+    expect(
+        &acquire(&dbuser, "db-0", "sc.pool")?,
+        403,
+        "ungranted sso user denied",
+    )?;
+    let dbuser_actor = seallink_actor_id("sub-dbuser");
+    expect(
+        &d.rpc(
+            &admin,
+            &frame(
+                "rbac.grant",
+                "",
+                json!({"subject": dbuser_actor, "role": "consumer", "scope": "tag:sc.pool"}),
+            ),
+        )?,
+        200,
+        "grant sqlite rbac to sso actor",
+    )?;
+    expect(
+        &acquire(&dbuser, "db-1", "sc.pool")?,
+        200,
+        "sqlite rbac union allows scoped acquire",
+    )?;
+    expect(
+        &acquire(&dbuser, "db-2", "other.pool")?,
+        403,
+        "sqlite rbac union denies outside scope",
+    )?;
     d.close()
 }
 
@@ -856,10 +901,10 @@ fn c3_04_discovery_approval_and_invite_lifecycle() -> TestResult {
             &json!({"invite_token":text(&reply.body, "/invite_token")?}),
         )
     };
-    expect_code(&redeem(&revoked)?, 409, "INVITE_REVOKED", "revoked invite")?;
+    expect_code(&redeem(&revoked)?, 409, "CONFLICT", "revoked invite")?;
     let fresh = mint()?;
     expect(&redeem(&fresh)?, 200, "first redemption")?;
-    expect_code(&redeem(&fresh)?, 409, "INVITE_REPLAYED", "replayed invite")?;
+    expect_code(&redeem(&fresh)?, 409, "CONFLICT", "replayed invite")?;
     d.close()
 }
 
