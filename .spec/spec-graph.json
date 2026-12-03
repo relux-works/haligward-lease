@@ -3,18 +3,18 @@
   "project_id": "proj_vhn5gb3gn26pdyucfb4bwyilxm",
   "project_slug": "haligward-lease",
   "project_name": "Haligward Lease",
-  "board_seq": 216,
+  "board_seq": 218,
   "stats": {
-    "total_nodes": 7,
+    "total_nodes": 8,
     "by_type": {
       "axiom": 1,
       "conformance": 3,
-      "spec": 3
+      "spec": 4
     },
     "by_state": {
-      "accepted": 7
+      "accepted": 8
     },
-    "support_edges": 9
+    "support_edges": 13
   },
   "nodes": [
     {
@@ -64,6 +64,18 @@
       "rev_id": "rev_7xhefjqb2kvkbfj3hzjne7v7eq",
       "depth": 3,
       "file": "specs/SPEC-003.md"
+    },
+    {
+      "key": "SPEC-004",
+      "entity_id": "ent_ujssdode3ols4l73isetn4wr24",
+      "type": "spec",
+      "title": "SPEC-004: Verified Rust + Lean 4 Core Architecture, Formal Safety Theorems \u0026 Dual-Implementation Parity",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_43iwikxmqilzk544vd4ptz6xda",
+      "depth": 4,
+      "file": "specs/SPEC-004.md"
     },
     {
       "key": "CONF-001",
@@ -119,6 +131,11 @@
       "kind": "supports"
     },
     {
+      "source": "AXIOM-001",
+      "target": "SPEC-004",
+      "kind": "supports"
+    },
+    {
       "source": "SPEC-001",
       "target": "CONF-001",
       "kind": "supports"
@@ -134,6 +151,11 @@
       "kind": "supports"
     },
     {
+      "source": "SPEC-001",
+      "target": "SPEC-004",
+      "kind": "supports"
+    },
+    {
       "source": "SPEC-002",
       "target": "CONF-002",
       "kind": "supports"
@@ -144,8 +166,18 @@
       "kind": "supports"
     },
     {
+      "source": "SPEC-002",
+      "target": "SPEC-004",
+      "kind": "supports"
+    },
+    {
       "source": "SPEC-003",
       "target": "CONF-003",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-003",
+      "target": "SPEC-004",
       "kind": "supports"
     }
   ]

@@ -4,7 +4,7 @@
 
 > **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_hlet4cx3x4v23xaf4iiszvc6eq`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
-> **Supports:** [CONF-001](./CONF-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md)
+> **Supports:** [CONF-001](./CONF-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
 
 ## 1. Abstract, Scope & Non-Goals
 
