@@ -1,5 +1,5 @@
 {
-  "board_seq": 313,
+  "board_seq": 315,
   "edges": [
     {
       "kind": "supports",
@@ -180,10 +180,10 @@
       "entity_id": "ent_r4q7nlimjwgo2njyokjkgfdsge",
       "file": "specs/CONF-002.md",
       "key": "CONF-002",
-      "rev_id": "rev_q76ymzjc6n32ziy5osf2jjhly4",
-      "rev_no": 4,
+      "rev_id": "rev_r2anqhe7s4ras2cahk2cug4kku",
+      "rev_no": 5,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub & Scoped Pool RBAC: admin, consumer, watcher)",
       "type": "conformance"
     },

@@ -1,7 +1,7 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `313`
+- **Board Sequence (`board_seq`):** `315`
 - **Published Nodes:** `11` (`20` support edges)
 
 ## Table of Contents
@@ -687,7 +687,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub & Scoped Pool RBAC: admin, consumer, watcher)
 
-- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `4` · **Revision:** `r4` (`rev_q76ymzjc6n32ziy5osf2jjhly4`)
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r5` (`rev_r2anqhe7s4ras2cahk2cug4kku`)
 - **Grounded On:** `SPEC-002`
 
 ## 1. Purpose & Runner Binding
