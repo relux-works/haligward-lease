@@ -1,5 +1,5 @@
 {
-  "board_seq": 317,
+  "board_seq": 319,
   "edges": [
     {
       "kind": "supports",
@@ -204,10 +204,10 @@
       "entity_id": "ent_ezikp7cb3xp3cd2bccwyy7seqy",
       "file": "specs/CONF-004.md",
       "key": "CONF-004",
-      "rev_id": "rev_rhvzk3hqkhpotxfynjph7pia34",
-      "rev_no": 2,
+      "rev_id": "rev_avgoseb2k3b62cn57adsj3c53i",
+      "rev_no": 3,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)",
       "type": "conformance"
     },
