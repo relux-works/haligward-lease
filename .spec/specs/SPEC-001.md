@@ -1,9 +1,9 @@
 # SPEC-001: Haligward Lease v4 Core Pool/Lease FSM, SQLite v4 Store, Dual HTTP/Unix Transport & Active Expiry Eviction Hooks
 
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=4 rev_id=rev_hlet4cx3x4v23xaf4iiszvc6eq -->
+<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=7 rev_id=rev_xai3wffkm3tutdcefnnpqpz7ki -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_hlet4cx3x4v23xaf4iiszvc6eq`)
-> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r7` (`rev_xai3wffkm3tutdcefnnpqpz7ki`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [FSPEC-001](./FSPEC-001.md)
 > **Supports:** [CONF-001](./CONF-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
 
 ## 1. Abstract, Scope & Non-Goals

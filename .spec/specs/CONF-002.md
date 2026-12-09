@@ -2,7 +2,7 @@
 
 <!-- axiloom-spec-sync: key=CONF-002 type=conformance state=accepted rev_no=4 rev_id=rev_q76ymzjc6n32ziy5osf2jjhly4 -->
 
-> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_q76ymzjc6n32ziy5osf2jjhly4`)
+> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r4` (`rev_q76ymzjc6n32ziy5osf2jjhly4`)
 > **Grounded On:** [SPEC-002](./SPEC-002.md)
 
 ## 1. Purpose & Runner Binding

@@ -1,8 +1,8 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `296`
-- **Published Nodes:** `11` (`16` support edges)
+- **Board Sequence (`board_seq`):** `302`
+- **Published Nodes:** `11` (`17` support edges)
 
 ## Table of Contents
 
@@ -60,8 +60,8 @@ Haligward Lease defines strict abstract boundary interfaces for external or sibl
 
 ### SPEC-001: Haligward Lease v4 Core Pool/Lease FSM, SQLite v4 Store, Dual HTTP/Unix Transport & Active Expiry Eviction Hooks
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r4` (`rev_hlet4cx3x4v23xaf4iiszvc6eq`)
-- **Grounded On:** `AXIOM-001`
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r7` (`rev_xai3wffkm3tutdcefnnpqpz7ki`)
+- **Grounded On:** `AXIOM-001`, `FSPEC-001`
 - **Supports:** `CONF-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`
 
 ## 1. Abstract, Scope & Non-Goals
@@ -278,7 +278,7 @@ SQLite MUST run with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAG
 
 ### SPEC-002: Pluggable Identity Verifier Contract, Opt-In Local JWS Auth Stub & Scoped Pool RBAC (admin, consumer, watcher)
 
-- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_moldppqfcrg423ytzniotcscaq`)
+- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r4` (`rev_moldppqfcrg423ytzniotcscaq`)
 - **Grounded On:** `AXIOM-001`, `SPEC-001`
 - **Supports:** `CONF-002`, `SPEC-003`, `SPEC-004`
 
@@ -415,7 +415,7 @@ type IdentityVerifier interface {
 
 ### SPEC-003: External Cryptographic SSO & Canonical RBAC Administration Boundary, CLI Auth UX & macOS Aqua LaunchAgent Lifecycle
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r2` (`rev_7xhefjqb2kvkbfj3hzjne7v7eq`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `4` · **Revision:** `r2` (`rev_7xhefjqb2kvkbfj3hzjne7v7eq`)
 - **Grounded On:** `AXIOM-001`, `SPEC-001`, `SPEC-002`
 - **Supports:** `CONF-003`, `SPEC-004`
 
@@ -564,7 +564,7 @@ All routes in this section MUST emit `Content-Type: application/json` and `Cache
 
 ### SPEC-004: Verified Rust + Lean 4 Core Architecture, Formal Safety Theorems & Dual-Implementation Parity
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r3` (`rev_wrv37zysckmemewfov24ecnleu`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `5` · **Revision:** `r3` (`rev_wrv37zysckmemewfov24ecnleu`)
 - **Grounded On:** `AXIOM-001`, `SPEC-001`, `SPEC-002`, `SPEC-003`
 - **Supports:** `CONF-004`
 
@@ -659,7 +659,7 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 
 ### CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport & Eviction Hooks)
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r4` (`rev_rs7tjyhbqqfowrojbxb4v7nari`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r4` (`rev_rs7tjyhbqqfowrojbxb4v7nari`)
 - **Grounded On:** `SPEC-001`
 
 ## 1. Purpose & Runner Binding
@@ -698,7 +698,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub & Scoped Pool RBAC: admin, consumer, watcher)
 
-- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r4` (`rev_q76ymzjc6n32ziy5osf2jjhly4`)
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `4` · **Revision:** `r4` (`rev_q76ymzjc6n32ziy5osf2jjhly4`)
 - **Grounded On:** `SPEC-002`
 
 ## 1. Purpose & Runner Binding
@@ -728,7 +728,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX & Aqua LaunchAgent)
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r2` (`rev_dvwzdmbwip4geyjmk7e6wum53e`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `5` · **Revision:** `r2` (`rev_dvwzdmbwip4geyjmk7e6wum53e`)
 - **Grounded On:** `SPEC-003`
 
 ## 1. Purpose & Runner Binding
@@ -758,7 +758,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r2` (`rev_rhvzk3hqkhpotxfynjph7pia34`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `6` · **Revision:** `r2` (`rev_rhvzk3hqkhpotxfynjph7pia34`)
 - **Grounded On:** `SPEC-004`
 
 ## 1. Purpose & Runner Binding
@@ -795,7 +795,7 @@ Executable conformance and formal verification suite verifying every normative r
 
 - **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_ihalsnpvkplu5tvy7vuky76y7m`)
 - **Grounded On:** `AXIOM-001`
-- **Supports:** `PROOF-001`
+- **Supports:** `PROOF-001`, `SPEC-001`
 
 ## 1. Abstract, Scope & Non-Goals
 
