@@ -1,7 +1,7 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `319`
+- **Board Sequence (`board_seq`):** `322`
 - **Published Nodes:** `11` (`20` support edges)
 
 ## Table of Contents
