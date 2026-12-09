@@ -1,5 +1,5 @@
 {
-  "board_seq": 306,
+  "board_seq": 308,
   "edges": [
     {
       "kind": "supports",
@@ -45,6 +45,11 @@
       "kind": "supports",
       "source": "FSPEC-001",
       "target": "SPEC-003"
+    },
+    {
+      "kind": "supports",
+      "source": "FSPEC-001",
+      "target": "SPEC-004"
     },
     {
       "kind": "supports",
@@ -151,11 +156,11 @@
       "entity_id": "ent_ujssdode3ols4l73isetn4wr24",
       "file": "specs/SPEC-004.md",
       "key": "SPEC-004",
-      "rev_id": "rev_wrv37zysckmemewfov24ecnleu",
-      "rev_no": 3,
+      "rev_id": "rev_3hsm2nxc5wmrlkw7puze5lzkru",
+      "rev_no": 4,
       "state": "accepted",
-      "support_state": "unsupported",
-      "title": "SPEC-004: Verified Rust + Lean 4 Core Architecture, Formal Safety Theorems & Dual-Implementation Parity",
+      "support_state": "supported",
+      "title": "SPEC-004: Verified Rust Workspace Architecture, Thin-Shell Integration & Dual-Implementation Parity",
       "type": "spec"
     },
     {
@@ -246,7 +251,7 @@
       "proof": 1,
       "spec": 4
     },
-    "support_edges": 19,
+    "support_edges": 20,
     "total_nodes": 11
   }
 }
