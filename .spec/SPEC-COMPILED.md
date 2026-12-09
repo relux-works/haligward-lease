@@ -1,8 +1,8 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `302`
-- **Published Nodes:** `11` (`17` support edges)
+- **Board Sequence (`board_seq`):** `304`
+- **Published Nodes:** `11` (`18` support edges)
 
 ## Table of Contents
 
@@ -278,8 +278,8 @@ SQLite MUST run with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAG
 
 ### SPEC-002: Pluggable Identity Verifier Contract, Opt-In Local JWS Auth Stub & Scoped Pool RBAC (admin, consumer, watcher)
 
-- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r4` (`rev_moldppqfcrg423ytzniotcscaq`)
-- **Grounded On:** `AXIOM-001`, `SPEC-001`
+- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_2y6ck3j5yq75wb3l4oe7psnzka`)
+- **Grounded On:** `AXIOM-001`, `FSPEC-001`, `SPEC-001`
 - **Supports:** `CONF-002`, `SPEC-003`, `SPEC-004`
 
 ## 1. Abstract, Scope & Non-Goals
@@ -795,7 +795,7 @@ Executable conformance and formal verification suite verifying every normative r
 
 - **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_ihalsnpvkplu5tvy7vuky76y7m`)
 - **Grounded On:** `AXIOM-001`
-- **Supports:** `PROOF-001`, `SPEC-001`
+- **Supports:** `PROOF-001`, `SPEC-001`, `SPEC-002`
 
 ## 1. Abstract, Scope & Non-Goals
 
