@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Haligward Lease` (`proj_vhn5gb3gn26pdyucfb4bwyilxm`)
-- **Board Sequence (`board_seq`):** `322`
+- **Board Sequence (`board_seq`):** `336`
 - **Published Nodes:** `11` (`20` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
