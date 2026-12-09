@@ -1,8 +1,8 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `304`
-- **Published Nodes:** `11` (`18` support edges)
+- **Board Sequence (`board_seq`):** `306`
+- **Published Nodes:** `11` (`19` support edges)
 
 ## Table of Contents
 
@@ -415,8 +415,8 @@ type IdentityVerifier interface {
 
 ### SPEC-003: External Cryptographic SSO & Canonical RBAC Administration Boundary, CLI Auth UX & macOS Aqua LaunchAgent Lifecycle
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `4` · **Revision:** `r2` (`rev_7xhefjqb2kvkbfj3hzjne7v7eq`)
-- **Grounded On:** `AXIOM-001`, `SPEC-001`, `SPEC-002`
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r3` (`rev_dnn6qhaaqaysrycviwtadynb5q`)
+- **Grounded On:** `AXIOM-001`, `FSPEC-001`, `SPEC-001`, `SPEC-002`
 - **Supports:** `CONF-003`, `SPEC-004`
 
 ## 1. Abstract, Scope & Non-Goals
@@ -795,7 +795,7 @@ Executable conformance and formal verification suite verifying every normative r
 
 - **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_ihalsnpvkplu5tvy7vuky76y7m`)
 - **Grounded On:** `AXIOM-001`
-- **Supports:** `PROOF-001`, `SPEC-001`, `SPEC-002`
+- **Supports:** `PROOF-001`, `SPEC-001`, `SPEC-002`, `SPEC-003`
 
 ## 1. Abstract, Scope & Non-Goals
 

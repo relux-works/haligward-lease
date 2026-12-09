@@ -1,9 +1,9 @@
 # SPEC-003: External Cryptographic SSO & Canonical RBAC Administration Boundary, CLI Auth UX & macOS Aqua LaunchAgent Lifecycle
 
-<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=2 rev_id=rev_7xhefjqb2kvkbfj3hzjne7v7eq -->
+<!-- axiloom-spec-sync: key=SPEC-003 type=spec state=accepted rev_no=3 rev_id=rev_dnn6qhaaqaysrycviwtadynb5q -->
 
-> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r2` (`rev_7xhefjqb2kvkbfj3hzjne7v7eq`)
-> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md)
+> **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_dnn6qhaaqaysrycviwtadynb5q`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [FSPEC-001](./FSPEC-001.md), [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md)
 > **Supports:** [CONF-003](./CONF-003.md), [SPEC-004](./SPEC-004.md)
 
 ## 1. Abstract, Scope & Non-Goals

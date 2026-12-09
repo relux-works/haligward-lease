@@ -1,5 +1,5 @@
 {
-  "board_seq": 304,
+  "board_seq": 306,
   "edges": [
     {
       "kind": "supports",
@@ -40,6 +40,11 @@
       "kind": "supports",
       "source": "FSPEC-001",
       "target": "SPEC-002"
+    },
+    {
+      "kind": "supports",
+      "source": "FSPEC-001",
+      "target": "SPEC-003"
     },
     {
       "kind": "supports",
@@ -134,10 +139,10 @@
       "entity_id": "ent_gqh2b34mlkybggrxixrswsty3u",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_7xhefjqb2kvkbfj3hzjne7v7eq",
-      "rev_no": 2,
+      "rev_id": "rev_dnn6qhaaqaysrycviwtadynb5q",
+      "rev_no": 3,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "SPEC-003: External Cryptographic SSO & Canonical RBAC Administration Boundary, CLI Auth UX & macOS Aqua LaunchAgent Lifecycle",
       "type": "spec"
     },
@@ -241,7 +246,7 @@
       "proof": 1,
       "spec": 4
     },
-    "support_edges": 18,
+    "support_edges": 19,
     "total_nodes": 11
   }
 }
