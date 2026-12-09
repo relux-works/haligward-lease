@@ -1,5 +1,5 @@
 {
-  "board_seq": 315,
+  "board_seq": 317,
   "edges": [
     {
       "kind": "supports",
@@ -192,10 +192,10 @@
       "entity_id": "ent_idsridzszehu4qwclq3vpzuxpq",
       "file": "specs/CONF-003.md",
       "key": "CONF-003",
-      "rev_id": "rev_dvwzdmbwip4geyjmk7e6wum53e",
-      "rev_no": 2,
+      "rev_id": "rev_c6p2ljjwqyqnnib72oictrjmsy",
+      "rev_no": 3,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX & Aqua LaunchAgent)",
       "type": "conformance"
     },

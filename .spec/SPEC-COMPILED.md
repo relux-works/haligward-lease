@@ -1,7 +1,7 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `315`
+- **Board Sequence (`board_seq`):** `317`
 - **Published Nodes:** `11` (`20` support edges)
 
 ## Table of Contents
@@ -717,7 +717,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX & Aqua LaunchAgent)
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `5` · **Revision:** `r2` (`rev_dvwzdmbwip4geyjmk7e6wum53e`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r3` (`rev_c6p2ljjwqyqnnib72oictrjmsy`)
 - **Grounded On:** `SPEC-003`
 
 ## 1. Purpose & Runner Binding
