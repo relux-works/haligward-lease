@@ -1,5 +1,5 @@
 {
-  "board_seq": 294,
+  "board_seq": 296,
   "edges": [
     {
       "kind": "supports",
@@ -25,6 +25,11 @@
       "kind": "supports",
       "source": "AXIOM-001",
       "target": "SPEC-004"
+    },
+    {
+      "kind": "supports",
+      "source": "FSPEC-001",
+      "target": "PROOF-001"
     },
     {
       "kind": "supports",
@@ -197,6 +202,18 @@
       "support_state": "supported",
       "title": "FSPEC-001: Pure Zero-I/O Lease State Machine, Fencing, Policy & Scoped RBAC Formal Core",
       "type": "fspec"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_55kv5gx67dg3eylhu2agrld3eu",
+      "file": "specs/PROOF-001.md",
+      "key": "PROOF-001",
+      "rev_id": "rev_7fy3ieoibrq7hu3qy3iirxpvb4",
+      "rev_no": 1,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "PROOF-001: Lean 4 Formal Proof Suite for FSPEC-001 (17 Theorems, 0 Sorry, Strict Shell Seam)",
+      "type": "proof"
     }
   ],
   "project_id": "proj_vhn5gb3gn26pdyucfb4bwyilxm",
@@ -205,15 +222,16 @@
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 10
+      "accepted": 11
     },
     "by_type": {
       "axiom": 1,
       "conformance": 4,
       "fspec": 1,
+      "proof": 1,
       "spec": 4
     },
-    "support_edges": 15,
-    "total_nodes": 10
+    "support_edges": 16,
+    "total_nodes": 11
   }
 }

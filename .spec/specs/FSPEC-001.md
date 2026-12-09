@@ -4,6 +4,7 @@
 
 > **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r1` (`rev_ihalsnpvkplu5tvy7vuky76y7m`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+> **Supports:** [PROOF-001](./PROOF-001.md)
 
 ## 1. Abstract, Scope & Non-Goals
 
