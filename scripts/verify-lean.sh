@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLCHAIN_AENEAS="${AENEAS_HOME:-$HOME/work/toolchains/aeneas}"
 TOOLCHAIN_CHARON="${CHARON_HOME:-$HOME/work/toolchains/charon}"
-LAKE_CACHE="${HALIGWARD_LEASE_LAKE_CACHE:-}"
+LAKE_CACHE="${AXILOOM_LAKE_CACHE:-${HALIGWARD_LEASE_LAKE_CACHE:-$HOME/work/toolchains/lake-packages}}"
 for d in "$HOME/.cargo/bin" "$HOME/.elan/bin" "$TOOLCHAIN_CHARON" "$HOME/work/toolchains/bin" "$TOOLCHAIN_AENEAS"; do
   if [ -d "$d" ]; then
     PATH="$d:$PATH"
@@ -28,7 +28,7 @@ if grep -rnE '\b(sorry|admit|bv_decide)\b|^[[:space:]]*(noncomputable|axiom)\b' 
   exit 1
 fi
 
-echo "==> [4/4] Verifying all 14 Lean 4 safety theorems & CheckAxioms gate via lake build"
+echo "==> [4/4] Verifying all 17 Lean 4 safety theorems & CheckAxioms gate via lake build"
 (
   cd "$ROOT_DIR/lean"
   if [ ! -e ".lake/packages" ] && [ -n "$LAKE_CACHE" ] && [ -d "$LAKE_CACHE" ]; then
@@ -43,4 +43,4 @@ echo "==> [4/4] Verifying all 14 Lean 4 safety theorems & CheckAxioms gate via l
   fi
   lake build
 )
-echo "OK: haligward-lease-core extracted and all 14 safety theorems verified in Lean 4 (0 sorry, standard axioms only)!"
+echo "OK: haligward-lease-core extracted and all 17 safety theorems verified in Lean 4 (0 sorry, standard axioms only)!"

@@ -61,7 +61,7 @@ pub fn prepare_tls(config: &Config) -> Result<Option<Arc<ServerConfig>>, StoreEr
     }
     let key_bytes = read_pem_file(key_path, true)?;
     let key = PrivateKeyDer::from_pem_slice(key_bytes.as_slice()).map_err(|_| invalid())?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| invalid())?;

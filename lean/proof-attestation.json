@@ -3,31 +3,46 @@
   "counts": {
     "conformance_only": 44,
     "gap": 2,
-    "proven": 26,
-    "rules_total": 72,
-    "specs": 4,
-    "theorems_check_axioms_gated": 14
+    "proven": 40,
+    "rules_total": 86,
+    "specs": 5,
+    "theorems_check_axioms_gated": 17
   },
   "leaves": {
     "aeneas_lean_sha256": "c67775aadf0dc5863928556e0ac7df38adee148b101eeeeed57be4a996ce5bb3",
-    "check_axioms_sha256": "6c665cfad6e5e973bd748e6c0d03a33177518762992cc15c1742b2cd9913ccc7",
-    "manifest_rules_sha256": "395fe60bdfe1e2db0c0c04746396d64128138f923f8de04b4394e4c76ec12db2",
-    "proofs_lean_sha256": "a4255bf231cc0ad6cd57654a281cbc028fd162c23147a9b2b53e81bb0604e31b",
+    "check_axioms_sha256": "9c3593c996d2978e27e0ca19fc54f35306dccd9ebf944b617c7591ffeae5e5a1",
+    "manifest_rules_sha256": "1482c0533a31499baa8e8f4e99fc10133577f5b2b94f7146300eab037e35b63b",
+    "proofs_lean_sha256": "1961c96eb902423309260270d472ca7342fc42ac1fabfcd02d97ac7edb482c2e",
     "rust_core_files_sha256": "514e9ec4892db0706469d78560ea5bb9adc6af87a5e57dc23ea7be1da57be187",
     "spec_revs": {
-      "SPEC-001": "rev_hlet4cx3x4v23xaf4iiszvc6eq",
-      "SPEC-002": "rev_moldppqfcrg423ytzniotcscaq",
-      "SPEC-003": "rev_7xhefjqb2kvkbfj3hzjne7v7eq",
-      "SPEC-004": "rev_wrv37zysckmemewfov24ecnleu"
+      "FSPEC-001": "rev_ihalsnpvkplu5tvy7vuky76y7m",
+      "SPEC-001": "rev_xai3wffkm3tutdcefnnpqpz7ki",
+      "SPEC-002": "rev_2y6ck3j5yq75wb3l4oe7psnzka",
+      "SPEC-003": "rev_dnn6qhaaqaysrycviwtadynb5q",
+      "SPEC-004": "rev_3hsm2nxc5wmrlkw7puze5lzkru"
     },
-    "spec_revs_sha256": "a2ccf6850e92715ed01258ff8f0719b254cfe44a174e6d6ec6f7af5389fb23d1"
+    "spec_revs_sha256": "a5a8f4e7472ee80316b81c077453629068e35faa190af2084e16c9e9160117d4"
   },
   "project": "haligward-lease",
-  "proof_tree_sha256": "0c25684801970c8db651d3edd0175201356ad05642a362ac58a3ff25a72be9e6",
-  "schema_version": 1,
+  "proof_tree_sha256": "e4f43fdcc3f70ec118c063d30f62572fc016b795b5c9143938883f9e113b1670",
+  "schema_version": 2,
+  "shell_seam_audit": {
+    "binding_counts": {
+      "direct_call": 34,
+      "model_only": 6,
+      "unclassified": 0
+    },
+    "shell_crates_audited": [
+      "haligward-lease-server",
+      "haligward-lease-wire"
+    ],
+    "unproven_called_core_fns": []
+  },
   "theorems": [
+    "HaligwardLeaseCore.Proofs.acquire_wait_strict_bounds_sound",
     "HaligwardLeaseCore.Proofs.cancel_vs_grant_mutual_exclusion",
     "HaligwardLeaseCore.Proofs.command_pool_fail_closed",
+    "HaligwardLeaseCore.Proofs.disable_if_saturated_sound",
     "HaligwardLeaseCore.Proofs.fencing_saturation_disables",
     "HaligwardLeaseCore.Proofs.fencing_strictly_monotonic",
     "HaligwardLeaseCore.Proofs.last_global_admin_self_lockout_guard",
@@ -37,6 +52,7 @@
     "HaligwardLeaseCore.Proofs.queue_sequence_exhaustion_fail_closed",
     "HaligwardLeaseCore.Proofs.rbac_admin_tier_isolation",
     "HaligwardLeaseCore.Proofs.rbac_default_deny_and_ownership_isolation",
+    "HaligwardLeaseCore.Proofs.release_evict_and_renew_input_sound",
     "HaligwardLeaseCore.Proofs.renewal_bounded_by_caps",
     "HaligwardLeaseCore.Proofs.terminal_states_irreversible",
     "HaligwardLeaseCore.Proofs.waiter_outranks_strict_order"

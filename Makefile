@@ -10,8 +10,11 @@ fmt:
 verify-lean:
 	./scripts/verify-lean.sh
 
+PROOF_TREE_REMOTE ?=
+VERIFY_PROOF_TREE_FLAGS ?= --strict-fspec --strict-shell-seam
+
 verify-proof-tree:
-	./scripts/verify-proof-tree.sh
+	./scripts/verify-proof-tree.sh $(if $(PROOF_TREE_REMOTE),--remote $(PROOF_TREE_REMOTE)) $(VERIFY_PROOF_TREE_FLAGS)
 
 vet:
 	go vet ./...

@@ -222,21 +222,35 @@ theorem manual_single_active_lease_exclusion (res r0 r1 : resource.ResourceSnaps
 
 /-! ## 4. `command_pool_fail_closed` (`HL-THM-004`) -/
 
-/-- Both `evaluate_acquire_policy` AND raw `grant_resource` fail closed on `Command`-mode pools
-    (`grant_resource` unconditionally returns `AdapterRequired`), and `recover_resource` accepts
-    ONLY `Command` + `Quarantined` with `confirm_stopped = true`. -/
+/-- Both `evaluate_acquire_policy` AND raw `grant_resource` fail closed on `Command`-mode pools:
+    (1) `evaluate_acquire_policy` NEVER succeeds (`≠ ok (Ok v)`) on any `Command` pool;
+    (2) Once duration, wait, and tag guards pass, `evaluate_acquire_policy` on a `Command` pool
+        returns exact `CoreError.AdapterRequired`;
+    (3) `grant_resource` on a `Command` pool unconditionally returns `CoreError.AdapterRequired`;
+    (4) `recover_resource` accepts ONLY `Command` + `Quarantined` with `confirm_stopped = true`,
+        transitioning to `Disabled` when `fencing_token = MAX_INT64`. -/
 theorem command_pool_fail_closed
     (inp : policy.AcquirePolicyInput) (v : policy.AcquireVerdict)
     (res res' : resource.ResourceSnapshot) (confirm : Bool) :
     (inp.pool_mode = types.PoolMode.Command →
       policy.evaluate_acquire_policy inp ≠ ok (core.result.Result.Ok v)) ∧
+    (inp.pool_mode = types.PoolMode.Command →
+      0 < inp.duration_ns.val →
+      inp.duration_ns.val ≤ inp.effective_max_lease_ns.val →
+      ((inp.wait_mode = types.WaitMode.NoWait ∧ inp.wait_timeout_ns = 0#i64) ∨
+       (inp.wait_mode = types.WaitMode.Wait ∧ 0 < inp.wait_timeout_ns.val ∧
+        inp.wait_timeout_ns.val ≤ inp.effective_max_wait_ns.val)) →
+      inp.tag_exists = true →
+      policy.evaluate_acquire_policy inp =
+        ok (core.result.Result.Err types.CoreError.AdapterRequired)) ∧
     (res.mode = types.PoolMode.Command →
       resource.grant_resource res =
         ok (core.result.Result.Err types.CoreError.AdapterRequired)) ∧
     (resource.recover_resource res confirm = ok (core.result.Result.Ok res') →
       confirm = true ∧ res.mode = types.PoolMode.Command ∧
-      res.state = types.ResourceState.Quarantined) := by
-  refine ⟨?_, ?_, ?_⟩
+      res.state = types.ResourceState.Quarantined ∧
+      (res.fencing_token = types.MAX_INT64 → res'.state = types.ResourceState.Disabled)) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro hcmd h
     unfold policy.evaluate_acquire_policy at h
     obtain ⟨r0, _, h⟩ := result_bind_eq_ok h
@@ -255,6 +269,29 @@ theorem command_pool_fail_closed
         | Ok _ =>
           simp only [try_branch_ok, bind_ok] at h
           simp [hcmd, policy.check_pool_mode_admissible, try_branch_err, from_residual_err] at h
+  · intro hcmd hdur_pos hdur_max hwait htag
+    have h_not_le0 : ¬ (inp.duration_ns ≤ 0#i64) := by
+      intro hle; have : inp.duration_ns.val ≤ 0 := hle; omega
+    have h_not_gt_max : ¬ (inp.duration_ns > inp.effective_max_lease_ns) := by
+      intro hgt; have : inp.duration_ns.val > inp.effective_max_lease_ns.val := hgt; omega
+    have h_dur_ok : policy.check_acquire_duration inp.duration_ns inp.effective_max_lease_ns =
+        ok (core.result.Result.Ok ()) := by
+      unfold policy.check_acquire_duration
+      simp [h_not_le0, h_not_gt_max]
+    have h_wait_ok : policy.check_acquire_wait inp.wait_mode inp.wait_timeout_ns
+        inp.effective_max_wait_ns = ok (core.result.Result.Ok ()) := by
+      unfold policy.check_acquire_wait
+      rcases hwait with ⟨hwm, hwt0⟩ | ⟨hwm, hwt_pos, hwt_max⟩
+      · simp [hwm, hwt0]
+      · have h_w_not_le0 : ¬ (inp.wait_timeout_ns ≤ 0#i64) := by
+          intro hle; have : inp.wait_timeout_ns.val ≤ 0 := hle; omega
+        have h_w_not_gt : ¬ (inp.wait_timeout_ns > inp.effective_max_wait_ns) := by
+          intro hgt; have : inp.wait_timeout_ns.val > inp.effective_max_wait_ns.val := hgt; omega
+        simp [hwm, h_w_not_le0, h_w_not_gt]
+    unfold policy.evaluate_acquire_policy
+    simp [h_dur_ok, h_wait_ok, htag, hcmd, policy.check_tag_exists,
+      policy.check_pool_mode_admissible, try_branch_ok, try_branch_err,
+      from_residual_err, bind_ok]
   · intro hcmd
     unfold resource.grant_resource
     simp [hcmd, resource.check_pool_mode_manual, try_branch_err, bind_ok, from_residual_err]
@@ -269,7 +306,19 @@ theorem command_pool_fail_closed
       | Command =>
         simp only [hmode] at h
         cases hst : res.state with
-        | Quarantined => exact ⟨rfl, rfl, rfl⟩
+        | Quarantined =>
+          simp only [hst] at h
+          split at h
+          · simp at h
+          · split at h
+            · rename_i _ hmax
+              simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
+              subst h
+              exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
+            · rename_i _ hne
+              simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
+              subst h
+              exact ⟨rfl, rfl, rfl, fun hmax => absurd hmax hne⟩
         | Available | Leased | Disabled | CleanupPending => simp [hst] at h
 
 /-! ## 5. `terminal_states_irreversible` (`HL-THM-005`) -/
@@ -882,6 +931,173 @@ theorem rbac_admin_tier_isolation (inp : rbac.RbacEvalInput) :
           simp [ha, hgr_v] at hgr ⊢
     · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
 
+/-! ## 15. `disable_if_saturated_sound` (`HL-FCORE-004`) -/
+
+/-- `disable_if_saturated` transitions any `Available` resource at `MAX_INT64` to `Disabled`
+    and leaves every non-`Available` or non-saturated resource unchanged (`FSPEC-001 HL-FCORE-004`). -/
+theorem disable_if_saturated_sound (res : resource.ResourceSnapshot) :
+    (res.state = types.ResourceState.Available →
+      res.fencing_token = types.MAX_INT64 →
+      resource.disable_if_saturated res =
+        ok { res with state := types.ResourceState.Disabled }) ∧
+    ((res.state ≠ types.ResourceState.Available ∨ res.fencing_token ≠ types.MAX_INT64) →
+      resource.disable_if_saturated res = ok res) := by
+  constructor
+  · intro hst hmax
+    unfold resource.disable_if_saturated
+    simp [hst, hmax]
+  · intro hcond
+    unfold resource.disable_if_saturated
+    cases hst : res.state with
+    | Available =>
+      rcases hcond with hne_st | hne_tok
+      · exact absurd hst hne_st
+      · simp [hne_tok]
+    | Leased | Disabled | CleanupPending | Quarantined => rfl
+
+/-! ## 16. `acquire_wait_strict_bounds_sound` (`HL-FCORE-015`, `HL-FCORE-021`) -/
+
+/-- Exact admission and refusal soundness for `check_acquire_wait_strict` and `check_acquire_duration`
+    (`FSPEC-001 HL-FCORE-015`, `HL-FCORE-021`). -/
+theorem acquire_wait_strict_bounds_sound
+    (has_wt : Bool) (wt max_w dur max_d : Std.I64) :
+    (policy.check_acquire_wait_strict types.WaitMode.NoWait has_wt wt max_w =
+        ok (core.result.Result.Ok ()) →
+      has_wt = false ∧ wt = 0#i64) ∧
+    ((has_wt = true ∨ wt ≠ 0#i64) →
+      policy.check_acquire_wait_strict types.WaitMode.NoWait has_wt wt max_w =
+        ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)) ∧
+    (policy.check_acquire_wait_strict types.WaitMode.Wait has_wt wt max_w =
+        ok (core.result.Result.Ok ()) →
+      has_wt = true ∧ 0 < wt.val ∧ wt.val ≤ max_w.val) ∧
+    ((has_wt = false ∨ wt ≤ 0#i64) →
+      policy.check_acquire_wait_strict types.WaitMode.Wait has_wt wt max_w =
+        ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)) ∧
+    (has_wt = true → 0 < wt.val → wt.val > max_w.val →
+      policy.check_acquire_wait_strict types.WaitMode.Wait has_wt wt max_w =
+        ok (core.result.Result.Err types.CoreError.WaitExceedsMax)) ∧
+    (policy.check_acquire_duration dur max_d = ok (core.result.Result.Ok ()) →
+      0 < dur.val ∧ dur.val ≤ max_d.val) ∧
+    (dur ≤ 0#i64 →
+      policy.check_acquire_duration dur max_d =
+        ok (core.result.Result.Err types.CoreError.InvalidDuration)) ∧
+    (0 < dur.val → dur.val > max_d.val →
+      policy.check_acquire_duration dur max_d =
+        ok (core.result.Result.Err types.CoreError.DurationExceedsMax)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    unfold policy.check_acquire_wait_strict at h
+    cases hwt : has_wt with
+    | true => simp [hwt] at h
+    | false =>
+      simp only [hwt, Bool.false_eq_true, ↓reduceIte] at h
+      by_cases hz : wt = 0#i64
+      · exact ⟨rfl, hz⟩
+      · have hbne : (wt != 0#i64) = true := by simp [bne_iff_ne, hz]
+        simp [hbne] at h
+  · intro h
+    unfold policy.check_acquire_wait_strict
+    rcases h with ht | hne
+    · simp [ht]
+    · cases has_wt with
+      | true => simp
+      | false =>
+        have hbne : (wt != 0#i64) = true := by simp [bne_iff_ne, hne]
+        simp [hbne]
+  · intro h
+    unfold policy.check_acquire_wait_strict at h
+    cases hwt : has_wt with
+    | false => simp [hwt] at h
+    | true =>
+      simp only [hwt, ↓reduceIte] at h
+      split at h
+      · simp at h
+      · rename_i hnotle
+        split at h
+        · simp at h
+        · rename_i hnotgt
+          have h1 : ¬ (wt.val ≤ 0) := fun hle => hnotle hle
+          have h2 : ¬ (wt.val > max_w.val) := fun hgt => hnotgt hgt
+          exact ⟨rfl, by omega, by omega⟩
+  · intro h
+    unfold policy.check_acquire_wait_strict
+    rcases h with hf | hle
+    · simp [hf]
+    · cases has_wt with
+      | false => simp
+      | true => simp [hle]
+  · intro ht hpos hgt
+    unfold policy.check_acquire_wait_strict
+    have hnotle : ¬ (wt ≤ 0#i64) := by
+      intro hle; have : wt.val ≤ 0 := hle; omega
+    have hgt' : wt > max_w := hgt
+    simp [ht, hnotle, hgt']
+  · intro h
+    unfold policy.check_acquire_duration at h
+    split at h
+    · simp at h
+    · rename_i hnotle
+      split at h
+      · simp at h
+      · rename_i hnotgt
+        have h1 : ¬ (dur.val ≤ 0) := fun hle => hnotle hle
+        have h2 : ¬ (dur.val > max_d.val) := fun hgt => hnotgt hgt
+        exact ⟨by omega, by omega⟩
+  · intro hle
+    unfold policy.check_acquire_duration
+    simp [hle]
+  · intro hpos hgt
+    unfold policy.check_acquire_duration
+    have hnotle : ¬ (dur ≤ 0#i64) := by
+      intro hle; have : dur.val ≤ 0 := hle; omega
+    have hgt' : dur > max_d := hgt
+    simp [hnotle, hgt']
+
+/-! ## 17. `release_evict_and_renew_input_sound` (`HL-FCORE-022`, `HL-FCORE-023`, `HL-FCORE-024`) -/
+
+/-- Exact transition soundness for `evaluate_release`, `evaluate_evict`, and
+    `check_renew_duration_positive` (`FSPEC-001 HL-FCORE-022..024`). -/
+theorem release_evict_and_renew_input_sound
+    (ls : types.LeaseState) (now dl dur : Std.I64) :
+    (lease_fsm.is_lease_terminal ls = ok true →
+      lease_fsm.evaluate_release ls now dl = ok ls ∧
+      lease_fsm.evaluate_evict ls now dl = ok ls) ∧
+    (now ≥ dl →
+      lease_fsm.evaluate_release types.LeaseState.Active now dl = ok types.LeaseState.Expired ∧
+      lease_fsm.evaluate_evict types.LeaseState.Active now dl = ok types.LeaseState.Expired) ∧
+    (now.val < dl.val →
+      lease_fsm.evaluate_release types.LeaseState.Active now dl = ok types.LeaseState.Released ∧
+      lease_fsm.evaluate_evict types.LeaseState.Active now dl = ok types.LeaseState.Evicted) ∧
+    (lease_fsm.check_renew_duration_positive dur = ok (core.result.Result.Ok ()) →
+      0 < dur.val) ∧
+    (dur ≤ 0#i64 →
+      lease_fsm.check_renew_duration_positive dur =
+        ok (core.result.Result.Err types.CoreError.InvalidRequest)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro ht
+    cases ls with
+    | Active => simp [lease_fsm.is_lease_terminal] at ht
+    | Released | Expired | Evicted =>
+      simp [lease_fsm.evaluate_release, lease_fsm.evaluate_evict]
+  · intro hdue
+    unfold lease_fsm.evaluate_release lease_fsm.evaluate_evict lease_fsm.is_deadline_reached
+    simp [hdue]
+  · intro hlt
+    have hnotge : ¬ (now ≥ dl) := by
+      intro hge; have : now.val ≥ dl.val := hge; omega
+    unfold lease_fsm.evaluate_release lease_fsm.evaluate_evict lease_fsm.is_deadline_reached
+    simp [hnotge]
+  · intro h
+    unfold lease_fsm.check_renew_duration_positive at h
+    split at h
+    · simp at h
+    · rename_i hnotle
+      have : ¬ (dur.val ≤ 0) := fun hle => hnotle hle
+      omega
+  · intro hle
+    unfold lease_fsm.check_renew_duration_positive
+    simp [hle]
+
 #print axioms fencing_strictly_monotonic
 #print axioms fencing_saturation_disables
 #print axioms manual_single_active_lease_exclusion
@@ -896,5 +1112,8 @@ theorem rbac_admin_tier_isolation (inp : rbac.RbacEvalInput) :
 #print axioms waiter_outranks_strict_order
 #print axioms queue_sequence_exhaustion_fail_closed
 #print axioms rbac_admin_tier_isolation
+#print axioms disable_if_saturated_sound
+#print axioms acquire_wait_strict_bounds_sound
+#print axioms release_evict_and_renew_input_sound
 
 end HaligwardLeaseCore.Proofs

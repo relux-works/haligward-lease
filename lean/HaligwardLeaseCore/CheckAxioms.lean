@@ -30,6 +30,9 @@ private def requiredTheorems : List Name :=
   , ``HaligwardLeaseCore.Proofs.waiter_outranks_strict_order
   , ``HaligwardLeaseCore.Proofs.queue_sequence_exhaustion_fail_closed
   , ``HaligwardLeaseCore.Proofs.rbac_admin_tier_isolation
+  , ``HaligwardLeaseCore.Proofs.disable_if_saturated_sound
+  , ``HaligwardLeaseCore.Proofs.acquire_wait_strict_bounds_sound
+  , ``HaligwardLeaseCore.Proofs.release_evict_and_renew_input_sound
   ]
 
 #eval show MetaM Unit from do
