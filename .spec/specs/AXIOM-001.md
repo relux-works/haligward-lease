@@ -3,7 +3,7 @@
 <!-- axiloom-spec-sync: key=AXIOM-001 type=axiom state=accepted rev_no=4 rev_id=rev_owsmzcpero5fmw5rlvnazmjst4 -->
 
 > **Key:** `AXIOM-001` · **Type:** `axiom` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_owsmzcpero5fmw5rlvnazmjst4`)
-> **Supports:** [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
+> **Supports:** [FSPEC-001](./FSPEC-001.md), [SPEC-001](./SPEC-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
 
 ## 1. Purpose, Scope & System Mandate
 
