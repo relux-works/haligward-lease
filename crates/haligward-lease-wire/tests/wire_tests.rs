@@ -145,4 +145,121 @@ mod wire_tests {
             "2026-11-13T17:00:00.123456789Z"
         );
     }
+
+    #[test]
+    fn core_error_as_str_exhaustive_wire_bijection() {
+        use std::collections::BTreeSet;
+        let all = [
+            CoreError::InvalidJson,
+            CoreError::FrameTooLarge,
+            CoreError::UnsupportedVersion,
+            CoreError::UnknownOperation,
+            CoreError::InvalidRequest,
+            CoreError::InvalidTag,
+            CoreError::InvalidResourceId,
+            CoreError::InvalidLeaseId,
+            CoreError::InvalidRequestId,
+            CoreError::InvalidRequesterId,
+            CoreError::InvalidDuration,
+            CoreError::InvalidWaitMode,
+            CoreError::InvalidWaitTimeout,
+            CoreError::InvalidPoolMode,
+            CoreError::UnknownTag,
+            CoreError::UnknownResource,
+            CoreError::UnknownLease,
+            CoreError::UnknownRequest,
+            CoreError::RequestTimedOut,
+            CoreError::RequestCancelled,
+            CoreError::LeaseReleased,
+            CoreError::LeaseExpired,
+            CoreError::LeaseEvicted,
+            CoreError::DurationExceedsMax,
+            CoreError::WaitExceedsMax,
+            CoreError::AdapterRequired,
+            CoreError::PoolDisabled,
+            CoreError::QueueSequenceExhausted,
+            CoreError::RequestIdConflict,
+            CoreError::DuplicateResourceId,
+            CoreError::PoolModeMismatch,
+            CoreError::InvalidTransition,
+            CoreError::RequestNotCancellable,
+            CoreError::NoWaitBusy,
+            CoreError::Unauthenticated,
+            CoreError::Forbidden,
+            CoreError::DaemonUnavailable,
+            CoreError::ClockUnavailable,
+            CoreError::ResultUnknown,
+            CoreError::StorageUnavailable,
+            CoreError::StateCorrupt,
+            CoreError::StateIncompatible,
+            CoreError::PermissionsInvalid,
+            CoreError::UnsafeStatePath,
+            CoreError::SocketPathTooLong,
+            CoreError::InstanceRunning,
+            CoreError::SocketStaleUncertain,
+            CoreError::ClientInterrupted,
+        ];
+        let mut seen = BTreeSet::new();
+        for err in all {
+            // Exhaustive match (zero wildcard) guarantees every new CoreError variant must be mapped here.
+            let expected = match err {
+                CoreError::InvalidJson => "invalid_json",
+                CoreError::FrameTooLarge => "frame_too_large",
+                CoreError::UnsupportedVersion => "unsupported_version",
+                CoreError::UnknownOperation => "unknown_operation",
+                CoreError::InvalidRequest => "invalid_request",
+                CoreError::InvalidTag => "invalid_tag",
+                CoreError::InvalidResourceId => "invalid_resource_id",
+                CoreError::InvalidLeaseId => "invalid_lease_id",
+                CoreError::InvalidRequestId => "invalid_request_id",
+                CoreError::InvalidRequesterId => "invalid_requester_id",
+                CoreError::InvalidDuration => "invalid_duration",
+                CoreError::InvalidWaitMode => "invalid_wait_mode",
+                CoreError::InvalidWaitTimeout => "invalid_wait_timeout",
+                CoreError::InvalidPoolMode => "invalid_pool_mode",
+                CoreError::UnknownTag => "unknown_tag",
+                CoreError::UnknownResource => "unknown_resource",
+                CoreError::UnknownLease => "unknown_lease",
+                CoreError::UnknownRequest => "unknown_request",
+                CoreError::RequestTimedOut => "request_timed_out",
+                CoreError::RequestCancelled => "request_cancelled",
+                CoreError::LeaseReleased => "lease_released",
+                CoreError::LeaseExpired => "lease_expired",
+                CoreError::LeaseEvicted => "lease_evicted",
+                CoreError::DurationExceedsMax => "duration_exceeds_max",
+                CoreError::WaitExceedsMax => "wait_exceeds_max",
+                CoreError::AdapterRequired => "adapter_required",
+                CoreError::PoolDisabled => "pool_disabled",
+                CoreError::QueueSequenceExhausted => "queue_sequence_exhausted",
+                CoreError::RequestIdConflict => "request_id_conflict",
+                CoreError::DuplicateResourceId => "duplicate_resource_id",
+                CoreError::PoolModeMismatch => "pool_mode_mismatch",
+                CoreError::InvalidTransition => "invalid_transition",
+                CoreError::RequestNotCancellable => "request_not_cancellable",
+                CoreError::NoWaitBusy => "no_wait_busy",
+                CoreError::Unauthenticated => "unauthenticated",
+                CoreError::Forbidden => "forbidden",
+                CoreError::DaemonUnavailable => "daemon_unavailable",
+                CoreError::ClockUnavailable => "clock_unavailable",
+                CoreError::ResultUnknown => "result_unknown",
+                CoreError::StorageUnavailable => "storage_unavailable",
+                CoreError::StateCorrupt => "state_corrupt",
+                CoreError::StateIncompatible => "state_incompatible",
+                CoreError::PermissionsInvalid => "permissions_invalid",
+                CoreError::UnsafeStatePath => "unsafe_state_path",
+                CoreError::SocketPathTooLong => "socket_path_too_long",
+                CoreError::InstanceRunning => "instance_running",
+                CoreError::SocketStaleUncertain => "socket_stale_uncertain",
+                CoreError::ClientInterrupted => "client_interrupted",
+            };
+            let actual = err.as_str();
+            assert_eq!(actual, expected);
+            assert!(seen.insert(actual), "duplicate wire string {actual}");
+            let status = http_status_for_code(actual);
+            assert!((400..=599).contains(&status), "bad HTTP status {status} for {actual}");
+            let exit = cli_exit_status_for_code(actual);
+            assert!(exit > 0, "expected non-zero CLI exit for {actual}");
+        }
+        assert_eq!(seen.len(), 48);
+    }
 }

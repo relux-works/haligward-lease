@@ -34,6 +34,7 @@ pub struct EvictionDispatcher<S: LeaseStore + ?Sized> {
 
 impl<S: LeaseStore + ?Sized + 'static> EvictionDispatcher<S> {
     pub fn new(store: Arc<S>, config: &ServerConfig) -> Result<Self, reqwest::Error> {
+        crate::tls::ensure_crypto_provider();
         // An injected client has an opaque redirect policy. Build our own so a
         // signed payload can never be forwarded to a redirect destination.
         let client = reqwest::Client::builder()

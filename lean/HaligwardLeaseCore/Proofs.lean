@@ -222,13 +222,16 @@ theorem manual_single_active_lease_exclusion (res r0 r1 : resource.ResourceSnaps
 
 /-! ## 4. `command_pool_fail_closed` (`HL-THM-004`) -/
 
-/-- Both `evaluate_acquire_policy` AND raw `grant_resource` fail closed on `Command`-mode pools:
+/-- Both `evaluate_acquire_policy` AND raw `grant_resource` fail closed on `Command`-mode pools,
+    and `recover_resource` satisfies exact postconditions & refusals for every token range:
     (1) `evaluate_acquire_policy` NEVER succeeds (`≠ ok (Ok v)`) on any `Command` pool;
     (2) Once duration, wait, and tag guards pass, `evaluate_acquire_policy` on a `Command` pool
         returns exact `CoreError.AdapterRequired`;
     (3) `grant_resource` on a `Command` pool unconditionally returns `CoreError.AdapterRequired`;
-    (4) `recover_resource` accepts ONLY `Command` + `Quarantined` with `confirm_stopped = true`,
-        transitioning to `Disabled` when `fencing_token = MAX_INT64`. -/
+    (4) `recover_resource` returns exact `Ok { res with state := Available }` for `0 <= token < MAX_INT64`,
+        exact `Ok { res with state := Disabled }` at `token = MAX_INT64`, exact `Err InvalidRequest`
+        when `confirm = false`, exact `Err InvalidTransition` for wrong mode/state/negative token,
+        and succeeds ONLY when `confirm = true ∧ Command ∧ Quarantined ∧ 0 <= token`. -/
 theorem command_pool_fail_closed
     (inp : policy.AcquirePolicyInput) (v : policy.AcquireVerdict)
     (res res' : resource.ResourceSnapshot) (confirm : Bool) :
@@ -246,11 +249,33 @@ theorem command_pool_fail_closed
     (res.mode = types.PoolMode.Command →
       resource.grant_resource res =
         ok (core.result.Result.Err types.CoreError.AdapterRequired)) ∧
+    (confirm = true → res.mode = types.PoolMode.Command →
+      res.state = types.ResourceState.Quarantined →
+      0 ≤ res.fencing_token.val → res.fencing_token ≠ types.MAX_INT64 →
+      resource.recover_resource res confirm =
+        ok (core.result.Result.Ok { res with state := types.ResourceState.Available })) ∧
+    (confirm = true → res.mode = types.PoolMode.Command →
+      res.state = types.ResourceState.Quarantined →
+      res.fencing_token = types.MAX_INT64 →
+      resource.recover_resource res confirm =
+        ok (core.result.Result.Ok { res with state := types.ResourceState.Disabled })) ∧
+    (confirm = false →
+      resource.recover_resource res confirm =
+        ok (core.result.Result.Err types.CoreError.InvalidRequest)) ∧
+    (confirm = true →
+      (res.mode = types.PoolMode.Manual ∨
+       res.state ≠ types.ResourceState.Quarantined ∨
+       res.fencing_token < 0#i64) →
+      resource.recover_resource res confirm =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition)) ∧
     (resource.recover_resource res confirm = ok (core.result.Result.Ok res') →
       confirm = true ∧ res.mode = types.PoolMode.Command ∧
       res.state = types.ResourceState.Quarantined ∧
-      (res.fencing_token = types.MAX_INT64 → res'.state = types.ResourceState.Disabled)) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+      0 ≤ res.fencing_token.val ∧
+      res'.fencing_token = res.fencing_token ∧
+      (res.fencing_token = types.MAX_INT64 → res'.state = types.ResourceState.Disabled) ∧
+      (res.fencing_token ≠ types.MAX_INT64 → res'.state = types.ResourceState.Available)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hcmd h
     unfold policy.evaluate_acquire_policy at h
     obtain ⟨r0, _, h⟩ := result_bind_eq_ok h
@@ -295,6 +320,32 @@ theorem command_pool_fail_closed
   · intro hcmd
     unfold resource.grant_resource
     simp [hcmd, resource.check_pool_mode_manual, try_branch_err, bind_ok, from_residual_err]
+  · intro hconf hmode hst hge hne
+    have hnotlt : ¬ (res.fencing_token < 0#i64) := by
+      intro hlt; have : res.fencing_token.val < 0 := hlt; omega
+    unfold resource.recover_resource
+    simp [hconf, hmode, hst, hnotlt, hne]
+  · intro hconf hmode hst hmax
+    have hnotlt : ¬ (types.MAX_INT64 < 0#i64) := by
+      unfold types.MAX_INT64; decide
+    unfold resource.recover_resource
+    simp [hconf, hmode, hst, hmax, hnotlt]
+  · intro hconf
+    unfold resource.recover_resource
+    simp [hconf]
+  · intro hconf hbad
+    unfold resource.recover_resource
+    simp only [hconf, ↓reduceIte]
+    cases hmode : res.mode with
+    | Manual => rfl
+    | Command =>
+      cases hst : res.state with
+      | Available | Leased | Disabled | CleanupPending => rfl
+      | Quarantined =>
+        rcases hbad with hm | hs | hneg
+        · rw [hmode] at hm; cases hm
+        · exact absurd hst hs
+        · simp [hneg]
   · intro h
     unfold resource.recover_resource at h
     cases hconf : confirm with
@@ -310,15 +361,19 @@ theorem command_pool_fail_closed
           simp only [hst] at h
           split at h
           · simp at h
-          · split at h
-            · rename_i _ hmax
+          · rename_i hnotlt
+            have hge : 0 ≤ res.fencing_token.val := by
+              have : ¬ (res.fencing_token.val < 0) := fun hlt => hnotlt hlt
+              omega
+            split at h
+            · rename_i hmax
               simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
               subst h
-              exact ⟨rfl, rfl, rfl, fun _ => rfl⟩
-            · rename_i _ hne
+              exact ⟨rfl, rfl, rfl, hge, rfl, fun _ => rfl, fun hne => absurd hmax hne⟩
+            · rename_i hne
               simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
               subst h
-              exact ⟨rfl, rfl, rfl, fun hmax => absurd hmax hne⟩
+              exact ⟨rfl, rfl, rfl, hge, rfl, fun hmax => absurd hmax hne, fun _ => rfl⟩
         | Available | Leased | Disabled | CleanupPending => simp [hst] at h
 
 /-! ## 5. `terminal_states_irreversible` (`HL-THM-005`) -/
@@ -357,22 +412,63 @@ private theorem step_request_preserves_terminal (s : types.RequestState)
   | Released | Expired | Evicted | Cancelled | TimedOut | Refused =>
     simp [lease_fsm.step_request]
 
-/-- Once a lease or request enters any terminal state, no sequence of lifecycle steps
-    can ever leave that terminal state. -/
+/-- Explicit constructor characterization AND trace-level irreversibility (no circular
+    trust in `is_lease_terminal`/`is_request_terminal`):
+    (1) `is_lease_terminal ls = ok true` iff `ls ∈ {Released, Expired, Evicted}`;
+    (2) `is_request_terminal rs = ok true` iff `rs ∈ {Released, Expired, Evicted, Cancelled, TimedOut, Refused}`;
+    (3) For every explicit terminal lease constructor, every trace of `step_lease` stays at `ls`;
+    (4) For every explicit terminal request constructor, every trace of `step_request` stays at `rs`. -/
 theorem terminal_states_irreversible
-    (ls : types.LeaseState) (hlt : lease_fsm.is_lease_terminal ls = ok true)
+    (ls : types.LeaseState)
     (ltrace : List (lease_fsm.LeaseStepOp × Std.I64 × Std.I64))
-    (rs : types.RequestState) (hrt : lease_fsm.is_request_terminal rs = ok true)
+    (rs : types.RequestState)
     (rtrace : List (lease_fsm.RequestStepOp × Std.I64 × Std.I64)) :
-    run_lease_trace ls ltrace = ok ls ∧
-    run_request_trace rs rtrace = ok rs := by
-  constructor
-  · induction ltrace with
+    (lease_fsm.is_lease_terminal ls = ok true ↔
+      (ls = types.LeaseState.Released ∨
+       ls = types.LeaseState.Expired ∨
+       ls = types.LeaseState.Evicted)) ∧
+    (lease_fsm.is_request_terminal rs = ok true ↔
+      (rs = types.RequestState.Released ∨
+       rs = types.RequestState.Expired ∨
+       rs = types.RequestState.Evicted ∨
+       rs = types.RequestState.Cancelled ∨
+       rs = types.RequestState.TimedOut ∨
+       rs = types.RequestState.Refused)) ∧
+    ((ls = types.LeaseState.Released ∨
+      ls = types.LeaseState.Expired ∨
+      ls = types.LeaseState.Evicted) →
+      run_lease_trace ls ltrace = ok ls) ∧
+    ((rs = types.RequestState.Released ∨
+      rs = types.RequestState.Expired ∨
+      rs = types.RequestState.Evicted ∨
+      rs = types.RequestState.Cancelled ∨
+      rs = types.RequestState.TimedOut ∨
+      rs = types.RequestState.Refused) →
+      run_request_trace rs rtrace = ok rs) := by
+  have hlt_iff : lease_fsm.is_lease_terminal ls = ok true ↔
+      (ls = types.LeaseState.Released ∨
+       ls = types.LeaseState.Expired ∨
+       ls = types.LeaseState.Evicted) := by
+    cases ls <;> simp [lease_fsm.is_lease_terminal]
+  have hrt_iff : lease_fsm.is_request_terminal rs = ok true ↔
+      (rs = types.RequestState.Released ∨
+       rs = types.RequestState.Expired ∨
+       rs = types.RequestState.Evicted ∨
+       rs = types.RequestState.Cancelled ∨
+       rs = types.RequestState.TimedOut ∨
+       rs = types.RequestState.Refused) := by
+    cases rs <;> simp [lease_fsm.is_request_terminal]
+  refine ⟨hlt_iff, hrt_iff, ?_, ?_⟩
+  · intro hls
+    have hlt := hlt_iff.mpr hls
+    induction ltrace with
     | nil => rfl
     | cons head tail ih =>
       rcases head with ⟨op, now, deadline⟩
       simp [run_lease_trace, step_lease_preserves_terminal ls hlt op now deadline, ih]
-  · induction rtrace with
+  · intro hrs
+    have hrt := hrt_iff.mpr hrs
+    induction rtrace with
     | nil => rfl
     | cons head tail ih =>
       rcases head with ⟨op, now, deadline⟩
@@ -420,14 +516,17 @@ theorem monotonic_deadline_inclusive_expiry
 /-! ## 7. `renewal_bounded_by_caps` (`HL-THM-007`) -/
 
 /-- Every accepted `evaluate_renew` satisfies: positive `duration_ns <= max_lease_ns`,
-    active non-overdue lease, monotonic non-decreasing `new_hard_end >= current_hard_end`,
-    and cumulative `new_duration_ns = new_hard_end - granted_monotonic_ns <= max_total_lease_ns`. -/
+    active non-overdue lease, exact `new_hard_end = max(current_hard_end, monotonic_now + duration_ns)`,
+    monotonic non-decreasing `new_hard_end >= current_hard_end`, and cumulative
+    `new_duration_ns = new_hard_end - granted_monotonic_ns <= max_total_lease_ns`. -/
 theorem renewal_bounded_by_caps (inp : lease_fsm.RenewInput) (v : lease_fsm.RenewVerdict)
     (h : lease_fsm.evaluate_renew inp = ok (core.result.Result.Ok v)) :
     0 < inp.duration_ns.val ∧
     inp.duration_ns.val ≤ inp.max_lease_ns.val ∧
     inp.lease_state = types.LeaseState.Active ∧
     inp.monotonic_now.val < inp.current_hard_end_monotonic_ns.val ∧
+    v.new_hard_end_monotonic_ns.val =
+      max inp.current_hard_end_monotonic_ns.val (inp.monotonic_now.val + inp.duration_ns.val) ∧
     inp.current_hard_end_monotonic_ns.val ≤ v.new_hard_end_monotonic_ns.val ∧
     v.new_duration_ns.val = v.new_hard_end_monotonic_ns.val - inp.granted_monotonic_ns.val ∧
     v.new_duration_ns.val ≤ inp.max_total_lease_ns.val := by
@@ -483,17 +582,24 @@ theorem renewal_bounded_by_caps (inp : lease_fsm.RenewInput) (v : lease_fsm.Rene
               · rename_i hnotgt
                 have : ¬ (inp.duration_ns.val > inp.max_lease_ns.val) := fun hgt => hnotgt hgt
                 omega
-            obtain ⟨cand, _, h⟩ := result_bind_eq_ok h
+            obtain ⟨cand, hcand, h⟩ := result_bind_eq_ok h
+            have hcand_val := i64_add_ok_val hcand
             obtain ⟨nh, hnh, h⟩ := result_bind_eq_ok h
-            have h_nh_ge : inp.current_hard_end_monotonic_ns.val ≤ nh.val := by
+            have h_nh_max : nh.val =
+                max inp.current_hard_end_monotonic_ns.val
+                  (inp.monotonic_now.val + inp.duration_ns.val) ∧
+                inp.current_hard_end_monotonic_ns.val ≤ nh.val := by
               split at hnh
               · rename_i hgt
                 simp only [Result.ok.injEq] at hnh
                 subst hnh
-                have : cand.val > inp.current_hard_end_monotonic_ns.val := hgt
+                have hgt_val : cand.val > inp.current_hard_end_monotonic_ns.val := hgt
                 omega
-              · simp only [Result.ok.injEq] at hnh
+              · rename_i hnotgt
+                simp only [Result.ok.injEq] at hnh
                 subst hnh
+                have hle_val : ¬ (cand.val > inp.current_hard_end_monotonic_ns.val) :=
+                  fun hgt => hnotgt hgt
                 omega
             split at h
             · simp at h
@@ -507,60 +613,87 @@ theorem renewal_bounded_by_caps (inp : lease_fsm.RenewInput) (v : lease_fsm.Rene
                 have h_le_total : nd.val ≤ inp.max_total_lease_ns.val := by
                   have : ¬ (nd.val > inp.max_total_lease_ns.val) := fun hgt => hnotgt_total hgt
                   omega
-                exact ⟨h_pos, h_single, h_act, h_not_due, h_nh_ge, hnd_val, h_le_total⟩
+                exact ⟨h_pos, h_single, h_act, h_not_due, h_nh_max.1, h_nh_max.2, hnd_val, h_le_total⟩
 
 /-! ## 8. `cancel_vs_grant_mutual_exclusion` (`HL-THM-008`) -/
 
-/-- Mutual exclusion across BOTH grant-vs-cancel race orders:
-    (1) `evaluate_cancel` succeeds ONLY on non-overdue `Queued` requests -> `Cancelled`,
-        and any resulting cancelled request can NEVER be promoted (`can_promote_waiter = false`);
-    (2) Any `Leased`/`Released`/`Expired`/`Evicted` request is ALWAYS refused `RequestNotCancellable`;
-    (3) `evaluate_cancel_with_outcome` replays the exact stored refusal code for `Refused` requests. -/
+/-- Exact cancellation soundness, completeness, deadline refusal, and terminal replay directly
+    on production-called `evaluate_cancel_with_outcome` for EVERY `stored : CoreError`,
+    deriving the `evaluate_cancel` wrapper afterward:
+    (1) `evaluate_cancel_with_outcome` succeeds iff `Queued ∧ now < deadline`, producing `Cancelled`
+        (which is never promotable);
+    (2) `Queued` at or past deadline (`now >= deadline`) refuses `RequestTimedOut`;
+    (3) `Leased`/`Released`/`Expired`/`Evicted` always refuse `RequestNotCancellable`;
+    (4) `Cancelled`, `TimedOut`, and `Refused` replay `RequestCancelled`, `RequestTimedOut`, and `stored`;
+    (5) `evaluate_cancel` equals `evaluate_cancel_with_outcome` with `InvalidTransition`. -/
 theorem cancel_vs_grant_mutual_exclusion
     (s s' : types.RequestState) (now deadline now2 deadline2 : Std.I64) (stored : types.CoreError) :
-    (lease_fsm.evaluate_cancel s now deadline = ok (core.result.Result.Ok s') →
-      s = types.RequestState.Queued ∧
-      s' = types.RequestState.Cancelled ∧
-      now.val < deadline.val ∧
+    (lease_fsm.evaluate_cancel_with_outcome s now deadline stored = ok (core.result.Result.Ok s') ↔
+      (s = types.RequestState.Queued ∧
+       s' = types.RequestState.Cancelled ∧
+       now.val < deadline.val)) ∧
+    (s' = types.RequestState.Cancelled →
       lease_fsm.can_promote_waiter s' now2 deadline2 = ok false) ∧
+    (now ≥ deadline →
+      lease_fsm.evaluate_cancel_with_outcome types.RequestState.Queued now deadline stored =
+        ok (core.result.Result.Err types.CoreError.RequestTimedOut)) ∧
     ((s = types.RequestState.Leased ∨ s = types.RequestState.Released ∨
       s = types.RequestState.Expired ∨ s = types.RequestState.Evicted) →
-      lease_fsm.evaluate_cancel s now deadline =
+      lease_fsm.evaluate_cancel_with_outcome s now deadline stored =
         ok (core.result.Result.Err types.CoreError.RequestNotCancellable)) ∧
+    (lease_fsm.evaluate_cancel_with_outcome types.RequestState.Cancelled now deadline stored =
+      ok (core.result.Result.Err types.CoreError.RequestCancelled)) ∧
+    (lease_fsm.evaluate_cancel_with_outcome types.RequestState.TimedOut now deadline stored =
+      ok (core.result.Result.Err types.CoreError.RequestTimedOut)) ∧
     (lease_fsm.evaluate_cancel_with_outcome types.RequestState.Refused now deadline stored =
-      ok (core.result.Result.Err stored)) := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro h
-    unfold lease_fsm.evaluate_cancel lease_fsm.evaluate_cancel_with_outcome at h
-    cases s with
-    | Queued =>
-      unfold lease_fsm.is_deadline_reached at h
-      simp only [bind_ok] at h
-      split at h
-      · simp at h
-      · rename_i hnotge
-        simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
-        have hlt : now.val < deadline.val := by
-          have : ¬ (now.val ≥ deadline.val) := fun hge => hnotge (by simpa using hge)
-          omega
-        subst h
-        exact ⟨rfl, rfl, hlt, rfl⟩
-    | Leased | Released | Expired | Evicted | Cancelled | TimedOut | Refused =>
-      simp at h
+      ok (core.result.Result.Err stored)) ∧
+    (lease_fsm.evaluate_cancel s now deadline =
+      lease_fsm.evaluate_cancel_with_outcome s now deadline types.CoreError.InvalidTransition) := by
+  refine ⟨?_, ?_, ?_, ?_, rfl, rfl, rfl, rfl⟩
+  · constructor
+    · intro h
+      unfold lease_fsm.evaluate_cancel_with_outcome at h
+      cases s with
+      | Queued =>
+        unfold lease_fsm.is_deadline_reached at h
+        simp only [bind_ok] at h
+        split at h
+        · simp at h
+        · rename_i hnotge
+          simp only [Result.ok.injEq, core.result.Result.Ok.injEq] at h
+          have hlt : now.val < deadline.val := by
+            have : ¬ (now.val ≥ deadline.val) := fun hge => hnotge (by simpa using hge)
+            omega
+          subst h
+          exact ⟨rfl, rfl, hlt⟩
+      | Leased | Released | Expired | Evicted | Cancelled | TimedOut | Refused =>
+        simp at h
+    · rintro ⟨rfl, rfl, hlt⟩
+      have hnotge : ¬ (now ≥ deadline) := by
+        intro hge; have : now.val ≥ deadline.val := hge; omega
+      unfold lease_fsm.evaluate_cancel_with_outcome lease_fsm.is_deadline_reached
+      simp [hnotge]
+  · intro hc; subst hc; rfl
+  · intro hdue
+    unfold lease_fsm.evaluate_cancel_with_outcome lease_fsm.is_deadline_reached
+    simp [hdue]
   · intro hgr
     rcases hgr with rfl | rfl | rfl | rfl <;> rfl
-  · rfl
 
 /-! ## 9. `rbac_default_deny_and_ownership_isolation` (`HL-THM-009`) -/
 
-/-- Strict default-deny, missing-target existence-oracle closure, and ownership isolation:
+/-- Strict default-deny, missing-target existence-oracle closure, explicit mutating-action
+    characterization, and ownership isolation:
     (1) `guest` or disabled callers are ALWAYS refused `Forbidden`;
     (2) mismatched `requester_id != sub` is ALWAYS refused `Forbidden`;
     (3) zero-role callers on a found target are ALWAYS refused `Forbidden`;
-    (4) `Watcher` on a found target is ALWAYS refused `Forbidden` on every mutating action;
-    (5) `Consumer` on `LeaseRenew`/`LeaseCancel`/`LeaseRelease` with `is_owner = false`
+    (4) `is_mutating_action` matches the exact 13 mutating `LeaseAction` constructors;
+    (5) ANY found-target caller with `global_role ∈ {None, Watcher}` and `scoped_role ∈ {None, Watcher}`
+        (including scoped-only watcher `(None, Watcher)`, global-only watcher `(Watcher, None)`,
+        and dual watcher `(Watcher, Watcher)`) is ALWAYS refused `Forbidden` on every mutating action;
+    (6) `Consumer` on `LeaseRenew`/`LeaseCancel`/`LeaseRelease` with `is_owner = false`
         is ALWAYS refused `Forbidden`;
-    (6) callers with `global_role = None` on a missing target are ALWAYS refused `Forbidden`. -/
+    (7) callers with `global_role = None` on a missing target are ALWAYS refused `Forbidden`. -/
 theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
     (inp.is_guest_or_disabled = true →
       rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) ∧
@@ -570,10 +703,36 @@ theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
       inp.global_role = types.EffectiveRole.None →
       inp.scoped_role = types.EffectiveRole.None →
       rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) ∧
+    (rbac.is_mutating_action inp.action = ok true ↔
+      (inp.action = types.LeaseAction.ResourceAdd ∨
+       inp.action = types.LeaseAction.ResourceDisable ∨
+       inp.action = types.LeaseAction.ResourceEnable ∨
+       inp.action = types.LeaseAction.ResourceRecover ∨
+       inp.action = types.LeaseAction.PoolConfigure ∨
+       inp.action = types.LeaseAction.LeaseAcquire ∨
+       inp.action = types.LeaseAction.LeaseWait ∨
+       inp.action = types.LeaseAction.LeaseRenew ∨
+       inp.action = types.LeaseAction.LeaseCancel ∨
+       inp.action = types.LeaseAction.LeaseRelease ∨
+       inp.action = types.LeaseAction.LeaseEvict ∨
+       inp.action = types.LeaseAction.RbacGrant ∨
+       inp.action = types.LeaseAction.RbacRevoke)) ∧
     (inp.target_found = true →
-      inp.global_role = types.EffectiveRole.Watcher →
-      inp.scoped_role = types.EffectiveRole.Watcher →
-      rbac.is_mutating_action inp.action = ok true →
+      (inp.global_role = types.EffectiveRole.None ∨ inp.global_role = types.EffectiveRole.Watcher) →
+      (inp.scoped_role = types.EffectiveRole.None ∨ inp.scoped_role = types.EffectiveRole.Watcher) →
+      (inp.action = types.LeaseAction.ResourceAdd ∨
+       inp.action = types.LeaseAction.ResourceDisable ∨
+       inp.action = types.LeaseAction.ResourceEnable ∨
+       inp.action = types.LeaseAction.ResourceRecover ∨
+       inp.action = types.LeaseAction.PoolConfigure ∨
+       inp.action = types.LeaseAction.LeaseAcquire ∨
+       inp.action = types.LeaseAction.LeaseWait ∨
+       inp.action = types.LeaseAction.LeaseRenew ∨
+       inp.action = types.LeaseAction.LeaseCancel ∨
+       inp.action = types.LeaseAction.LeaseRelease ∨
+       inp.action = types.LeaseAction.LeaseEvict ∨
+       inp.action = types.LeaseAction.RbacGrant ∨
+       inp.action = types.LeaseAction.RbacRevoke) →
       rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) ∧
     (inp.target_found = true →
       inp.scoped_role = types.EffectiveRole.Consumer →
@@ -585,7 +744,7 @@ theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
     (inp.target_found = false →
       inp.global_role = types.EffectiveRole.None →
       rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hg
     unfold rbac.evaluate_rbac
     simp [hg, rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
@@ -605,17 +764,19 @@ theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
           try_branch_ok, bind_ok, rbac.check_found_target_authority]
         cases inp.has_target_tag <;> cases inp.action <;> simp [bind_ok]
     · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
-  · intro htf hgr hsr hmut
+  · cases inp.action <;> simp [rbac.is_mutating_action]
+  · intro htf hgr hsr hact
     unfold rbac.evaluate_rbac
     cases hg : inp.is_guest_or_disabled
     · cases hreq : inp.requester_matches_sub
       · simp [rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
           try_branch_ok, try_branch_err, from_residual_err, bind_ok]
-      · simp only [htf, hgr, hsr, rbac.check_not_guest_or_disabled,
+      · simp only [htf, rbac.check_not_guest_or_disabled,
           rbac.check_requester_bound, Bool.false_eq_true, ↓reduceIte,
           try_branch_ok, bind_ok, rbac.check_found_target_authority]
-        cases hact : inp.action <;> simp [hact, rbac.is_mutating_action] at hmut ⊢ <;>
-          cases inp.has_target_tag <;> simp [bind_ok]
+        rcases hgr with hgr | hgr <;> rcases hsr with hsr | hsr <;>
+          rcases hact with ha | ha | ha | ha | ha | ha | ha | ha | ha | ha | ha | ha | ha <;>
+          cases inp.has_target_tag <;> simp [hgr, hsr, ha, bind_ok]
     · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
   · intro htf hsr hno hact
     unfold rbac.evaluate_rbac
@@ -641,22 +802,38 @@ theorem rbac_default_deny_and_ownership_isolation (inp : rbac.RbacEvalInput) :
 /-! ## 10. `last_global_admin_self_lockout_guard` (`HL-THM-010`) -/
 
 /-- Revoking an existing global `admin` grant when `<= 1` global admin remains ALWAYS refuses
-    `InvalidTransition`, while revoking a nonexistent grant is idempotently `Ok(false)` even
-    when `<= 1` global admin remains (SPEC-002 HL-RBAC-004). -/
-theorem last_global_admin_self_lockout_guard (is_admin : Bool) (remaining : Std.I64)
-    (h : remaining ≤ 1#i64) :
-    rbac.evaluate_rbac_revoke true remaining =
-      ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
-    rbac.evaluate_rbac_revoke_checked true true remaining =
-      ok (core.result.Result.Err types.CoreError.InvalidTransition) ∧
+    `InvalidTransition`, revoking a nonexistent grant is idempotently `Ok(false)` for ALL
+    admin counts, and revoking a non-last or non-global-admin existing grant succeeds with `Ok(true)`
+    (SPEC-002 HL-RBAC-004, FSPEC-001 HL-FCORE-020). -/
+theorem last_global_admin_self_lockout_guard (is_admin : Bool) (remaining : Std.I64) :
+    (remaining ≤ 1#i64 →
+      rbac.evaluate_rbac_revoke true remaining =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition)) ∧
+    (remaining ≤ 1#i64 →
+      rbac.evaluate_rbac_revoke_checked true true remaining =
+        ok (core.result.Result.Err types.CoreError.InvalidTransition)) ∧
     rbac.evaluate_rbac_revoke_checked false is_admin remaining =
-      ok (core.result.Result.Ok false) := by
-  refine ⟨?_, ?_, ?_⟩
-  · unfold rbac.evaluate_rbac_revoke rbac.evaluate_rbac_revoke_checked
+      ok (core.result.Result.Ok false) ∧
+    ((is_admin = false ∨ 1 < remaining.val) →
+      rbac.evaluate_rbac_revoke_checked true is_admin remaining =
+        ok (core.result.Result.Ok true)) := by
+  refine ⟨?_, ?_, rfl, ?_⟩
+  · intro h
+    unfold rbac.evaluate_rbac_revoke rbac.evaluate_rbac_revoke_checked
     simp [h, try_branch_err, from_residual_err, bind_ok]
-  · unfold rbac.evaluate_rbac_revoke_checked
+  · intro h
+    unfold rbac.evaluate_rbac_revoke_checked
     simp [h]
-  · rfl
+  · intro hok
+    unfold rbac.evaluate_rbac_revoke_checked
+    rcases hok with rfl | hgt
+    · simp
+    · have hnotle : ¬ (remaining ≤ 1#i64) := by
+        intro hle
+        have h1 : remaining.val ≤ (1#i64).val := hle
+        have h2 : (1#i64).val = 1 := by decide
+        omega
+      cases is_admin <;> simp [hnotle]
 
 /-! ## 11. `pool_policy_bounds_sound` (`HL-CORE-003`) -/
 
@@ -811,8 +988,9 @@ theorem waiter_outranks_strict_order (pa sa pb sb pc sc : Std.I64) :
 /-! ## 13. `queue_sequence_exhaustion_fail_closed` (`HL-CORE-010`) -/
 
 /-- Queue sequence saturation (`next_queue_sequence == MAX_INT64`) ALWAYS refuses
-    `QueueSequenceExhausted` in `check_queue_capacity` and prevents `evaluate_acquire_policy`
-    from enqueueing a waiter (`SPEC-001 HL-CORE-010`). -/
+    `QueueSequenceExhausted` in `check_queue_capacity`, prevents `evaluate_acquire_policy`
+    from enqueueing a waiter, AND causes the outer `evaluate_acquire_policy` to return exact
+    `Err CoreError.QueueSequenceExhausted` under valid admission guards (`SPEC-001 HL-CORE-010`). -/
 theorem queue_sequence_exhaustion_fail_closed
     (tag_seq class_seq : Std.I64) (has_class : Bool)
     (inp : policy.AcquirePolicyInput) :
@@ -826,7 +1004,20 @@ theorem queue_sequence_exhaustion_fail_closed
       (inp.tag_next_queue_seq = types.MAX_INT64 ∨
         (inp.has_class = true ∧ inp.class_next_queue_seq = types.MAX_INT64)) →
       policy.evaluate_acquire_policy inp ≠
-        ok (core.result.Result.Ok policy.AcquireVerdict.Enqueue)) := by
+        ok (core.result.Result.Ok policy.AcquireVerdict.Enqueue)) ∧
+    (0 < inp.duration_ns.val →
+      inp.duration_ns.val ≤ inp.effective_max_lease_ns.val →
+      inp.wait_mode = types.WaitMode.Wait →
+      0 < inp.wait_timeout_ns.val →
+      inp.wait_timeout_ns.val ≤ inp.effective_max_wait_ns.val →
+      inp.tag_exists = true →
+      inp.pool_mode = types.PoolMode.Manual →
+      inp.all_resources_disabled = false →
+      inp.can_grant_now = false →
+      (inp.tag_next_queue_seq = types.MAX_INT64 ∨
+        (inp.has_class = true ∧ inp.class_next_queue_seq = types.MAX_INT64)) →
+      policy.evaluate_acquire_policy inp =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted)) := by
   have h_not_lt_one : ¬ (types.MAX_INT64 < 1#i64) := by
     unfold types.MAX_INT64; decide
   have h_tag_max : ∀ t hc cs, t = types.MAX_INT64 →
@@ -847,39 +1038,65 @@ theorem queue_sequence_exhaustion_fail_closed
     · by_cases h2 : t = types.MAX_INT64
       · simp [h2]
       · simp [h1, h2, h_not_lt_one]
-  refine ⟨h_tag_max tag_seq has_class class_seq, h_cls_max tag_seq has_class class_seq, ?_⟩
-  intro hno hwait hsat hok
-  have hcap : policy.check_queue_capacity inp.tag_next_queue_seq inp.has_class inp.class_next_queue_seq =
-      ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted) := by
-    rcases hsat with ht | ⟨hhc, hcs⟩
-    · exact h_tag_max _ _ _ ht
-    · exact h_cls_max _ _ _ hhc hcs
-  unfold policy.evaluate_acquire_policy at hok
-  obtain ⟨r0, _, hok⟩ := result_bind_eq_ok hok
-  cases r0 with
-  | Err _ => simp [try_branch_err, from_residual_err] at hok
-  | Ok _ =>
-    simp only [try_branch_ok, bind_ok] at hok
-    obtain ⟨r1, _, hok⟩ := result_bind_eq_ok hok
-    cases r1 with
+  refine ⟨h_tag_max tag_seq has_class class_seq, h_cls_max tag_seq has_class class_seq, ?_, ?_⟩
+  · intro hno hwait hsat hok
+    have hcap : policy.check_queue_capacity inp.tag_next_queue_seq inp.has_class inp.class_next_queue_seq =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted) := by
+      rcases hsat with ht | ⟨hhc, hcs⟩
+      · exact h_tag_max _ _ _ ht
+      · exact h_cls_max _ _ _ hhc hcs
+    unfold policy.evaluate_acquire_policy at hok
+    obtain ⟨r0, _, hok⟩ := result_bind_eq_ok hok
+    cases r0 with
     | Err _ => simp [try_branch_err, from_residual_err] at hok
     | Ok _ =>
       simp only [try_branch_ok, bind_ok] at hok
-      obtain ⟨r2, _, hok⟩ := result_bind_eq_ok hok
-      cases r2 with
+      obtain ⟨r1, _, hok⟩ := result_bind_eq_ok hok
+      cases r1 with
       | Err _ => simp [try_branch_err, from_residual_err] at hok
       | Ok _ =>
         simp only [try_branch_ok, bind_ok] at hok
-        obtain ⟨r3, _, hok⟩ := result_bind_eq_ok hok
-        cases r3 with
+        obtain ⟨r2, _, hok⟩ := result_bind_eq_ok hok
+        cases r2 with
         | Err _ => simp [try_branch_err, from_residual_err] at hok
         | Ok _ =>
           simp only [try_branch_ok, bind_ok] at hok
-          obtain ⟨r4, _, hok⟩ := result_bind_eq_ok hok
-          cases r4 with
+          obtain ⟨r3, _, hok⟩ := result_bind_eq_ok hok
+          cases r3 with
           | Err _ => simp [try_branch_err, from_residual_err] at hok
           | Ok _ =>
-            simp [try_branch_ok, bind_ok, hno, hwait, hcap, try_branch_err, from_residual_err] at hok
+            simp only [try_branch_ok, bind_ok] at hok
+            obtain ⟨r4, _, hok⟩ := result_bind_eq_ok hok
+            cases r4 with
+            | Err _ => simp [try_branch_err, from_residual_err] at hok
+            | Ok _ =>
+              simp [try_branch_ok, bind_ok, hno, hwait, hcap, try_branch_err, from_residual_err] at hok
+  · intro hdur_pos hdur_max hwait hwt_pos hwt_max htag hman hnotdis hno hsat
+    have h_dur_not_le0 : ¬ (inp.duration_ns ≤ 0#i64) := by
+      intro hle; have : inp.duration_ns.val ≤ 0 := hle; omega
+    have h_dur_not_gt : ¬ (inp.duration_ns > inp.effective_max_lease_ns) := by
+      intro hgt; have : inp.duration_ns.val > inp.effective_max_lease_ns.val := hgt; omega
+    have h_dur_ok : policy.check_acquire_duration inp.duration_ns inp.effective_max_lease_ns =
+        ok (core.result.Result.Ok ()) := by
+      unfold policy.check_acquire_duration
+      simp [h_dur_not_le0, h_dur_not_gt]
+    have h_wt_not_le0 : ¬ (inp.wait_timeout_ns ≤ 0#i64) := by
+      intro hle; have : inp.wait_timeout_ns.val ≤ 0 := hle; omega
+    have h_wt_not_gt : ¬ (inp.wait_timeout_ns > inp.effective_max_wait_ns) := by
+      intro hgt; have : inp.wait_timeout_ns.val > inp.effective_max_wait_ns.val := hgt; omega
+    have h_wait_ok : policy.check_acquire_wait types.WaitMode.Wait inp.wait_timeout_ns
+        inp.effective_max_wait_ns = ok (core.result.Result.Ok ()) := by
+      unfold policy.check_acquire_wait
+      simp [h_wt_not_le0, h_wt_not_gt]
+    have hcap : policy.check_queue_capacity inp.tag_next_queue_seq inp.has_class inp.class_next_queue_seq =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted) := by
+      rcases hsat with ht | ⟨hhc, hcs⟩
+      · exact h_tag_max _ _ _ ht
+      · exact h_cls_max _ _ _ hhc hcs
+    unfold policy.evaluate_acquire_policy
+    simp [h_dur_ok, h_wait_ok, htag, hman, hnotdis, hno, hwait, hcap,
+      policy.check_tag_exists, policy.check_pool_mode_admissible, policy.check_pool_not_disabled,
+      try_branch_ok, try_branch_err, from_residual_err, bind_ok]
 
 /-! ## 14. `rbac_admin_tier_isolation` (`HL-RBAC-001`) -/
 
@@ -957,18 +1174,19 @@ theorem disable_if_saturated_sound (res : resource.ResourceSnapshot) :
 
 /-! ## 16. `acquire_wait_strict_bounds_sound` (`HL-FCORE-015`, `HL-FCORE-021`) -/
 
-/-- Exact admission and refusal soundness for `check_acquire_wait_strict` and `check_acquire_duration`
+/-- Exact biconditional admission and refusal soundness for `check_acquire_wait_strict` and
+    `check_acquire_duration`, including positive `Ok(())` conclusions at the boundary caps
     (`FSPEC-001 HL-FCORE-015`, `HL-FCORE-021`). -/
 theorem acquire_wait_strict_bounds_sound
     (has_wt : Bool) (wt max_w dur max_d : Std.I64) :
     (policy.check_acquire_wait_strict types.WaitMode.NoWait has_wt wt max_w =
-        ok (core.result.Result.Ok ()) →
+        ok (core.result.Result.Ok ()) ↔
       has_wt = false ∧ wt = 0#i64) ∧
     ((has_wt = true ∨ wt ≠ 0#i64) →
       policy.check_acquire_wait_strict types.WaitMode.NoWait has_wt wt max_w =
         ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)) ∧
     (policy.check_acquire_wait_strict types.WaitMode.Wait has_wt wt max_w =
-        ok (core.result.Result.Ok ()) →
+        ok (core.result.Result.Ok ()) ↔
       has_wt = true ∧ 0 < wt.val ∧ wt.val ≤ max_w.val) ∧
     ((has_wt = false ∨ wt ≤ 0#i64) →
       policy.check_acquire_wait_strict types.WaitMode.Wait has_wt wt max_w =
@@ -976,7 +1194,7 @@ theorem acquire_wait_strict_bounds_sound
     (has_wt = true → 0 < wt.val → wt.val > max_w.val →
       policy.check_acquire_wait_strict types.WaitMode.Wait has_wt wt max_w =
         ok (core.result.Result.Err types.CoreError.WaitExceedsMax)) ∧
-    (policy.check_acquire_duration dur max_d = ok (core.result.Result.Ok ()) →
+    (policy.check_acquire_duration dur max_d = ok (core.result.Result.Ok ()) ↔
       0 < dur.val ∧ dur.val ≤ max_d.val) ∧
     (dur ≤ 0#i64 →
       policy.check_acquire_duration dur max_d =
@@ -985,16 +1203,20 @@ theorem acquire_wait_strict_bounds_sound
       policy.check_acquire_duration dur max_d =
         ok (core.result.Result.Err types.CoreError.DurationExceedsMax)) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro h
-    unfold policy.check_acquire_wait_strict at h
-    cases hwt : has_wt with
-    | true => simp [hwt] at h
-    | false =>
-      simp only [hwt, Bool.false_eq_true, ↓reduceIte] at h
-      by_cases hz : wt = 0#i64
-      · exact ⟨rfl, hz⟩
-      · have hbne : (wt != 0#i64) = true := by simp [bne_iff_ne, hz]
-        simp [hbne] at h
+  · constructor
+    · intro h
+      unfold policy.check_acquire_wait_strict at h
+      cases hwt : has_wt with
+      | true => simp [hwt] at h
+      | false =>
+        simp only [hwt, Bool.false_eq_true, ↓reduceIte] at h
+        by_cases hz : wt = 0#i64
+        · exact ⟨rfl, hz⟩
+        · have hbne : (wt != 0#i64) = true := by simp [bne_iff_ne, hz]
+          simp [hbne] at h
+    · rintro ⟨rfl, rfl⟩
+      unfold policy.check_acquire_wait_strict
+      simp
   · intro h
     unfold policy.check_acquire_wait_strict
     rcases h with ht | hne
@@ -1004,21 +1226,29 @@ theorem acquire_wait_strict_bounds_sound
       | false =>
         have hbne : (wt != 0#i64) = true := by simp [bne_iff_ne, hne]
         simp [hbne]
-  · intro h
-    unfold policy.check_acquire_wait_strict at h
-    cases hwt : has_wt with
-    | false => simp [hwt] at h
-    | true =>
-      simp only [hwt, ↓reduceIte] at h
-      split at h
-      · simp at h
-      · rename_i hnotle
+  · constructor
+    · intro h
+      unfold policy.check_acquire_wait_strict at h
+      cases hwt : has_wt with
+      | false => simp [hwt] at h
+      | true =>
+        simp only [hwt, ↓reduceIte] at h
         split at h
         · simp at h
-        · rename_i hnotgt
-          have h1 : ¬ (wt.val ≤ 0) := fun hle => hnotle hle
-          have h2 : ¬ (wt.val > max_w.val) := fun hgt => hnotgt hgt
-          exact ⟨rfl, by omega, by omega⟩
+        · rename_i hnotle
+          split at h
+          · simp at h
+          · rename_i hnotgt
+            have h1 : ¬ (wt.val ≤ 0) := fun hle => hnotle hle
+            have h2 : ¬ (wt.val > max_w.val) := fun hgt => hnotgt hgt
+            exact ⟨rfl, by omega, by omega⟩
+    · rintro ⟨rfl, hpos, hle⟩
+      have hnotle : ¬ (wt ≤ 0#i64) := by
+        intro h0; have : wt.val ≤ 0 := h0; omega
+      have hnotgt : ¬ (wt > max_w) := by
+        intro hgt; have : wt.val > max_w.val := hgt; omega
+      unfold policy.check_acquire_wait_strict
+      simp [hnotle, hnotgt]
   · intro h
     unfold policy.check_acquire_wait_strict
     rcases h with hf | hle
@@ -1032,17 +1262,25 @@ theorem acquire_wait_strict_bounds_sound
       intro hle; have : wt.val ≤ 0 := hle; omega
     have hgt' : wt > max_w := hgt
     simp [ht, hnotle, hgt']
-  · intro h
-    unfold policy.check_acquire_duration at h
-    split at h
-    · simp at h
-    · rename_i hnotle
+  · constructor
+    · intro h
+      unfold policy.check_acquire_duration at h
       split at h
       · simp at h
-      · rename_i hnotgt
-        have h1 : ¬ (dur.val ≤ 0) := fun hle => hnotle hle
-        have h2 : ¬ (dur.val > max_d.val) := fun hgt => hnotgt hgt
-        exact ⟨by omega, by omega⟩
+      · rename_i hnotle
+        split at h
+        · simp at h
+        · rename_i hnotgt
+          have h1 : ¬ (dur.val ≤ 0) := fun hle => hnotle hle
+          have h2 : ¬ (dur.val > max_d.val) := fun hgt => hnotgt hgt
+          exact ⟨by omega, by omega⟩
+    · rintro ⟨hpos, hle⟩
+      have hnotle : ¬ (dur ≤ 0#i64) := by
+        intro h0; have : dur.val ≤ 0 := h0; omega
+      have hnotgt : ¬ (dur > max_d) := by
+        intro hgt; have : dur.val > max_d.val := hgt; omega
+      unfold policy.check_acquire_duration
+      simp [hnotle, hnotgt]
   · intro hle
     unfold policy.check_acquire_duration
     simp [hle]
@@ -1055,11 +1293,13 @@ theorem acquire_wait_strict_bounds_sound
 
 /-! ## 17. `release_evict_and_renew_input_sound` (`HL-FCORE-022`, `HL-FCORE-023`, `HL-FCORE-024`) -/
 
-/-- Exact transition soundness for `evaluate_release`, `evaluate_evict`, and
-    `check_renew_duration_positive` (`FSPEC-001 HL-FCORE-022..024`). -/
+/-- Exact constructor-level transition soundness for `evaluate_release`, `evaluate_evict`, and
+    biconditional soundness for `check_renew_duration_positive` (`FSPEC-001 HL-FCORE-022..024`). -/
 theorem release_evict_and_renew_input_sound
     (ls : types.LeaseState) (now dl dur : Std.I64) :
-    (lease_fsm.is_lease_terminal ls = ok true →
+    ((ls = types.LeaseState.Released ∨
+      ls = types.LeaseState.Expired ∨
+      ls = types.LeaseState.Evicted) →
       lease_fsm.evaluate_release ls now dl = ok ls ∧
       lease_fsm.evaluate_evict ls now dl = ok ls) ∧
     (now ≥ dl →
@@ -1068,16 +1308,14 @@ theorem release_evict_and_renew_input_sound
     (now.val < dl.val →
       lease_fsm.evaluate_release types.LeaseState.Active now dl = ok types.LeaseState.Released ∧
       lease_fsm.evaluate_evict types.LeaseState.Active now dl = ok types.LeaseState.Evicted) ∧
-    (lease_fsm.check_renew_duration_positive dur = ok (core.result.Result.Ok ()) →
+    (lease_fsm.check_renew_duration_positive dur = ok (core.result.Result.Ok ()) ↔
       0 < dur.val) ∧
     (dur ≤ 0#i64 →
       lease_fsm.check_renew_duration_positive dur =
         ok (core.result.Result.Err types.CoreError.InvalidRequest)) := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro ht
-    cases ls with
-    | Active => simp [lease_fsm.is_lease_terminal] at ht
-    | Released | Expired | Evicted =>
+  · intro hterm
+    rcases hterm with rfl | rfl | rfl <;>
       simp [lease_fsm.evaluate_release, lease_fsm.evaluate_evict]
   · intro hdue
     unfold lease_fsm.evaluate_release lease_fsm.evaluate_evict lease_fsm.is_deadline_reached
@@ -1087,13 +1325,19 @@ theorem release_evict_and_renew_input_sound
       intro hge; have : now.val ≥ dl.val := hge; omega
     unfold lease_fsm.evaluate_release lease_fsm.evaluate_evict lease_fsm.is_deadline_reached
     simp [hnotge]
-  · intro h
-    unfold lease_fsm.check_renew_duration_positive at h
-    split at h
-    · simp at h
-    · rename_i hnotle
-      have : ¬ (dur.val ≤ 0) := fun hle => hnotle hle
-      omega
+  · constructor
+    · intro h
+      unfold lease_fsm.check_renew_duration_positive at h
+      split at h
+      · simp at h
+      · rename_i hnotle
+        have : ¬ (dur.val ≤ 0) := fun hle => hnotle hle
+        omega
+    · intro hpos
+      have hnotle : ¬ (dur ≤ 0#i64) := by
+        intro hle; have : dur.val ≤ 0 := hle; omega
+      unfold lease_fsm.check_renew_duration_positive
+      simp [hnotle]
   · intro hle
     unfold lease_fsm.check_renew_duration_positive
     simp [hle]

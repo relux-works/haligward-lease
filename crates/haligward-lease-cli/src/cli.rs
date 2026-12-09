@@ -527,6 +527,7 @@ pub fn run_with_hooks(
     serve: &dyn ServeHook,
     token_hook: &dyn TokenHook,
 ) -> i32 {
+    haligward_lease_server::tls::ensure_crypto_provider();
     let first = args.first().map(String::as_str).unwrap_or("");
     match first {
         "launch-agent" => return crate::launch_agent::run(args, stdout, stderr),

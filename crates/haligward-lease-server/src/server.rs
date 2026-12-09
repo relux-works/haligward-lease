@@ -70,6 +70,7 @@ impl<S: LeaseStore> Server<S> {
     }
 
     pub async fn start(&mut self) -> Result<(), StoreError> {
+        tls::ensure_crypto_provider();
         if self.started || self.cancel.is_cancelled() {
             return Err(StoreError::InvalidRequest);
         }

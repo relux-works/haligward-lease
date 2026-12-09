@@ -325,6 +325,7 @@ pub struct SealLinkSdkRuntime {
 
 impl SealLinkSdkRuntime {
     pub fn open(config: &ServerConfig, state_dir: &Path) -> Result<Self, StoreError> {
+        crate::tls::ensure_crypto_provider();
         let cfg = sso_config(config)?;
         let registry = registry_url(config)?;
         let resolver = new_resolver(ResolverConfig::centralized(
@@ -341,6 +342,7 @@ impl SealLinkSdkRuntime {
         state_dir: &Path,
         resolver: Arc<dyn IdentityResolver>,
     ) -> Result<Self, StoreError> {
+        crate::tls::ensure_crypto_provider();
         let cfg = sso_config(config)?;
         let registry_url = registry_url(config)?.to_owned();
         let service_id = cfg.service_id.clone();

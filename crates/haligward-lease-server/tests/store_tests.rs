@@ -2252,56 +2252,82 @@ fn db_request_state(f: &Fixture, rid: &str) -> TestResult<(haligward_lease_core:
     Ok((parse_core_request_state(&state)?, deadline.unwrap_or(0)))
 }
 
+fn promoted_audit_order(f: &Fixture) -> TestResult<Vec<String>> {
+    let db = f.db()?;
+    let mut stmt = db.prepare(
+        "SELECT request_id FROM audit \
+         WHERE from_state='queued' AND to_state='leased' \
+         ORDER BY sequence ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[test]
 fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
     use haligward_lease_core::waiter_outranks;
     let f = Fixture::new()?;
 
-    // 1. Same-pool FIFO order via SQLite `ORDER BY queue_sequence LIMIT 1`
-    f.add("qa.fifo", "fifo-1")?;
-    let mut fp = policy("qa.fifo");
-    fp.priority = Some(15);
-    success(f.store.configure_pool(fp), "configured")?;
-    let h0 = success(f.store.acquire(input("fifo-hold", "qa.fifo", false)), "granted")?;
-    let mut fifo_seqs = Vec::new();
-    for rid in ["fifo-w1", "fifo-w2", "fifo-w3"] {
-        let q = success(f.store.acquire(input(rid, "qa.fifo", true)), "queued")?;
-        let seq = q["request"]["queue_sequence"].as_i64().ok_or("queue_sequence")?;
-        fifo_seqs.push((rid.to_owned(), 15_i64, seq));
-    }
-    let mut current_lease = lease_id(&h0)?;
-    let mut promoted_fifo = Vec::new();
-    for _ in 0..3 {
-        success(f.store.release(&current_lease), "released")?;
-        let mut newly_leased = None;
-        for (rid, prio, seq) in &fifo_seqs {
-            if promoted_fifo.iter().any(|(r, _, _): &(String, i64, i64)| r == rid) {
-                continue;
-            }
-            let st = f.store.status(Some(rid), None);
-            if st.state == "leased" {
-                let d = Value::Object(st.data);
-                current_lease = lease_id(&d)?;
-                newly_leased = Some((rid.clone(), *prio, *seq));
-                break;
-            }
-        }
-        promoted_fifo.push(newly_leased.ok_or("expected FIFO promotion")?);
-    }
+    // 1. Multi-pool equal-priority unclassified promotion (regression for scheduler.rs:155):
+    //    Pool `qa.a` (prio 10) has queued head at seq=2, while pool `qa.z` (prio 10) has queued
+    //    head at seq=1. Both holders expire simultaneously in ONE scheduler pass; `qa.z` (seq=1)
+    //    MUST be promoted strictly before `qa.a` (seq=2), matching `waiter_outranks(10, 1, 10, 2)`.
+    f.add("qa.a", "a-res-1")?;
+    f.add("qa.z", "z-res-1")?;
+    let mut pa = policy("qa.a");
+    pa.priority = Some(10);
+    success(f.store.configure_pool(pa), "configured")?;
+    let mut pz = policy("qa.z");
+    pz.priority = Some(10);
+    success(f.store.configure_pool(pz), "configured")?;
+
+    let mut hold_a = input("hold-a", "qa.a", false);
+    hold_a.duration_ns = 5 * SECOND;
+    let mut hold_z = input("hold-z", "qa.z", false);
+    hold_z.duration_ns = 5 * SECOND;
+    success(f.store.acquire(hold_a), "granted")?;
+    success(f.store.acquire(hold_z), "granted")?;
+
+    // Advance qa.a's next_queue_sequence to 2 by enqueuing & cancelling a dummy waiter.
+    let q_dummy = success(f.store.acquire(input("a-dummy", "qa.a", true)), "queued")?;
+    assert_eq!(q_dummy["request"]["queue_sequence"], 1);
+    success(f.store.cancel("a-dummy"), "cancelled")?;
+
+    let q_a2 = success(f.store.acquire(input("a-seq2", "qa.a", true)), "queued")?;
+    let q_a3 = success(f.store.acquire(input("a-seq3", "qa.a", true)), "queued")?;
+    let q_z1 = success(f.store.acquire(input("z-seq1", "qa.z", true)), "queued")?;
+    let seq_a2 = q_a2["request"]["queue_sequence"].as_i64().ok_or("a2 seq")?;
+    let seq_a3 = q_a3["request"]["queue_sequence"].as_i64().ok_or("a3 seq")?;
+    let seq_z1 = q_z1["request"]["queue_sequence"].as_i64().ok_or("z1 seq")?;
+    assert_eq!((seq_z1, seq_a2, seq_a3), (1, 2, 3));
+
+    // Expire both holders in one scheduler pass and observe the committed audit promotion sequence!
+    f.clock.advance(5 * SECOND)?;
+    f.store.run_scheduler_pass()?;
+    let pass1 = promoted_audit_order(&f)?;
     assert_eq!(
-        promoted_fifo.iter().map(|(r, _, _)| r.as_str()).collect::<Vec<_>>(),
-        vec!["fifo-w1", "fifo-w2", "fifo-w3"]
+        pass1,
+        vec!["z-seq1", "a-seq2"],
+        "equal-priority unclassified pools must promote seq=1 (qa.z) before seq=2 (qa.a)"
     );
-    for i in 0..promoted_fifo.len() {
-        for j in (i + 1)..promoted_fifo.len() {
-            let (_, pa, sa) = promoted_fifo[i];
-            let (_, pb, sb) = promoted_fifo[j];
-            assert!(waiter_outranks(pa, sa, pb, sb));
-            assert!(!waiter_outranks(pb, sb, pa, sa));
+    // Release `a-seq2` so `a-seq3` promotes next; verify full FIFO sequence on committed audit rows.
+    let a2_st = success(f.store.status(Some("a-seq2"), None), "leased")?;
+    success(f.store.release(&lease_id(&a2_st)?), "released")?;
+    let uncl_audit = promoted_audit_order(&f)?;
+    assert_eq!(uncl_audit, vec!["z-seq1", "a-seq2", "a-seq3"]);
+    let uncl_keys = [("z-seq1", 10_i64, seq_z1), ("a-seq2", 10, seq_a2), ("a-seq3", 10, seq_a3)];
+    for i in 0..uncl_keys.len() {
+        for j in (i + 1)..uncl_keys.len() {
+            assert!(waiter_outranks(uncl_keys[i].1, uncl_keys[i].2, uncl_keys[j].1, uncl_keys[j].2));
+            assert!(!waiter_outranks(uncl_keys[j].1, uncl_keys[j].2, uncl_keys[i].1, uncl_keys[i].2));
         }
     }
 
-    // 2. Cross-class priority (jvm-build prio 2 > go-test prio 1) + multi-pool class FIFO
+    // 2. Cross-class priority (jvm-build prio 2 > go-test prio 1) + multi-pool class FIFO,
+    //    verified strictly from committed `audit.sequence` rows (never polling candidates).
+    let base_audit_len = promoted_audit_order(&f)?.len();
     f.add("mac.go-test-manual", "go-1")?;
     f.add("mac.jvm-build", "jvm-1")?;
     success(
@@ -2313,6 +2339,10 @@ fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
     let q_jvm = success(f.store.acquire(input("cls-jvm-w", "mac.jvm-build", true)), "queued")?;
     let q_go1 = success(f.store.acquire(input("cls-go-w1", "mac.go-test-manual", true)), "queued")?;
     let q_go2 = success(f.store.acquire(input("cls-go-w2", "qa.go-extra", true)), "queued")?;
+    assert_eq!(q_jvm["request"]["state"], "queued");
+    assert_eq!(q_go1["request"]["state"], "queued");
+    assert_eq!(q_go2["request"]["state"], "queued");
+
     let class_prios: BTreeMap<String, i64> = f
         .db()?
         .prepare("SELECT class, priority FROM lease_classes")?
@@ -2327,42 +2357,41 @@ fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
             |r| r.get(0),
         )?)
     };
-    let candidates = vec![
-        ("cls-jvm-w".to_owned(), jvm_prio, cseq("cls-jvm-w")?),
-        ("cls-go-w1".to_owned(), go_prio, cseq("cls-go-w1")?),
-        ("cls-go-w2".to_owned(), go_prio, cseq("cls-go-w2")?),
-    ];
-    assert_eq!(q_jvm["request"]["state"], "queued");
-    assert_eq!(q_go1["request"]["state"], "queued");
-    assert_eq!(q_go2["request"]["state"], "queued");
+    let meta: BTreeMap<String, (i64, i64)> = [
+        ("cls-jvm-w".to_owned(), (jvm_prio, cseq("cls-jvm-w")?)),
+        ("cls-go-w1".to_owned(), (go_prio, cseq("cls-go-w1")?)),
+        ("cls-go-w2".to_owned(), (go_prio, cseq("cls-go-w2")?)),
+    ]
+    .into_iter()
+    .collect();
 
-    let mut active_cls_lease = lease_id(&jvm_hold)?;
-    let mut promoted_cls = Vec::new();
-    for _ in 0..3 {
-        success(f.store.release(&active_cls_lease), "released")?;
-        let mut picked = None;
-        for (rid, prio, seq) in &candidates {
-            if promoted_cls.iter().any(|(r, _, _): &(String, i64, i64)| r == rid) {
-                continue;
-            }
-            let st = f.store.status(Some(rid), None);
-            if st.state == "leased" {
-                let d = Value::Object(st.data);
-                active_cls_lease = lease_id(&d)?;
-                picked = Some((rid.clone(), *prio, *seq));
-                break;
-            }
-        }
-        promoted_cls.push(picked.ok_or("expected class waiter promotion")?);
-    }
+    // Release the JVM holder -> in one transaction, higher-priority `cls-jvm-w` promotes strictly
+    // before `cls-go-w1` (once the jvm-build queue drains, go-test unblocks up to max_active=1),
+    // while `cls-go-w2` remains queued. Committed `audit.sequence` proves exact promotion order.
+    success(f.store.release(&lease_id(&jvm_hold)?), "released")?;
+    let after_r1 = &promoted_audit_order(&f)?[base_audit_len..];
+    assert_eq!(after_r1, ["cls-jvm-w", "cls-go-w1"]);
     assert_eq!(
-        promoted_cls.iter().map(|(r, _, _)| r.as_str()).collect::<Vec<_>>(),
-        vec!["cls-jvm-w", "cls-go-w1", "cls-go-w2"]
+        success(f.store.status(Some("cls-go-w2"), None), "queued")?["request"]["state"],
+        "queued"
     );
-    for i in 0..promoted_cls.len() {
-        for j in (i + 1)..promoted_cls.len() {
-            let (_, pa, sa) = promoted_cls[i];
-            let (_, pb, sb) = promoted_cls[j];
+
+    // Release cls-jvm-w -> go-test is still at max_active=1 (`cls-go-w1`), so no promotion yet.
+    let jvm_w_st = success(f.store.status(Some("cls-jvm-w"), None), "leased")?;
+    success(f.store.release(&lease_id(&jvm_w_st)?), "released")?;
+    let after_r2 = &promoted_audit_order(&f)?[base_audit_len..];
+    assert_eq!(after_r2, ["cls-jvm-w", "cls-go-w1"]);
+
+    // Release cls-go-w1 -> cls-go-w2 promotes next in strict class FIFO order.
+    let go1_st = success(f.store.status(Some("cls-go-w1"), None), "leased")?;
+    success(f.store.release(&lease_id(&go1_st)?), "released")?;
+    let cls_audit = &promoted_audit_order(&f)?[base_audit_len..];
+    assert_eq!(cls_audit, ["cls-jvm-w", "cls-go-w1", "cls-go-w2"]);
+
+    for i in 0..cls_audit.len() {
+        for j in (i + 1)..cls_audit.len() {
+            let (pa, sa) = meta[&cls_audit[i]];
+            let (pb, sb) = meta[&cls_audit[j]];
             assert!(waiter_outranks(pa, sa, pb, sb));
             assert!(!waiter_outranks(pb, sb, pa, sa));
         }
@@ -2375,18 +2404,20 @@ fn seam_step_lease_matches_live_server_transitions() -> TestResult {
     use haligward_lease_core::{LeaseState, LeaseStepOp, step_lease};
     let f = Fixture::new()?;
     f.add("qa.lease-seam", "res-1")?;
+    let boot0 = f.clock.sample()?.boot_session_id;
 
-    // Path 1: Active -> Released (non-overdue), then post-terminal Evict/Release/ExpireCheck stay Released
+    // Same-boot precondition holds across Paths 1..4 (boot-change boundary tested in Path 5).
+    // Path 1: Active -> Released (non-overdue), then post-terminal Evict/ExpireCheck stay Released.
     let g1 = success(f.store.acquire(input("ls-rel", "qa.lease-seam", false)), "granted")?;
     let lid1 = lease_id(&g1)?;
     let (mut model1, he1) = db_lease_state(&f, &lid1)?;
     assert_eq!(model1, LeaseState::Active);
     let now = f.clock.sample()?.monotonic_ns;
+    assert_eq!(f.clock.sample()?.boot_session_id, boot0);
     success(f.store.release(&lid1), "released")?;
     model1 = step_lease(model1, LeaseStepOp::Release, now, he1);
     assert_eq!(db_lease_state(&f, &lid1)?.0, model1);
     assert_eq!(model1, LeaseState::Released);
-    // Post-terminal replays remain absorbing
     f.clock.advance(20 * SECOND)?;
     let now_after = f.clock.sample()?.monotonic_ns;
     success(f.store.evict(&lid1, "operator", "post-release"), "released")?;
@@ -2396,7 +2427,7 @@ fn seam_step_lease_matches_live_server_transitions() -> TestResult {
     model1 = step_lease(model1, LeaseStepOp::ExpireCheck, now_after, he1);
     assert_eq!(db_lease_state(&f, &lid1)?.0, model1);
 
-    // Path 2: Active -> Expired at inclusive boundary `now == hard_end`, then Release/Evict stay Expired
+    // Path 2: Active -> Expired at inclusive boundary `now == hard_end` via ExpireCheck sweep.
     let g2 = success(f.store.acquire(input("ls-exp", "qa.lease-seam", false)), "granted")?;
     let lid2 = lease_id(&g2)?;
     let (mut model2, he2) = db_lease_state(&f, &lid2)?;
@@ -2414,20 +2445,52 @@ fn seam_step_lease_matches_live_server_transitions() -> TestResult {
     model2 = step_lease(model2, LeaseStepOp::Evict, now_eq, he2);
     assert_eq!(db_lease_state(&f, &lid2)?.0, model2);
 
-    // Path 3: Active -> Evicted (non-overdue), then Release/ExpireCheck stay Evicted
-    let g3 = success(f.store.acquire(input("ls-ev", "qa.lease-seam", false)), "granted")?;
-    let lid3 = lease_id(&g3)?;
-    let (mut model3, he3) = db_lease_state(&f, &lid3)?;
-    let now3 = f.clock.sample()?.monotonic_ns;
-    success(f.store.evict(&lid3, "operator", "reclaim"), "evicted")?;
-    model3 = step_lease(model3, LeaseStepOp::Evict, now3, he3);
-    assert_eq!(db_lease_state(&f, &lid3)?.0, model3);
-    assert_eq!(model3, LeaseState::Evicted);
+    // Path 3: Direct `release` & direct `evict` AT the exact inclusive deadline (`now == hard_end`)
+    //         MUST transition to `Expired` matching `step_lease`.
+    let g3a = success(f.store.acquire(input("ls-rel-at-dl", "qa.lease-seam", false)), "granted")?;
+    let lid3a = lease_id(&g3a)?;
+    let (m3a, he3a) = db_lease_state(&f, &lid3a)?;
+    f.clock.advance(10 * SECOND)?;
+    let now3a = f.clock.sample()?.monotonic_ns;
+    assert_eq!(now3a, he3a);
+    success(f.store.release(&lid3a), "expired")?;
+    assert_eq!(db_lease_state(&f, &lid3a)?.0, step_lease(m3a, LeaseStepOp::Release, now3a, he3a));
+
+    let g3b = success(f.store.acquire(input("ls-ev-at-dl", "qa.lease-seam", false)), "granted")?;
+    let lid3b = lease_id(&g3b)?;
+    let (m3b, he3b) = db_lease_state(&f, &lid3b)?;
+    f.clock.advance(10 * SECOND)?;
+    let now3b = f.clock.sample()?.monotonic_ns;
+    assert_eq!(now3b, he3b);
+    success(f.store.evict(&lid3b, "operator", "at-deadline"), "expired")?;
+    assert_eq!(db_lease_state(&f, &lid3b)?.0, step_lease(m3b, LeaseStepOp::Evict, now3b, he3b));
+
+    // Path 4: Active -> Evicted (non-overdue), then Release/ExpireCheck stay Evicted.
+    let g4 = success(f.store.acquire(input("ls-ev", "qa.lease-seam", false)), "granted")?;
+    let lid4 = lease_id(&g4)?;
+    let (mut model4, he4) = db_lease_state(&f, &lid4)?;
+    let now4 = f.clock.sample()?.monotonic_ns;
+    success(f.store.evict(&lid4, "operator", "reclaim"), "evicted")?;
+    model4 = step_lease(model4, LeaseStepOp::Evict, now4, he4);
+    assert_eq!(db_lease_state(&f, &lid4)?.0, model4);
+    assert_eq!(model4, LeaseState::Evicted);
     f.clock.advance(20 * SECOND)?;
-    let now3_after = f.clock.sample()?.monotonic_ns;
-    success(f.store.release(&lid3), "evicted")?;
-    model3 = step_lease(model3, LeaseStepOp::Release, now3_after, he3);
-    assert_eq!(db_lease_state(&f, &lid3)?.0, model3);
+    let now4_after = f.clock.sample()?.monotonic_ns;
+    success(f.store.release(&lid4), "evicted")?;
+    model4 = step_lease(model4, LeaseStepOp::Release, now4_after, he4);
+    assert_eq!(db_lease_state(&f, &lid4)?.0, model4);
+
+    // Path 5: Boot-change precondition boundary (HL-CORE-006): reboot expires an Active lease
+    //         strictly before its numeric deadline, outside same-boot `step_lease` scope.
+    let g5 = success(f.store.acquire(input("ls-boot", "qa.lease-seam", false)), "granted")?;
+    let lid5 = lease_id(&g5)?;
+    let (m5, he5) = db_lease_state(&f, &lid5)?;
+    let now5 = f.clock.sample()?.monotonic_ns;
+    assert!(now5 < he5);
+    assert_eq!(step_lease(m5, LeaseStepOp::ExpireCheck, now5, he5), LeaseState::Active);
+    f.clock.reboot()?;
+    f.store.run_scheduler_pass()?;
+    assert_eq!(db_lease_state(&f, &lid5)?.0, LeaseState::Expired);
     Ok(())
 }
 
@@ -2436,15 +2499,17 @@ fn seam_step_request_matches_live_server_transitions() -> TestResult {
     use haligward_lease_core::{RequestState, RequestStepOp, step_request};
     let f = Fixture::new()?;
     f.add("qa.req-seam", "res-1")?;
+    let boot0 = f.clock.sample()?.boot_session_id;
 
     // Hold resource so subsequent requests enqueue
     let hold = success(f.store.acquire(input("rq-hold", "qa.req-seam", false)), "granted")?;
     let hold_lid = lease_id(&hold)?;
 
-    // Path 1: Queued -> Cancelled (before wait_deadline), then terminal absorption
+    // Path 1: Queued -> Cancelled (before wait_deadline), then terminal absorption + refusal replay.
     success(f.store.acquire(input("rq-cancel", "qa.req-seam", true)), "queued")?;
     let (mut m_cancel, dl_cancel) = db_request_state(&f, "rq-cancel")?;
     let now_c = f.clock.sample()?.monotonic_ns;
+    assert_eq!(f.clock.sample()?.boot_session_id, boot0);
     success(f.store.cancel("rq-cancel"), "cancelled")?;
     m_cancel = step_request(m_cancel, RequestStepOp::Cancel, now_c, dl_cancel);
     assert_eq!(db_request_state(&f, "rq-cancel")?.0, m_cancel);
@@ -2453,7 +2518,7 @@ fn seam_step_request_matches_live_server_transitions() -> TestResult {
     m_cancel = step_request(m_cancel, RequestStepOp::Cancel, now_c, dl_cancel);
     assert_eq!(db_request_state(&f, "rq-cancel")?.0, m_cancel);
 
-    // Path 2: Queued -> Promote -> Leased -> Release -> Released, then terminal absorption
+    // Path 2: Queued -> Promote -> Leased -> Release -> Released, then terminal absorption.
     success(f.store.acquire(input("rq-promote", "qa.req-seam", true)), "queued")?;
     let (mut m_prom, dl_prom) = db_request_state(&f, "rq-promote")?;
     let now_p = f.clock.sample()?.monotonic_ns;
@@ -2472,28 +2537,27 @@ fn seam_step_request_matches_live_server_transitions() -> TestResult {
     m_prom = step_request(m_prom, RequestStepOp::Cancel, now_p, prom_he);
     assert_eq!(db_request_state(&f, "rq-promote")?.0, m_prom);
 
-    // Path 3: Queued -> TimedOut at inclusive boundary `now == wait_deadline`, never promoted on release
+    // Path 3: Direct `cancel` AT exact inclusive wait deadline (`now == wait_deadline`) -> TimedOut.
     let mut hold2_in = input("rq-hold2", "qa.req-seam", false);
     hold2_in.duration_ns = 120 * SECOND;
     let hold2 = success(f.store.acquire(hold2_in), "granted")?;
     let hold2_lid = lease_id(&hold2)?;
-    let mut to_in = input("rq-timeout", "qa.req-seam", true);
+    let mut to_in = input("rq-cancel-at-dl", "qa.req-seam", true);
     to_in.wait_timeout_ns = Some(5 * SECOND);
     success(f.store.acquire(to_in), "queued")?;
-    let (mut m_to, dl_to) = db_request_state(&f, "rq-timeout")?;
+    let (mut m_to, dl_to) = db_request_state(&f, "rq-cancel-at-dl")?;
     f.clock.advance(5 * SECOND)?;
     let now_to = f.clock.sample()?.monotonic_ns;
     assert_eq!(now_to, dl_to);
-    f.store.run_scheduler_pass()?;
-    m_to = step_request(m_to, RequestStepOp::TimeoutCheck, now_to, dl_to);
-    assert_eq!(db_request_state(&f, "rq-timeout")?.0, m_to);
+    code(f.store.cancel("rq-cancel-at-dl"), "request_timed_out");
+    m_to = step_request(m_to, RequestStepOp::Cancel, now_to, dl_to);
+    assert_eq!(db_request_state(&f, "rq-cancel-at-dl")?.0, m_to);
     assert_eq!(m_to, RequestState::TimedOut);
     success(f.store.release(&hold2_lid), "released")?;
     m_to = step_request(m_to, RequestStepOp::Promote, now_to, dl_to);
-    assert_eq!(db_request_state(&f, "rq-timeout")?.0, m_to);
-    assert_eq!(m_to, RequestState::TimedOut);
+    assert_eq!(db_request_state(&f, "rq-cancel-at-dl")?.0, m_to);
 
-    // Path 4: Leased -> Evicted and Leased -> Expired match step_request
+    // Path 4: Leased -> Evicted and Leased -> Expired match step_request.
     let g_ev = success(f.store.acquire(input("rq-evict", "qa.req-seam", false)), "granted")?;
     let lid_ev = lease_id(&g_ev)?;
     let (mut m_ev, _) = db_request_state(&f, "rq-evict")?;
@@ -2514,5 +2578,30 @@ fn seam_step_request_matches_live_server_transitions() -> TestResult {
     m_ex = step_request(m_ex, RequestStepOp::Expire, now_ex, he_ex);
     assert_eq!(db_request_state(&f, "rq-expire")?.0, m_ex);
     assert_eq!(m_ex, RequestState::Expired);
+
+    // Path 5: Refused request stays Refused and replays its exact stored refusal code on cancel.
+    let mut bad_dur = input("rq-refused", "qa.req-seam", false);
+    bad_dur.duration_ns = haligward_lease_core::DEFAULT_MAX_LEASE_NS + 1;
+    code(f.store.acquire(bad_dur), "duration_exceeds_max");
+    let (mut m_ref, _) = db_request_state(&f, "rq-refused")?;
+    assert_eq!(m_ref, RequestState::Refused);
+    code(f.store.cancel("rq-refused"), "duration_exceeds_max");
+    m_ref = step_request(m_ref, RequestStepOp::Cancel, now_ex, 0);
+    assert_eq!(db_request_state(&f, "rq-refused")?.0, m_ref);
+    assert_eq!(m_ref, RequestState::Refused);
+
+    // Path 6: Boot-change precondition boundary (HL-CORE-006): reboot times out a Queued request
+    //         before its numeric wait deadline, outside same-boot `step_request` scope.
+    let mut hold3_in = input("rq-hold3", "qa.req-seam", false);
+    hold3_in.duration_ns = 120 * SECOND;
+    success(f.store.acquire(hold3_in), "granted")?;
+    success(f.store.acquire(input("rq-boot-wait", "qa.req-seam", true)), "queued")?;
+    let (m_bw, dl_bw) = db_request_state(&f, "rq-boot-wait")?;
+    let now_bw = f.clock.sample()?.monotonic_ns;
+    assert!(now_bw < dl_bw);
+    assert_eq!(step_request(m_bw, RequestStepOp::TimeoutCheck, now_bw, dl_bw), RequestState::Queued);
+    f.clock.reboot()?;
+    f.store.run_scheduler_pass()?;
+    assert_eq!(db_request_state(&f, "rq-boot-wait")?.0, RequestState::TimedOut);
     Ok(())
 }

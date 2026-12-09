@@ -150,31 +150,49 @@ pub(crate) fn schedule_queued(
     sample: &ClockSample,
     events: &mut Vec<TerminalEvent>,
 ) -> Result<()> {
-    let tags = rows(
-        db,
-        "SELECT DISTINCT r.tag,COALESCE(pp.priority,0) AS priority FROM requests r JOIN pools p ON p.tag=r.tag LEFT JOIN pool_policies pp ON pp.tag=r.tag WHERE r.state='queued' AND p.class IS NULL ORDER BY priority DESC,r.tag COLLATE BINARY",
-        [],
-    )?;
-    for row in tags {
-        let tag = string(&row, "tag")?;
-        while policy::can_grant(db, tag, None)? {
-            let Some(head) = rows(db,"SELECT request_id FROM requests WHERE tag=? AND state='queued' ORDER BY queue_sequence LIMIT 1",[tag])?.pop() else { break };
-            let req =
-                request(db, string(&head, "request_id")?)?.ok_or(StoreError::StorageUnavailable)?;
+    loop {
+        let heads = rows(
+            db,
+            "SELECT r.tag,r.request_id,r.queue_sequence,COALESCE(pp.priority,0) AS priority FROM requests r JOIN pools p ON p.tag=r.tag LEFT JOIN pool_policies pp ON pp.tag=r.tag WHERE r.state='queued' AND p.class IS NULL AND r.queue_sequence=(SELECT MIN(r2.queue_sequence) FROM requests r2 WHERE r2.tag=r.tag AND r2.state='queued')",
+            [],
+        )?;
+        let mut best: Option<(String, String, i64, i64, String)> = None;
+        for row in heads {
+            let tag = string(&row, "tag")?;
+            if !policy::can_grant(db, tag, None)? {
+                continue;
+            }
+            let req_id = string(&row, "request_id")?;
+            let req = request(db, req_id)?.ok_or(StoreError::StorageUnavailable)?;
             if req.class.is_some() {
                 return Err(StoreError::StorageUnavailable);
             }
             let Some(resource_id) = available(db, tag)? else {
-                break;
+                continue;
             };
-            promote(
-                db,
-                sample,
-                string(&head, "request_id")?,
-                &resource_id,
-                events,
-            )?;
+            let priority = number(&row, "priority")?;
+            let seq = number(&row, "queue_sequence")?;
+            let wins = match &best {
+                None => true,
+                Some((best_tag, _, best_prio, best_seq, _)) => {
+                    waiter_outranks(priority, seq, *best_prio, *best_seq)
+                        || (priority == *best_prio && seq == *best_seq && tag < best_tag.as_str())
+                }
+            };
+            if wins {
+                best = Some((
+                    tag.to_owned(),
+                    req_id.to_owned(),
+                    priority,
+                    seq,
+                    resource_id,
+                ));
+            }
         }
+        let Some((_, req_id, _, _, resource_id)) = best else {
+            break;
+        };
+        promote(db, sample, &req_id, &resource_id, events)?;
     }
     for row in rows(
         db,

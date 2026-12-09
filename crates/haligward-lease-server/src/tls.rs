@@ -16,6 +16,16 @@ use crate::store_api::StoreError;
 
 const MAX_PEM_FILE_BYTES: usize = 256 * 1024;
 
+/// Installs AWS-LC as the process-wide default `rustls` crypto provider if none is installed.
+/// Transitive HTTP/SDK crates enable `ring` alongside `aws_lc_rs`, so any connector calling
+/// `rustls::ClientConfig::builder()` (such as SealLink SDK's webpki registry resolver) would
+/// panic unless a default provider is explicitly selected first.
+pub fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+}
+
 fn read_pem_file(path: &Path, require_private_key_perms: bool) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     let invalid = || StoreError::InvalidRequest;
     let file = OpenOptions::new()
@@ -46,6 +56,7 @@ fn read_pem_file(path: &Path, require_private_key_perms: bool) -> Result<Zeroizi
 }
 
 pub fn prepare_tls(config: &Config) -> Result<Option<Arc<ServerConfig>>, StoreError> {
+    ensure_crypto_provider();
     let invalid = || StoreError::InvalidRequest;
     let (cert_path, key_path) = match (&config.tls_cert_file, &config.tls_key_file) {
         (None, None) if config.tls_client_ca_file.is_none() => return Ok(None),

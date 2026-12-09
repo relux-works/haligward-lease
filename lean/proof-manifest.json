@@ -13,12 +13,26 @@
   ],
   "shell_crates": [
     "haligward-lease-server",
-    "haligward-lease-wire"
+    "haligward-lease-wire",
+    "haligward-lease-authstub",
+    "haligward-lease-cli"
   ],
   "prebuild_bins_crates": [
     "haligward-lease-cli"
   ],
+  "strict_fspec": true,
   "strict_shell_seam": true,
+  "wire_boundary_methods": [
+    {
+      "rust_crate": "haligward-lease-core",
+      "rust_symbol": "types::CoreError::as_str",
+      "feature_gate": "debug",
+      "boundary_reason": "wire_serialization",
+      "conf_key": "CONF-004",
+      "test_crate": "haligward-lease-wire",
+      "test_symbol": "core_error_as_str_exhaustive_wire_bijection"
+    }
+  ],
   "specs": {
     "FSPEC-001": "rev_ihalsnpvkplu5tvy7vuky76y7m",
     "SPEC-001": "rev_xai3wffkm3tutdcefnnpqpz7ki",
@@ -91,7 +105,14 @@
       "aeneas_def": "policy.evaluate_acquire_policy",
       "lean_theorem": "HaligwardLeaseCore.Proofs.command_pool_fail_closed",
       "check_axioms_gated": true,
-      "binding_kind": "direct_call"
+      "binding_kind": "direct_call",
+      "companion_conformance": [
+        {
+          "conf_key": "CONF-004",
+          "test_crate": "haligward-lease-wire",
+          "test_symbol": "core_error_as_str_exhaustive_wire_bijection"
+        }
+      ]
     },
     {
       "rule_id": "HL-FCORE-007",
@@ -205,9 +226,14 @@
       "aeneas_def": "policy.waiter_outranks",
       "lean_theorem": "HaligwardLeaseCore.Proofs.waiter_outranks_strict_order",
       "check_axioms_gated": true,
-      "binding_kind": "model_only",
-      "seam_test_crate": "haligward-lease-server",
-      "seam_test_symbol": "seam_waiter_outranks_matches_sqlite_promotion_order"
+      "binding_kind": "direct_call",
+      "companion_conformance": [
+        {
+          "conf_key": "CONF-004",
+          "test_crate": "haligward-lease-server",
+          "test_symbol": "seam_waiter_outranks_matches_sqlite_promotion_order"
+        }
+      ]
     },
     {
       "rule_id": "HL-FCORE-017",
@@ -309,6 +335,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_02_pool_lifecycle_policy_and_class_priority"
       }
     },
@@ -321,13 +348,19 @@
       "aeneas_def": "policy.waiter_outranks",
       "lean_theorem": "HaligwardLeaseCore.Proofs.waiter_outranks_strict_order",
       "check_axioms_gated": true,
-      "binding_kind": "model_only",
-      "seam_test_crate": "haligward-lease-server",
-      "seam_test_symbol": "seam_waiter_outranks_matches_sqlite_promotion_order",
-      "companion_conformance": {
-        "conf_key": "CONF-001",
-        "test_symbol": "c1_02_pool_lifecycle_policy_and_class_priority"
-      }
+      "binding_kind": "direct_call",
+      "companion_conformance": [
+        {
+          "conf_key": "CONF-001",
+          "test_crate": "haligward-lease-conformance",
+          "test_symbol": "c1_02_pool_lifecycle_policy_and_class_priority"
+        },
+        {
+          "conf_key": "CONF-004",
+          "test_crate": "haligward-lease-server",
+          "test_symbol": "seam_waiter_outranks_matches_sqlite_promotion_order"
+        }
+      ]
     },
     {
       "rule_id": "HL-CORE-005",
@@ -341,6 +374,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_03_renewal_caps_expiry_and_invalid_durations"
       }
     },
@@ -356,6 +390,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_07_restart_reboot_replay_and_cancellation"
       }
     },
@@ -371,6 +406,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-server",
         "test_symbol": "fencing_saturation_and_resource_transitions"
       }
     },
@@ -386,6 +422,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_02_pool_lifecycle_policy_and_class_priority"
       }
     },
@@ -403,6 +440,7 @@
       "seam_test_symbol": "seam_step_request_matches_live_server_transitions",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_07_restart_reboot_replay_and_cancellation"
       }
     },
@@ -420,6 +458,7 @@
       "seam_test_symbol": "seam_step_lease_matches_live_server_transitions",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_04_evict_reclaims_promotes_and_replays_terminal_snapshots"
       }
     },
@@ -435,6 +474,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_07_restart_reboot_replay_and_cancellation"
       }
     },
@@ -450,6 +490,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_02_pool_lifecycle_policy_and_class_priority"
       }
     },
@@ -465,6 +506,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-001",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c1_02_pool_lifecycle_policy_and_class_priority"
       }
     },
@@ -480,6 +522,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-002",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c2_04_role_matrix_admin_consumer_watcher"
       }
     },
@@ -495,6 +538,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-002",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c2_06_consumer_ownership_isolation"
       }
     },
@@ -510,6 +554,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-002",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c2_07_bootstrap_rbac_management_and_last_admin_guard"
       }
     },
@@ -525,6 +570,7 @@
       "binding_kind": "direct_call",
       "companion_conformance": {
         "conf_key": "CONF-002",
+        "test_crate": "haligward-lease-conformance",
         "test_symbol": "c2_05_scope_matching_role_profiles_and_default_deny"
       }
     },
@@ -538,10 +584,18 @@
       "lean_theorem": "HaligwardLeaseCore.Proofs.rbac_default_deny_and_ownership_isolation",
       "check_axioms_gated": true,
       "binding_kind": "direct_call",
-      "companion_conformance": {
-        "conf_key": "CONF-003",
-        "test_symbol": "c3_03_guest_disabled_escalation_and_scope_mapping"
-      }
+      "companion_conformance": [
+        {
+          "conf_key": "CONF-003",
+          "test_crate": "haligward-lease-conformance",
+          "test_symbol": "c3_03_guest_disabled_escalation_and_scope_mapping"
+        },
+        {
+          "conf_key": "CONF-003",
+          "test_crate": "haligward-lease-server",
+          "test_symbol": "fresh_process_seallink_sdk_registry_https_connector_does_not_panic"
+        }
+      ]
     }
   ],
   "conformance_only": [
@@ -957,8 +1011,8 @@
       "rule_id": "HL-RBAC-002",
       "spec_key": "SPEC-002",
       "spec_rev_id": "rev_2y6ck3j5yq75wb3l4oe7psnzka",
-      "reason": "Pure UTF-8 scope-prefix matcher (*, tag:<tag>, separator-bounded prefix:<prefix>, role:<profile>) and highest-rank grant aggregation live in haligward-lease-authstub rather than #![no_std] haligward-lease-core; structural candidate for future Lean extraction.",
-      "current_location": "crates/haligward-lease-authstub/src/rbac.rs",
+      "reason": "Pure UTF-8 scope-prefix matcher (*, tag:<tag>, separator-bounded prefix:<prefix>, role:<profile>) and highest-rank grant aggregation (`scope_matches`, `effective_role_for`) live in haligward-lease-wire (crates/haligward-lease-wire/src/auth.rs:233,276) rather than #![no_std] haligward-lease-core; structural candidate for future Lean extraction.",
+      "current_location": "crates/haligward-lease-wire/src/auth.rs",
       "mitigation_conf_key": "CONF-002",
       "mitigation_test_crate": "haligward-lease-authstub",
       "mitigation_test_symbol": "c2_04_scope_matches"

@@ -1,4 +1,73 @@
 {
+  "conformance_tests": {
+    "haligward-lease-authstub": [
+      "c2_01_field_validators",
+      "c2_02_verifier_copies_keys",
+      "c2_04_scope_matches"
+    ],
+    "haligward-lease-cli": [
+      "process_sigint_and_sigterm_emit_json_exit_130",
+      "public_crate_artifacts_exclude_private_review_markers_and_core_dependency",
+      "state_directory_migration_is_ordered",
+      "warnings_have_ttl_and_daily_admin_guidance"
+    ],
+    "haligward-lease-conformance": [
+      "c1_01_legacy_schemas_migrate_to_v4_through_live_daemon",
+      "c1_02_pool_lifecycle_policy_and_class_priority",
+      "c1_03_renewal_caps_expiry_and_invalid_durations",
+      "c1_04_evict_reclaims_promotes_and_replays_terminal_snapshots",
+      "c1_05_eviction_hooks_deliver_and_fail_closed",
+      "c1_06_dual_transport_rest_limits_and_disconnects",
+      "c1_07_restart_reboot_replay_and_cancellation",
+      "c1_08_privacy_permissions_and_clean_close",
+      "c2_01_jws_algorithms_and_refusals_over_live_transports",
+      "c2_02_rotation_cli_token_roundtrip_and_key_file_refusals",
+      "c2_03_bearer_binding_and_unix_modes",
+      "c2_04_role_matrix_admin_consumer_watcher",
+      "c2_05_scope_matching_role_profiles_and_default_deny",
+      "c2_06_consumer_ownership_isolation",
+      "c2_07_bootstrap_rbac_management_and_last_admin_guard",
+      "c3_01_provider_isolation_actor_binding_and_startup_refusals",
+      "c3_02_sessions_me_expiry_and_logout",
+      "c3_03_guest_disabled_escalation_and_scope_mapping",
+      "c3_04_discovery_approval_and_invite_lifecycle",
+      "c3_05_cli_login_cache_warning_reuse_and_logout",
+      "c3_06_launch_agent_dry_run_guards_and_status_contract",
+      "c4_06_bidirectional_sqlite_v4_interop",
+      "c4_06_compat_binaries_and_env_precedence",
+      "c4_06_wire_cli_http_oracle_rust_vs_go"
+    ],
+    "haligward-lease-core-tests": [
+      "prop_fencing_saturation_disables",
+      "prop_fencing_strictly_monotonic",
+      "prop_rbac_guest_or_watcher_mutation_denied",
+      "prop_renew_respects_caps"
+    ],
+    "haligward-lease-server": [
+      "all_sso_and_role_routes_and_aliases",
+      "all_transport_store_and_sso_work_runs_off_tokio_worker",
+      "audit_exact_causal_rows_and_pagination",
+      "dispatcher_bounds_deduplicates_and_joins_shutdown",
+      "eviction_result_allowlist_and_clock_fallback",
+      "eviction_webhook_retry_signature_sanctuary_and_callback",
+      "fencing_saturation_and_resource_transitions",
+      "fresh_process_seallink_sdk_registry_https_connector_does_not_panic",
+      "go_state_cutover_scope_parity_and_readonly_no_rewrite",
+      "real_sdk_daemon_auth_rbac_invites_audit_and_restart",
+      "sanctuary_path_resolution_child",
+      "seam_step_lease_matches_live_server_transitions",
+      "seam_step_request_matches_live_server_transitions",
+      "seam_waiter_outranks_matches_sqlite_promotion_order",
+      "tls13_loopback_handshake_and_tls12_refusal",
+      "webhook_signature_is_go_compatible"
+    ],
+    "haligward-lease-wire": [
+      "core_error_as_str_exhaustive_wire_bijection",
+      "grammars_match_spec001",
+      "strict_json_rejects_dups_surrogates_oversize_and_floats"
+    ]
+  },
+  "conformance_tests_count": 54,
   "conformance_tests_executed": true,
   "counts": {
     "conformance_only": 44,
@@ -8,12 +77,17 @@
     "specs": 5,
     "theorems_check_axioms_gated": 17
   },
+  "freshness_mode": "live",
   "leaves": {
     "aeneas_lean_sha256": "c67775aadf0dc5863928556e0ac7df38adee148b101eeeeed57be4a996ce5bb3",
     "check_axioms_sha256": "9c3593c996d2978e27e0ca19fc54f35306dccd9ebf944b617c7591ffeae5e5a1",
-    "manifest_rules_sha256": "1482c0533a31499baa8e8f4e99fc10133577f5b2b94f7146300eab037e35b63b",
-    "proofs_lean_sha256": "1961c96eb902423309260270d472ca7342fc42ac1fabfcd02d97ac7edb482c2e",
+    "conformance_tests_count": 54,
+    "conformance_tests_executed": true,
+    "freshness_mode": "live",
+    "manifest_rules_sha256": "49928e1a9ee23308e33a31142ae8bd2b514aa05cfa43e78d0dbddd1bcfd8f826",
+    "proofs_lean_sha256": "21b6975efa2df79553f355edd054308a59e605cb18ce0cc917f92a652e562626",
     "rust_core_files_sha256": "514e9ec4892db0706469d78560ea5bb9adc6af87a5e57dc23ea7be1da57be187",
+    "shell_crates_sha256": "dca5baa2a6d1f50400b25d54a66244d6506043e70883b02fbf5dc9637e1d8b69",
     "spec_revs": {
       "FSPEC-001": "rev_ihalsnpvkplu5tvy7vuky76y7m",
       "SPEC-001": "rev_xai3wffkm3tutdcefnnpqpz7ki",
@@ -21,21 +95,28 @@
       "SPEC-003": "rev_dnn6qhaaqaysrycviwtadynb5q",
       "SPEC-004": "rev_3hsm2nxc5wmrlkw7puze5lzkru"
     },
-    "spec_revs_sha256": "a5a8f4e7472ee80316b81c077453629068e35faa190af2084e16c9e9160117d4"
+    "spec_revs_sha256": "a5a8f4e7472ee80316b81c077453629068e35faa190af2084e16c9e9160117d4",
+    "strict_fspec": true,
+    "strict_shell_seam": true,
+    "test_crates_sha256": "a4a765fa3f6d14c1ee2f678455153533481d503e941ec70b0c0fc76ed6ee09bb",
+    "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
   },
   "project": "haligward-lease",
-  "proof_tree_sha256": "e4f43fdcc3f70ec118c063d30f62572fc016b795b5c9143938883f9e113b1670",
+  "proof_tree_sha256": "e63d15c9cdc9aef51f4be009228fa247fae91b5a855f3bb84962e4cd0e6ed8e1",
   "schema_version": 2,
   "shell_seam_audit": {
     "binding_counts": {
-      "direct_call": 34,
-      "model_only": 6,
+      "direct_call": 36,
+      "model_only": 4,
       "unclassified": 0
     },
     "shell_crates_audited": [
       "haligward-lease-server",
-      "haligward-lease-wire"
+      "haligward-lease-wire",
+      "haligward-lease-authstub",
+      "haligward-lease-cli"
     ],
+    "unaudited_dependent_crates": [],
     "unproven_called_core_fns": []
   },
   "theorems": [
@@ -57,5 +138,6 @@
     "HaligwardLeaseCore.Proofs.terminal_states_irreversible",
     "HaligwardLeaseCore.Proofs.waiter_outranks_strict_order"
   ],
-  "verification_mode": "online"
+  "verification_mode": "online",
+  "verifier_sha256": "571bed04878dd26a7cc9c2b36704aebc55972715ee4466388d24c574f6826f8b"
 }
