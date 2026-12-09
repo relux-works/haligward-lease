@@ -26,6 +26,10 @@ private def requiredTheorems : List Name :=
   , ``HaligwardLeaseCore.Proofs.cancel_vs_grant_mutual_exclusion
   , ``HaligwardLeaseCore.Proofs.rbac_default_deny_and_ownership_isolation
   , ``HaligwardLeaseCore.Proofs.last_global_admin_self_lockout_guard
+  , ``HaligwardLeaseCore.Proofs.pool_policy_bounds_sound
+  , ``HaligwardLeaseCore.Proofs.waiter_outranks_strict_order
+  , ``HaligwardLeaseCore.Proofs.queue_sequence_exhaustion_fail_closed
+  , ``HaligwardLeaseCore.Proofs.rbac_admin_tier_isolation
   ]
 
 #eval show MetaM Unit from do

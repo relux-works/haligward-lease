@@ -609,6 +609,279 @@ theorem last_global_admin_self_lockout_guard (is_admin : Bool) (remaining : Std.
     simp [h]
   · rfl
 
+/-! ## 11. `pool_policy_bounds_sound` (`HL-CORE-003`) -/
+
+/-- Every accepted `validate_pool_policy` guarantees strictly positive `max_lease_ns` and
+    `max_wait_ns`, `max_total_lease_ns >= max_lease_ns`, non-negative `priority`, and
+    `max_active >= 1` whenever `has_max_active = true` (`SPEC-001 HL-CORE-003`). -/
+theorem pool_policy_bounds_sound (p : policy.PoolPolicyBounds)
+    (h : policy.validate_pool_policy p = ok (core.result.Result.Ok ())) :
+    0 < p.max_lease_ns.val ∧
+    p.max_lease_ns.val ≤ p.max_total_lease_ns.val ∧
+    0 < p.max_wait_ns.val ∧
+    0 ≤ p.priority.val ∧
+    (p.has_max_active = true → 1 ≤ p.max_active.val) := by
+  unfold policy.validate_pool_policy at h
+  obtain ⟨r0, hr0, h⟩ := result_bind_eq_ok h
+  cases r0 with
+  | Err _ => simp [try_branch_err, from_residual_err] at h
+  | Ok _ =>
+    simp only [try_branch_ok, bind_ok] at h
+    have h_ml : 0 < p.max_lease_ns.val := by
+      unfold policy.check_policy_max_lease at hr0
+      split at hr0
+      · simp at hr0
+      · rename_i hnotle
+        have : ¬ (p.max_lease_ns.val ≤ 0) := fun hle => hnotle hle
+        omega
+    obtain ⟨r1, hr1, h⟩ := result_bind_eq_ok h
+    cases r1 with
+    | Err _ => simp [try_branch_err, from_residual_err] at h
+    | Ok _ =>
+      simp only [try_branch_ok, bind_ok] at h
+      have h_mt : p.max_lease_ns.val ≤ p.max_total_lease_ns.val := by
+        unfold policy.check_policy_max_total at hr1
+        split at hr1
+        · simp at hr1
+        · rename_i hnotlt
+          have : ¬ (p.max_total_lease_ns.val < p.max_lease_ns.val) := fun hlt => hnotlt hlt
+          omega
+      obtain ⟨r2, hr2, h⟩ := result_bind_eq_ok h
+      cases r2 with
+      | Err _ => simp [try_branch_err, from_residual_err] at h
+      | Ok _ =>
+        simp only [try_branch_ok, bind_ok] at h
+        have h_mw : 0 < p.max_wait_ns.val := by
+          unfold policy.check_policy_max_wait at hr2
+          split at hr2
+          · simp at hr2
+          · rename_i hnotle
+            have : ¬ (p.max_wait_ns.val ≤ 0) := fun hle => hnotle hle
+            omega
+        obtain ⟨r3, hr3, h⟩ := result_bind_eq_ok h
+        cases r3 with
+        | Err _ => simp [try_branch_err, from_residual_err] at h
+        | Ok _ =>
+          simp only [try_branch_ok, bind_ok] at h
+          have h_pr : 0 ≤ p.priority.val := by
+            unfold policy.check_policy_priority at hr3
+            split at hr3
+            · simp at hr3
+            · rename_i hnotlt
+              have : ¬ (p.priority.val < 0) := fun hlt => hnotlt hlt
+              omega
+          obtain ⟨r4, hr4, h⟩ := result_bind_eq_ok h
+          cases r4 with
+          | Err _ => simp [try_branch_err, from_residual_err] at h
+          | Ok _ =>
+            have h_ma : p.has_max_active = true → 1 ≤ p.max_active.val := by
+              intro hhas
+              unfold policy.check_policy_max_active at hr4
+              simp only [hhas, ↓reduceIte] at hr4
+              split at hr4
+              · simp at hr4
+              · rename_i hnotlt
+                have : ¬ (p.max_active.val < 1) := fun hlt => hnotlt hlt
+                omega
+            exact ⟨h_ml, h_mt, h_mw, h_pr, h_ma⟩
+
+/-! ## 12. `waiter_outranks_strict_order` (`HL-CORE-004`) -/
+
+private theorem waiter_outranks_iff (pa sa pb sb : Std.I64) :
+    policy.waiter_outranks pa sa pb sb = ok true ↔
+      (pa.val > pb.val ∨ (pa.val = pb.val ∧ sa.val < sb.val)) := by
+  unfold policy.waiter_outranks
+  by_cases hpeq : pa = pb
+  · subst hpeq
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Result.ok.injEq,
+      decide_eq_true_eq, true_and]
+    constructor
+    · intro hlt; exact Or.inr hlt
+    · intro h
+      rcases h with hgt | hlt
+      · omega
+      · exact hlt
+  · have hne_val : pa.val ≠ pb.val := fun hv => hpeq (IScalar.eq_of_val_eq hv)
+    have hbne : (pa != pb) = true := by
+      simp [bne_iff_ne, hpeq]
+    simp only [hbne, ↓reduceIte, Result.ok.injEq, decide_eq_true_eq]
+    constructor
+    · intro hgt; exact Or.inl hgt
+    · intro h
+      rcases h with hgt | ⟨heq, _⟩
+      · exact hgt
+      · exact absurd heq hne_val
+
+private theorem waiter_outranks_eq_false_of_not_true (pa sa pb sb : Std.I64)
+    (h : policy.waiter_outranks pa sa pb sb ≠ ok true) :
+    policy.waiter_outranks pa sa pb sb = ok false := by
+  unfold policy.waiter_outranks at h ⊢
+  split at h <;> split <;> rename_i h1 h2
+  · cases hb : decide (pa > pb)
+    · rfl
+    · rw [hb] at h; exact absurd rfl h
+  · exact absurd h1 h2
+  · exact absurd h2 h1
+  · cases hb : decide (sa < sb)
+    · rfl
+    · rw [hb] at h; exact absurd rfl h
+
+/-- `waiter_outranks` is a strict total order (irreflexive, asymmetric, transitive)
+    ordering waiters by priority descending and FIFO queue sequence ascending (`SPEC-001 HL-CORE-004`). -/
+theorem waiter_outranks_strict_order (pa sa pb sb pc sc : Std.I64) :
+    policy.waiter_outranks pa sa pa sa = ok false ∧
+    (policy.waiter_outranks pa sa pb sb = ok true →
+      policy.waiter_outranks pb sb pa sa = ok false) ∧
+    (policy.waiter_outranks pa sa pb sb = ok true →
+      policy.waiter_outranks pb sb pc sc = ok true →
+      policy.waiter_outranks pa sa pc sc = ok true) ∧
+    (pa.val > pb.val → policy.waiter_outranks pa sa pb sb = ok true) ∧
+    (pa = pb → sa.val < sb.val → policy.waiter_outranks pa sa pb sb = ok true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · apply waiter_outranks_eq_false_of_not_true
+    intro htrue
+    rw [waiter_outranks_iff] at htrue
+    omega
+  · intro hab
+    rw [waiter_outranks_iff] at hab
+    apply waiter_outranks_eq_false_of_not_true
+    intro htrue
+    rw [waiter_outranks_iff] at htrue
+    omega
+  · intro hab hbc
+    rw [waiter_outranks_iff] at hab hbc ⊢
+    omega
+  · intro hgt
+    rw [waiter_outranks_iff]
+    exact Or.inl hgt
+  · intro hpeq hlt
+    subst hpeq
+    rw [waiter_outranks_iff]
+    exact Or.inr ⟨rfl, hlt⟩
+
+/-! ## 13. `queue_sequence_exhaustion_fail_closed` (`HL-CORE-010`) -/
+
+/-- Queue sequence saturation (`next_queue_sequence == MAX_INT64`) ALWAYS refuses
+    `QueueSequenceExhausted` in `check_queue_capacity` and prevents `evaluate_acquire_policy`
+    from enqueueing a waiter (`SPEC-001 HL-CORE-010`). -/
+theorem queue_sequence_exhaustion_fail_closed
+    (tag_seq class_seq : Std.I64) (has_class : Bool)
+    (inp : policy.AcquirePolicyInput) :
+    (tag_seq = types.MAX_INT64 →
+      policy.check_queue_capacity tag_seq has_class class_seq =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted)) ∧
+    (has_class = true → class_seq = types.MAX_INT64 →
+      policy.check_queue_capacity tag_seq has_class class_seq =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted)) ∧
+    (inp.can_grant_now = false → inp.wait_mode = types.WaitMode.Wait →
+      (inp.tag_next_queue_seq = types.MAX_INT64 ∨
+        (inp.has_class = true ∧ inp.class_next_queue_seq = types.MAX_INT64)) →
+      policy.evaluate_acquire_policy inp ≠
+        ok (core.result.Result.Ok policy.AcquireVerdict.Enqueue)) := by
+  have h_not_lt_one : ¬ (types.MAX_INT64 < 1#i64) := by
+    unfold types.MAX_INT64; decide
+  have h_tag_max : ∀ t hc cs, t = types.MAX_INT64 →
+      policy.check_queue_capacity t hc cs =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted) := by
+    intro t hc cs ht
+    subst ht
+    unfold policy.check_queue_capacity
+    simp [h_not_lt_one]
+  have h_cls_max : ∀ t hc cs, hc = true → cs = types.MAX_INT64 →
+      policy.check_queue_capacity t hc cs =
+        ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted) := by
+    intro t hc cs hhc hcs
+    subst hhc hcs
+    unfold policy.check_queue_capacity
+    by_cases h1 : t < 1#i64
+    · simp [h1]
+    · by_cases h2 : t = types.MAX_INT64
+      · simp [h2]
+      · simp [h1, h2, h_not_lt_one]
+  refine ⟨h_tag_max tag_seq has_class class_seq, h_cls_max tag_seq has_class class_seq, ?_⟩
+  intro hno hwait hsat hok
+  have hcap : policy.check_queue_capacity inp.tag_next_queue_seq inp.has_class inp.class_next_queue_seq =
+      ok (core.result.Result.Err types.CoreError.QueueSequenceExhausted) := by
+    rcases hsat with ht | ⟨hhc, hcs⟩
+    · exact h_tag_max _ _ _ ht
+    · exact h_cls_max _ _ _ hhc hcs
+  unfold policy.evaluate_acquire_policy at hok
+  obtain ⟨r0, _, hok⟩ := result_bind_eq_ok hok
+  cases r0 with
+  | Err _ => simp [try_branch_err, from_residual_err] at hok
+  | Ok _ =>
+    simp only [try_branch_ok, bind_ok] at hok
+    obtain ⟨r1, _, hok⟩ := result_bind_eq_ok hok
+    cases r1 with
+    | Err _ => simp [try_branch_err, from_residual_err] at hok
+    | Ok _ =>
+      simp only [try_branch_ok, bind_ok] at hok
+      obtain ⟨r2, _, hok⟩ := result_bind_eq_ok hok
+      cases r2 with
+      | Err _ => simp [try_branch_err, from_residual_err] at hok
+      | Ok _ =>
+        simp only [try_branch_ok, bind_ok] at hok
+        obtain ⟨r3, _, hok⟩ := result_bind_eq_ok hok
+        cases r3 with
+        | Err _ => simp [try_branch_err, from_residual_err] at hok
+        | Ok _ =>
+          simp only [try_branch_ok, bind_ok] at hok
+          obtain ⟨r4, _, hok⟩ := result_bind_eq_ok hok
+          cases r4 with
+          | Err _ => simp [try_branch_err, from_residual_err] at hok
+          | Ok _ =>
+            simp [try_branch_ok, bind_ok, hno, hwait, hcap, try_branch_err, from_residual_err] at hok
+
+/-! ## 14. `rbac_admin_tier_isolation` (`HL-RBAC-001`) -/
+
+/-- Strict 3-role admin-tier isolation (`SPEC-002 HL-RBAC-001`):
+    (1) Any found-target caller without `scoped_role = Admin` is ALWAYS refused `Forbidden`
+        on all 6 pool/resource administration mutations (`ResourceAdd`, `ResourceDisable`,
+        `ResourceEnable`, `ResourceRecover`, `PoolConfigure`, `LeaseEvict`);
+    (2) Any found-target caller without `global_role = Admin` is ALWAYS refused `Forbidden`
+        on all 3 RBAC administration operations (`RbacGrant`, `RbacRevoke`, `RbacList`). -/
+theorem rbac_admin_tier_isolation (inp : rbac.RbacEvalInput) :
+    (inp.target_found = true →
+      inp.scoped_role ≠ types.EffectiveRole.Admin →
+      (inp.action = types.LeaseAction.ResourceAdd ∨
+       inp.action = types.LeaseAction.ResourceDisable ∨
+       inp.action = types.LeaseAction.ResourceEnable ∨
+       inp.action = types.LeaseAction.ResourceRecover ∨
+       inp.action = types.LeaseAction.PoolConfigure ∨
+       inp.action = types.LeaseAction.LeaseEvict) →
+      rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) ∧
+    (inp.target_found = true →
+      inp.global_role ≠ types.EffectiveRole.Admin →
+      (inp.action = types.LeaseAction.RbacGrant ∨
+       inp.action = types.LeaseAction.RbacRevoke ∨
+       inp.action = types.LeaseAction.RbacList) →
+      rbac.evaluate_rbac inp = ok (core.result.Result.Err types.CoreError.Forbidden)) := by
+  constructor
+  · intro htf hsr hact
+    unfold rbac.evaluate_rbac
+    cases hg : inp.is_guest_or_disabled
+    · cases hreq : inp.requester_matches_sub
+      · simp [rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
+          try_branch_ok, try_branch_err, from_residual_err, bind_ok]
+      · simp only [htf, rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
+          Bool.false_eq_true, ↓reduceIte, try_branch_ok, bind_ok, rbac.check_found_target_authority]
+        rcases hact with ha | ha | ha | ha | ha | ha <;>
+          cases hsr_v : inp.scoped_role <;> cases inp.has_target_tag <;>
+          simp [ha, hsr_v] at hsr ⊢
+    · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
+  · intro htf hgr hact
+    unfold rbac.evaluate_rbac
+    cases hg : inp.is_guest_or_disabled
+    · cases hreq : inp.requester_matches_sub
+      · simp [rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
+          try_branch_ok, try_branch_err, from_residual_err, bind_ok]
+      · simp only [htf, rbac.check_not_guest_or_disabled, rbac.check_requester_bound,
+          Bool.false_eq_true, ↓reduceIte, try_branch_ok, bind_ok, rbac.check_found_target_authority]
+        rcases hact with ha | ha | ha <;>
+          cases hgr_v : inp.global_role <;> cases inp.has_target_tag <;>
+          simp [ha, hgr_v] at hgr ⊢
+    · simp [rbac.check_not_guest_or_disabled, try_branch_err, from_residual_err, bind_ok]
+
 #print axioms fencing_strictly_monotonic
 #print axioms fencing_saturation_disables
 #print axioms manual_single_active_lease_exclusion
@@ -619,5 +892,9 @@ theorem last_global_admin_self_lockout_guard (is_admin : Bool) (remaining : Std.
 #print axioms cancel_vs_grant_mutual_exclusion
 #print axioms rbac_default_deny_and_ownership_isolation
 #print axioms last_global_admin_self_lockout_guard
+#print axioms pool_policy_bounds_sound
+#print axioms waiter_outranks_strict_order
+#print axioms queue_sequence_exhaustion_fail_closed
+#print axioms rbac_admin_tier_isolation
 
 end HaligwardLeaseCore.Proofs

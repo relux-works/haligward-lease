@@ -1,0 +1,45 @@
+{
+  "conformance_tests_executed": true,
+  "counts": {
+    "conformance_only": 44,
+    "gap": 2,
+    "proven": 26,
+    "rules_total": 72,
+    "specs": 4,
+    "theorems_check_axioms_gated": 14
+  },
+  "leaves": {
+    "aeneas_lean_sha256": "c67775aadf0dc5863928556e0ac7df38adee148b101eeeeed57be4a996ce5bb3",
+    "check_axioms_sha256": "6c665cfad6e5e973bd748e6c0d03a33177518762992cc15c1742b2cd9913ccc7",
+    "manifest_rules_sha256": "395fe60bdfe1e2db0c0c04746396d64128138f923f8de04b4394e4c76ec12db2",
+    "proofs_lean_sha256": "a4255bf231cc0ad6cd57654a281cbc028fd162c23147a9b2b53e81bb0604e31b",
+    "rust_core_files_sha256": "514e9ec4892db0706469d78560ea5bb9adc6af87a5e57dc23ea7be1da57be187",
+    "spec_revs": {
+      "SPEC-001": "rev_hlet4cx3x4v23xaf4iiszvc6eq",
+      "SPEC-002": "rev_moldppqfcrg423ytzniotcscaq",
+      "SPEC-003": "rev_7xhefjqb2kvkbfj3hzjne7v7eq",
+      "SPEC-004": "rev_wrv37zysckmemewfov24ecnleu"
+    },
+    "spec_revs_sha256": "a2ccf6850e92715ed01258ff8f0719b254cfe44a174e6d6ec6f7af5389fb23d1"
+  },
+  "project": "haligward-lease",
+  "proof_tree_sha256": "0c25684801970c8db651d3edd0175201356ad05642a362ac58a3ff25a72be9e6",
+  "schema_version": 1,
+  "theorems": [
+    "HaligwardLeaseCore.Proofs.cancel_vs_grant_mutual_exclusion",
+    "HaligwardLeaseCore.Proofs.command_pool_fail_closed",
+    "HaligwardLeaseCore.Proofs.fencing_saturation_disables",
+    "HaligwardLeaseCore.Proofs.fencing_strictly_monotonic",
+    "HaligwardLeaseCore.Proofs.last_global_admin_self_lockout_guard",
+    "HaligwardLeaseCore.Proofs.manual_single_active_lease_exclusion",
+    "HaligwardLeaseCore.Proofs.monotonic_deadline_inclusive_expiry",
+    "HaligwardLeaseCore.Proofs.pool_policy_bounds_sound",
+    "HaligwardLeaseCore.Proofs.queue_sequence_exhaustion_fail_closed",
+    "HaligwardLeaseCore.Proofs.rbac_admin_tier_isolation",
+    "HaligwardLeaseCore.Proofs.rbac_default_deny_and_ownership_isolation",
+    "HaligwardLeaseCore.Proofs.renewal_bounded_by_caps",
+    "HaligwardLeaseCore.Proofs.terminal_states_irreversible",
+    "HaligwardLeaseCore.Proofs.waiter_outranks_strict_order"
+  ],
+  "verification_mode": "online"
+}

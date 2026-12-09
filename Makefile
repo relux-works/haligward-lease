@@ -1,4 +1,4 @@
-.PHONY: spec-sync fmt verify-lean vet go-test test conformance build
+.PHONY: spec-sync fmt verify-lean verify-proof-tree vet go-test test conformance build
 
 spec-sync:
 	axiloom spec sync --commit
@@ -9,6 +9,9 @@ fmt:
 
 verify-lean:
 	./scripts/verify-lean.sh
+
+verify-proof-tree:
+	./scripts/verify-proof-tree.sh
 
 vet:
 	go vet ./...
