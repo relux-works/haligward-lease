@@ -1,7 +1,7 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `308`
+- **Board Sequence (`board_seq`):** `313`
 - **Published Nodes:** `11` (`20` support edges)
 
 ## Table of Contents
@@ -648,7 +648,7 @@ All 17 machine-checked Lean 4 safety theorems (`HL-FCORE-001..024`, `0 sorry`, s
 
 ### CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport & Eviction Hooks)
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Depth:** `3` · **Revision:** `r4` (`rev_rs7tjyhbqqfowrojbxb4v7nari`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_vkwarhlnpgzt4g4ka3paahz4wq`)
 - **Grounded On:** `SPEC-001`
 
 ## 1. Purpose & Runner Binding

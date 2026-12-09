@@ -1,8 +1,8 @@
 # CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport & Eviction Hooks)
 
-<!-- axiloom-spec-sync: key=CONF-001 type=conformance state=accepted rev_no=4 rev_id=rev_rs7tjyhbqqfowrojbxb4v7nari -->
+<!-- axiloom-spec-sync: key=CONF-001 type=conformance state=accepted rev_no=5 rev_id=rev_vkwarhlnpgzt4g4ka3paahz4wq -->
 
-> **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `unsupported` · **Revision:** `r4` (`rev_rs7tjyhbqqfowrojbxb4v7nari`)
+> **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_vkwarhlnpgzt4g4ka3paahz4wq`)
 > **Grounded On:** [SPEC-001](./SPEC-001.md)
 
 ## 1. Purpose & Runner Binding

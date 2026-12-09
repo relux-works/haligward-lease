@@ -1,5 +1,5 @@
 {
-  "board_seq": 308,
+  "board_seq": 313,
   "edges": [
     {
       "kind": "supports",
@@ -168,10 +168,10 @@
       "entity_id": "ent_p4ts6w6fzdjoyaokjyvdmtuncm",
       "file": "specs/CONF-001.md",
       "key": "CONF-001",
-      "rev_id": "rev_rs7tjyhbqqfowrojbxb4v7nari",
-      "rev_no": 4,
+      "rev_id": "rev_vkwarhlnpgzt4g4ka3paahz4wq",
+      "rev_no": 5,
       "state": "accepted",
-      "support_state": "unsupported",
+      "support_state": "supported",
       "title": "CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport & Eviction Hooks)",
       "type": "conformance"
     },
