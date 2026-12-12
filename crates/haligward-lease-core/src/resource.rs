@@ -1,4 +1,7 @@
-use crate::types::{CoreError, MAX_INT64, PoolMode, ResourceState};
+use crate::types::{
+    CoreError, FencingToken, LeaseFencingToken, MAX_INT64, PoolMode, ResourceState,
+    StopConfirmation,
+};
 
 /// Pure snapshot of a resource's FSM state and monotonic fencing token.
 #[derive(Clone, Copy)]
@@ -17,7 +20,7 @@ pub fn check_resource_available(state: ResourceState) -> Result<(), CoreError> {
 }
 
 pub fn check_fencing_below_max(fencing_token: i64) -> Result<(), CoreError> {
-    if fencing_token < 0 || fencing_token == MAX_INT64 {
+    if FencingToken::parse(fencing_token)?.value() == MAX_INT64 {
         Err(CoreError::InvalidTransition)
     } else {
         Ok(())
@@ -51,13 +54,11 @@ pub fn end_resource_lease(res: ResourceSnapshot) -> Result<ResourceSnapshot, Cor
         ResourceState::Leased => {}
         _ => return Err(CoreError::InvalidTransition),
     }
-    if res.fencing_token < 1 {
-        return Err(CoreError::InvalidTransition);
-    }
+    let token = LeaseFencingToken::parse(res.fencing_token)?;
     let next_state = match res.mode {
         PoolMode::Command => ResourceState::CleanupPending,
         PoolMode::Manual => {
-            if res.fencing_token == MAX_INT64 {
+            if token.value() == MAX_INT64 {
                 ResourceState::Disabled
             } else {
                 ResourceState::Available
@@ -106,9 +107,9 @@ pub fn enable_resource(res: ResourceSnapshot) -> Result<ResourceSnapshot, CoreEr
 /// Resources saturated at `MAX_INT64` transition to `Disabled` instead of `Available`.
 pub fn recover_resource(
     res: ResourceSnapshot,
-    confirm_stopped: bool,
+    confirm_stopped: StopConfirmation,
 ) -> Result<ResourceSnapshot, CoreError> {
-    if !confirm_stopped {
+    if let StopConfirmation::Unconfirmed = confirm_stopped {
         return Err(CoreError::InvalidRequest);
     }
     match res.mode {
@@ -119,10 +120,8 @@ pub fn recover_resource(
         ResourceState::Quarantined => {}
         _ => return Err(CoreError::InvalidTransition),
     }
-    if res.fencing_token < 0 {
-        return Err(CoreError::InvalidTransition);
-    }
-    let next_state = if res.fencing_token == MAX_INT64 {
+    let token = FencingToken::parse(res.fencing_token)?;
+    let next_state = if token.value() == MAX_INT64 {
         ResourceState::Disabled
     } else {
         ResourceState::Available

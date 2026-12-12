@@ -64,62 +64,6 @@ pub enum CoreError {
     ClientInterrupted,
 }
 
-#[cfg(feature = "debug")]
-impl CoreError {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CoreError::InvalidJson => "invalid_json",
-            CoreError::FrameTooLarge => "frame_too_large",
-            CoreError::UnsupportedVersion => "unsupported_version",
-            CoreError::UnknownOperation => "unknown_operation",
-            CoreError::InvalidRequest => "invalid_request",
-            CoreError::InvalidTag => "invalid_tag",
-            CoreError::InvalidResourceId => "invalid_resource_id",
-            CoreError::InvalidLeaseId => "invalid_lease_id",
-            CoreError::InvalidRequestId => "invalid_request_id",
-            CoreError::InvalidRequesterId => "invalid_requester_id",
-            CoreError::InvalidDuration => "invalid_duration",
-            CoreError::InvalidWaitMode => "invalid_wait_mode",
-            CoreError::InvalidWaitTimeout => "invalid_wait_timeout",
-            CoreError::InvalidPoolMode => "invalid_pool_mode",
-            CoreError::UnknownTag => "unknown_tag",
-            CoreError::UnknownResource => "unknown_resource",
-            CoreError::UnknownLease => "unknown_lease",
-            CoreError::UnknownRequest => "unknown_request",
-            CoreError::RequestTimedOut => "request_timed_out",
-            CoreError::RequestCancelled => "request_cancelled",
-            CoreError::LeaseReleased => "lease_released",
-            CoreError::LeaseExpired => "lease_expired",
-            CoreError::LeaseEvicted => "lease_evicted",
-            CoreError::DurationExceedsMax => "duration_exceeds_max",
-            CoreError::WaitExceedsMax => "wait_exceeds_max",
-            CoreError::AdapterRequired => "adapter_required",
-            CoreError::PoolDisabled => "pool_disabled",
-            CoreError::QueueSequenceExhausted => "queue_sequence_exhausted",
-            CoreError::RequestIdConflict => "request_id_conflict",
-            CoreError::DuplicateResourceId => "duplicate_resource_id",
-            CoreError::PoolModeMismatch => "pool_mode_mismatch",
-            CoreError::InvalidTransition => "invalid_transition",
-            CoreError::RequestNotCancellable => "request_not_cancellable",
-            CoreError::NoWaitBusy => "no_wait_busy",
-            CoreError::Unauthenticated => "unauthenticated",
-            CoreError::Forbidden => "forbidden",
-            CoreError::DaemonUnavailable => "daemon_unavailable",
-            CoreError::ClockUnavailable => "clock_unavailable",
-            CoreError::ResultUnknown => "result_unknown",
-            CoreError::StorageUnavailable => "storage_unavailable",
-            CoreError::StateCorrupt => "state_corrupt",
-            CoreError::StateIncompatible => "state_incompatible",
-            CoreError::PermissionsInvalid => "permissions_invalid",
-            CoreError::UnsafeStatePath => "unsafe_state_path",
-            CoreError::SocketPathTooLong => "socket_path_too_long",
-            CoreError::InstanceRunning => "instance_running",
-            CoreError::SocketStaleUncertain => "socket_stale_uncertain",
-            CoreError::ClientInterrupted => "client_interrupted",
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
 pub enum PoolMode {
@@ -205,4 +149,164 @@ pub enum LeaseAction {
     RbacGrant,
     RbacRevoke,
     RbacList,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub struct NonNegativeI64(i64);
+
+impl NonNegativeI64 {
+    pub fn parse(v: i64) -> Result<Self, CoreError> {
+        if v < 0 {
+            Err(CoreError::InvalidRequest)
+        } else {
+            Ok(Self(v))
+        }
+    }
+
+    pub fn value(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub struct PositiveI64(i64);
+
+impl PositiveI64 {
+    pub fn parse(v: i64) -> Result<Self, CoreError> {
+        if v < 1 {
+            Err(CoreError::InvalidRequest)
+        } else {
+            Ok(Self(v))
+        }
+    }
+
+    pub fn value(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub struct FencingToken(i64);
+
+impl FencingToken {
+    pub fn parse(v: i64) -> Result<Self, CoreError> {
+        if v < 0 {
+            Err(CoreError::InvalidTransition)
+        } else {
+            Ok(Self(v))
+        }
+    }
+
+    pub fn value(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub struct LeaseFencingToken(i64);
+
+impl LeaseFencingToken {
+    pub fn parse(v: i64) -> Result<Self, CoreError> {
+        if v < 1 {
+            Err(CoreError::InvalidTransition)
+        } else {
+            Ok(Self(v))
+        }
+    }
+
+    pub fn value(self) -> i64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub enum StopConfirmation {
+    Confirmed,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub enum BootEpochMatch {
+    SameBoot,
+    BootChanged,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub enum WaitSpec {
+    NoWait,
+    Wait(PositiveI64),
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub enum MaxActiveCap {
+    Unlimited,
+    Bounded(PositiveI64),
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(feature = "debug", derive(Debug, PartialEq, Eq))]
+pub enum MaxActivePatch {
+    Unchanged,
+    Clear,
+    Set(PositiveI64),
+}
+
+/// Only an omitted timeout is legal with no_wait, including when the supplied value is zero.
+pub fn parse_wait_spec(
+    mode: WaitMode,
+    has_timeout: bool,
+    timeout_ns: i64,
+) -> Result<WaitSpec, CoreError> {
+    match mode {
+        WaitMode::NoWait => {
+            if has_timeout || timeout_ns != 0 {
+                Err(CoreError::InvalidWaitTimeout)
+            } else {
+                Ok(WaitSpec::NoWait)
+            }
+        }
+        WaitMode::Wait => {
+            if !has_timeout {
+                return Err(CoreError::InvalidWaitTimeout);
+            }
+            match PositiveI64::parse(timeout_ns) {
+                Ok(timeout) => Ok(WaitSpec::Wait(timeout)),
+                Err(_) => Err(CoreError::InvalidWaitTimeout),
+            }
+        }
+    }
+}
+
+pub fn parse_max_active_cap(has_max: bool, max_active: i64) -> Result<MaxActiveCap, CoreError> {
+    if has_max {
+        Ok(MaxActiveCap::Bounded(PositiveI64::parse(max_active)?))
+    } else {
+        Ok(MaxActiveCap::Unlimited)
+    }
+}
+
+pub fn parse_max_active_patch(
+    clear: bool,
+    has_value: bool,
+    value: i64,
+) -> Result<MaxActivePatch, CoreError> {
+    if clear && has_value {
+        return Err(CoreError::InvalidRequest);
+    }
+    if clear {
+        return Ok(MaxActivePatch::Clear);
+    }
+    if has_value {
+        Ok(MaxActivePatch::Set(PositiveI64::parse(value)?))
+    } else {
+        Ok(MaxActivePatch::Unchanged)
+    }
 }

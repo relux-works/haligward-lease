@@ -1,9 +1,6 @@
 //! Fail-closed TLS 1.3 configuration, optionally requiring client certificates.
 #![forbid(unsafe_code)]
 
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,33 +23,18 @@ pub fn ensure_crypto_provider() {
     }
 }
 
-fn read_pem_file(path: &Path, require_private_key_perms: bool) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    let invalid = || StoreError::InvalidRequest;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| invalid())?;
-    let meta = file.metadata().map_err(|_| invalid())?;
-    if !meta.is_file() {
-        return Err(invalid());
-    }
-    if require_private_key_perms
-        && (meta.uid() != nix::unistd::geteuid().as_raw()
-            || (meta.permissions().mode() & 0o077 != 0))
-    {
-        return Err(invalid());
-    }
-    let cap = usize::try_from(meta.len().min((MAX_PEM_FILE_BYTES + 1) as u64))
-        .unwrap_or(MAX_PEM_FILE_BYTES + 1);
-    let mut raw = Zeroizing::new(Vec::with_capacity(cap));
-    file.take((MAX_PEM_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| invalid())?;
-    if raw.len() > MAX_PEM_FILE_BYTES {
-        return Err(invalid());
-    }
-    Ok(raw)
+fn read_pem_file(
+    path: &Path,
+    require_private_key_perms: bool,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    crate::fs_safe::read_private_file_bounded(
+        path,
+        MAX_PEM_FILE_BYTES,
+        rustix::process::geteuid().as_raw(),
+        require_private_key_perms,
+    )
+    .map(|file| file.bytes)
+    .map_err(|_| StoreError::InvalidRequest)
 }
 
 pub fn prepare_tls(config: &Config) -> Result<Option<Arc<ServerConfig>>, StoreError> {

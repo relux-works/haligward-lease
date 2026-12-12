@@ -85,39 +85,38 @@ func (s *Store) scheduleTx(tx *sqlite.Tx, sample Sample, operation string, event
 }
 
 func (s *Store) scheduleQueued(tx *sqlite.Tx, sample Sample, events *[]TerminalEvent) error {
-	tags, err := tx.Query("SELECT DISTINCT r.tag,COALESCE(pp.priority,0) AS priority FROM requests r JOIN pools p ON p.tag=r.tag LEFT JOIN pool_policies pp ON pp.tag=r.tag WHERE r.state='queued' AND p.class IS NULL ORDER BY priority DESC,r.tag COLLATE BINARY")
-	if err != nil {
-		return err
-	}
-	for _, tagRow := range tags {
-		tag := rowString(tagRow, "tag")
-		for {
-			pool, err := tx.Query("SELECT class FROM pools WHERE tag=?", tag)
-			if err != nil || len(pool) != 1 {
-				return sqlite.ErrStorage
-			}
-			canGrant, err := poolCanGrant(tx, tag, nullableString(pool[0], "class"))
+	// A promotion changes both the pool's capacity and its FIFO head.
+	// Re-rank the heads after each grant, skipping pools that cannot grant.
+	for {
+		heads, err := tx.Query(`SELECT p.tag,r.request_id FROM pools p
+JOIN requests r ON r.request_id=(
+  SELECT q.request_id FROM requests q WHERE q.tag=p.tag AND q.state='queued'
+  ORDER BY q.queue_sequence LIMIT 1
+)
+LEFT JOIN pool_policies pp ON pp.tag=p.tag
+WHERE p.class IS NULL
+ORDER BY COALESCE(pp.priority,0) DESC,r.queue_sequence ASC,p.tag COLLATE BINARY ASC`)
+		if err != nil {
+			return err
+		}
+		promoted := false
+		for _, head := range heads {
+			tag := rowString(head, "tag")
+			canGrant, err := poolCanGrant(tx, tag, nil)
 			if err != nil {
 				return err
 			}
 			if !canGrant {
-				break
-			}
-			requests, err := tx.Query("SELECT request_id FROM requests WHERE tag=? AND state='queued' ORDER BY queue_sequence LIMIT 1", tag)
-			if err != nil {
-				return err
-			}
-			if len(requests) == 0 {
-				break
+				continue
 			}
 			resources, err := tx.Query("SELECT id FROM resources WHERE tag=? AND state='available' ORDER BY id COLLATE BINARY LIMIT 1", tag)
 			if err != nil {
 				return err
 			}
 			if len(resources) == 0 {
-				break
+				continue
 			}
-			requestID := rowString(requests[0], "request_id")
+			requestID := rowString(head, "request_id")
 			request, err := requestByID(tx, requestID)
 			if err != nil || request == nil || request.Class != nil {
 				return sqlite.ErrStorage
@@ -134,6 +133,11 @@ func (s *Store) scheduleQueued(tx *sqlite.Tx, sample Sample, events *[]TerminalE
 				return sqlite.ErrStorage
 			}
 			*events = append(*events, *event)
+			promoted = true
+			break
+		}
+		if !promoted {
+			break
 		}
 	}
 	classes, err := tx.Query("SELECT class,priority,max_active FROM lease_classes ORDER BY priority DESC,class COLLATE BINARY")

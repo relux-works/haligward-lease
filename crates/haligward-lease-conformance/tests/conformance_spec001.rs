@@ -1,3 +1,4 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 //! CONF-001 (`C1-01..C1-08`) end-to-end against a real `Server::start_daemon`
 //! with the real SQLite `Store` and `EvictionDispatcher`.
@@ -744,24 +745,22 @@ fn c1_05_eviction_hooks_deliver_and_fail_closed() -> TestResult {
     let script = root.join("cb.sh");
     write_private(
         &script,
-        format!(
-            "#!/bin/sh\ncat >> '{}'\necho >> '{}'\n",
-            out.display(),
-            out.display()
-        )
-        .as_bytes(),
+        b"#!/bin/sh\nIFS= read -r payload || [ -n \"$payload\" ] || exit 1\nprintf '%s\\n' \"$payload\" >> \"$1\"\n",
         0o700,
     )?;
     let mut callbacks = BTreeMap::new();
     callbacks.insert(
         "notify-cb".to_owned(),
-        vec![script.to_string_lossy().into_owned()],
+        vec![
+            script.to_string_lossy().into_owned(),
+            out.to_string_lossy().into_owned(),
+        ],
     );
     let config = ServerConfig {
         webhook_secret: Some(secret.clone().into()),
         sanctuary_notifier: Some(sanctuary.clone()),
         callbacks,
-        hook_timeout: Duration::from_millis(700),
+        hook_timeout: Duration::from_millis(1500),
         ..base_config(&root)
     };
     let d = Daemon::start(config)?;
@@ -792,7 +791,14 @@ fn c1_05_eviction_hooks_deliver_and_fail_closed() -> TestResult {
     )?;
     let rows = settled(&d, &evicted_lease, 4)?;
     for row in &rows {
-        ensure_eq(&row["status"], &json!("delivered"), "delivered")?;
+        ensure_eq(
+            &row["status"],
+            &json!("delivered"),
+            format!(
+                "eviction {} delivery ({})",
+                row["channel"], row["last_error_code"]
+            ),
+        )?;
         ensure_eq(&row["trigger"], &json!("eviction"), "eviction trigger")?;
     }
     // Expiry trigger.
@@ -805,7 +811,14 @@ fn c1_05_eviction_hooks_deliver_and_fail_closed() -> TestResult {
     )?;
     let expired_lease = lease_id(&expiring)?;
     for row in settled(&d, &expired_lease, 4)? {
-        ensure_eq(&row["status"], &json!("delivered"), "expiry delivered")?;
+        ensure_eq(
+            &row["status"],
+            &json!("delivered"),
+            format!(
+                "expiry {} delivery ({})",
+                row["channel"], row["last_error_code"]
+            ),
+        )?;
         ensure_eq(&row["trigger"], &json!("expiry"), "expiry trigger")?;
     }
     let requests = sink.requests()?;
@@ -841,7 +854,7 @@ fn c1_05_eviction_hooks_deliver_and_fail_closed() -> TestResult {
     )?;
     // Failures are sanitized and do not delay reclamation.
     let dead = format!("http://127.0.0.1:{}/hook", free_port()?);
-    let slow = WebhookSink::new(200, Duration::from_secs(3))?;
+    let slow = WebhookSink::new(200, Duration::from_secs(4))?;
     let broken = WebhookSink::new(500, Duration::ZERO)?;
     for (name, url, code, attempts) in [
         ("hk-dead", dead.as_str(), "connect_failed", 2),

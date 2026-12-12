@@ -41,11 +41,7 @@ pub fn parse_strict_i64(raw: &str) -> Option<i64> {
     if bytes.is_empty() {
         return None;
     }
-    let digits = if bytes[0] == b'-' {
-        &bytes[1..]
-    } else {
-        bytes
-    };
+    let digits = if bytes[0] == b'-' { &bytes[1..] } else { bytes };
     if digits.is_empty() {
         return None;
     }

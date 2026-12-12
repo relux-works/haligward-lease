@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace haligward_lease_core
 
 /-- [haligward_lease_core::types::RequestState]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 150:0-159:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 94:0-103:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.RequestState where
@@ -49,7 +49,7 @@ def lease_fsm.is_request_terminal (s : types.RequestState) : Result Bool := do
   | types.RequestState.Refused => ok true
 
 /-- [haligward_lease_core::types::LeaseState]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 163:0-168:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 107:0-112:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.LeaseState where
@@ -77,18 +77,40 @@ def lease_fsm.is_deadline_reached
   := do
   ok (monotonic_now >= deadline_monotonic_ns)
 
-/-- [haligward_lease_core::lease_fsm::can_promote_waiter]:
+/-- [haligward_lease_core::types::BootEpochMatch]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 235:0-238:1
+    Visibility: public -/
+@[discriminant isize]
+inductive types.BootEpochMatch where
+| SameBoot : types.BootEpochMatch
+| BootChanged : types.BootEpochMatch
+
+/-- [haligward_lease_core::lease_fsm::is_deadline_or_boot_reached]:
     Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 31:0-40:1
     Visibility: public -/
+def lease_fsm.is_deadline_or_boot_reached
+  (epoch : types.BootEpochMatch) (monotonic_now : Std.I64)
+  (deadline_monotonic_ns : Std.I64) :
+  Result Bool
+  := do
+  match epoch with
+  | types.BootEpochMatch.SameBoot =>
+    lease_fsm.is_deadline_reached monotonic_now deadline_monotonic_ns
+  | types.BootEpochMatch.BootChanged => ok true
+
+/-- [haligward_lease_core::lease_fsm::can_promote_waiter]:
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 43:0-55:1
+    Visibility: public -/
 def lease_fsm.can_promote_waiter
-  (req_state : types.RequestState) (monotonic_now : Std.I64)
-  (wait_deadline_monotonic_ns : Std.I64) :
+  (req_state : types.RequestState) (epoch : types.BootEpochMatch)
+  (monotonic_now : Std.I64) (wait_deadline_monotonic_ns : Std.I64) :
   Result Bool
   := do
   match req_state with
   | types.RequestState.Queued =>
     let b ←
-      lease_fsm.is_deadline_reached monotonic_now wait_deadline_monotonic_ns
+      lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+        wait_deadline_monotonic_ns
     ok (¬ b)
   | types.RequestState.Leased => ok false
   | types.RequestState.Released => ok false
@@ -99,10 +121,11 @@ def lease_fsm.can_promote_waiter
   | types.RequestState.Refused => ok false
 
 /-- [haligward_lease_core::lease_fsm::RenewInput]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 45:0-53:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 60:0-69:1
     Visibility: public -/
 structure lease_fsm.RenewInput where
   lease_state : types.LeaseState
+  boot_epoch : types.BootEpochMatch
   monotonic_now : Std.I64
   granted_monotonic_ns : Std.I64
   current_hard_end_monotonic_ns : Std.I64
@@ -111,14 +134,14 @@ structure lease_fsm.RenewInput where
   max_total_lease_ns : Std.I64
 
 /-- [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RenewInput}::clone]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 43:9-43:14
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 58:9-58:14
     Visibility: public -/
 def lease_fsm.RenewInput.Insts.CoreCloneClone.clone
   (self : lease_fsm.RenewInput) : Result lease_fsm.RenewInput := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RenewInput}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 43:9-43:14 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 58:9-58:14 -/
 @[reducible]
 def lease_fsm.RenewInput.Insts.CoreCloneClone : core.clone.Clone
   lease_fsm.RenewInput := {
@@ -126,7 +149,7 @@ def lease_fsm.RenewInput.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::marker::Copy for haligward_lease_core::lease_fsm::RenewInput}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 43:16-43:20 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 58:16-58:20 -/
 @[reducible]
 def lease_fsm.RenewInput.Insts.CoreMarkerCopy : core.marker.Copy
   lease_fsm.RenewInput := {
@@ -134,21 +157,21 @@ def lease_fsm.RenewInput.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::lease_fsm::RenewVerdict]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 58:0-61:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 74:0-77:1
     Visibility: public -/
 structure lease_fsm.RenewVerdict where
   new_hard_end_monotonic_ns : Std.I64
   new_duration_ns : Std.I64
 
 /-- [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RenewVerdict}::clone]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 56:9-56:14
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 72:9-72:14
     Visibility: public -/
 def lease_fsm.RenewVerdict.Insts.CoreCloneClone.clone
   (self : lease_fsm.RenewVerdict) : Result lease_fsm.RenewVerdict := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RenewVerdict}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 56:9-56:14 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 72:9-72:14 -/
 @[reducible]
 def lease_fsm.RenewVerdict.Insts.CoreCloneClone : core.clone.Clone
   lease_fsm.RenewVerdict := {
@@ -156,7 +179,7 @@ def lease_fsm.RenewVerdict.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::marker::Copy for haligward_lease_core::lease_fsm::RenewVerdict}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 56:16-56:20 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 72:16-72:20 -/
 @[reducible]
 def lease_fsm.RenewVerdict.Insts.CoreMarkerCopy : core.marker.Copy
   lease_fsm.RenewVerdict := {
@@ -218,7 +241,7 @@ inductive types.CoreError where
 | ClientInterrupted : types.CoreError
 
 /-- [haligward_lease_core::lease_fsm::check_renew_duration_positive]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 63:0-69:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 79:0-85:1
     Visibility: public -/
 def lease_fsm.check_renew_duration_positive
   (duration_ns : Std.I64) :
@@ -229,7 +252,7 @@ def lease_fsm.check_renew_duration_positive
   else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::lease_fsm::check_renew_clocks_non_negative]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 71:0-80:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 87:0-96:1
     Visibility: public -/
 def lease_fsm.check_renew_clocks_non_negative
   (monotonic_now : Std.I64) (granted_monotonic_ns : Std.I64) :
@@ -243,7 +266,7 @@ def lease_fsm.check_renew_clocks_non_negative
     else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::lease_fsm::check_lease_active_for_renew]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 82:0-89:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 98:0-105:1
     Visibility: public -/
 def lease_fsm.check_lease_active_for_renew
   (state : types.LeaseState) :
@@ -259,14 +282,16 @@ def lease_fsm.check_lease_active_for_renew
     ok (core.result.Result.Err types.CoreError.LeaseEvicted)
 
 /-- [haligward_lease_core::lease_fsm::check_lease_not_overdue]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 91:0-100:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 107:0-117:1
     Visibility: public -/
 def lease_fsm.check_lease_not_overdue
-  (monotonic_now : Std.I64) (current_hard_end_monotonic_ns : Std.I64) :
+  (epoch : types.BootEpochMatch) (monotonic_now : Std.I64)
+  (current_hard_end_monotonic_ns : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
   let b ←
-    lease_fsm.is_deadline_reached monotonic_now current_hard_end_monotonic_ns
+    lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+      current_hard_end_monotonic_ns
   if b
   then ok (core.result.Result.Err types.CoreError.LeaseExpired)
   else ok (core.result.Result.Ok ())
@@ -278,7 +303,7 @@ def lease_fsm.check_lease_not_overdue
 def types.MAX_INT64 : Std.I64 := 9223372036854775807#i64
 
 /-- [haligward_lease_core::lease_fsm::check_renew_single_cap]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 102:0-114:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 119:0-134:1
     Visibility: public -/
 def lease_fsm.check_renew_single_cap
   (duration_ns : Std.I64) (max_lease_ns : Std.I64) (monotonic_now : Std.I64) :
@@ -287,13 +312,16 @@ def lease_fsm.check_renew_single_cap
   if duration_ns > max_lease_ns
   then ok (core.result.Result.Err types.CoreError.DurationExceedsMax)
   else
-    let i ← types.MAX_INT64 - monotonic_now
-    if duration_ns > i
-    then ok (core.result.Result.Err types.CoreError.DurationExceedsMax)
-    else ok (core.result.Result.Ok ())
+    if monotonic_now < 0#i64
+    then ok (core.result.Result.Err types.CoreError.ClockUnavailable)
+    else
+      let i ← types.MAX_INT64 - monotonic_now
+      if duration_ns > i
+      then ok (core.result.Result.Err types.CoreError.DurationExceedsMax)
+      else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::lease_fsm::evaluate_renew]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 119:0-142:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 139:0-166:1
     Visibility: public -/
 def lease_fsm.evaluate_renew
   (inp : lease_fsm.RenewInput) :
@@ -314,7 +342,7 @@ def lease_fsm.evaluate_renew
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue _ =>
         let r3 ←
-          lease_fsm.check_lease_not_overdue inp.monotonic_now
+          lease_fsm.check_lease_not_overdue inp.boot_epoch inp.monotonic_now
             inp.current_hard_end_monotonic_ns
         let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
@@ -363,17 +391,19 @@ def lease_fsm.evaluate_renew
       lease_fsm.RenewVerdict (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::lease_fsm::evaluate_cancel_with_outcome]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 146:0-168:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 170:0-193:1
     Visibility: public -/
 def lease_fsm.evaluate_cancel_with_outcome
-  (req_state : types.RequestState) (monotonic_now : Std.I64)
-  (wait_deadline_monotonic_ns : Std.I64) (stored_refusal : types.CoreError) :
+  (req_state : types.RequestState) (epoch : types.BootEpochMatch)
+  (monotonic_now : Std.I64) (wait_deadline_monotonic_ns : Std.I64)
+  (stored_refusal : types.CoreError) :
   Result (core.result.Result types.RequestState types.CoreError)
   := do
   match req_state with
   | types.RequestState.Queued =>
     let b ←
-      lease_fsm.is_deadline_reached monotonic_now wait_deadline_monotonic_ns
+      lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+        wait_deadline_monotonic_ns
     if b
     then ok (core.result.Result.Err types.CoreError.RequestTimedOut)
     else ok (core.result.Result.Ok types.RequestState.Cancelled)
@@ -391,28 +421,19 @@ def lease_fsm.evaluate_cancel_with_outcome
     ok (core.result.Result.Err types.CoreError.RequestTimedOut)
   | types.RequestState.Refused => ok (core.result.Result.Err stored_refusal)
 
-/-- [haligward_lease_core::lease_fsm::evaluate_cancel]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 171:0-182:1
-    Visibility: public -/
-def lease_fsm.evaluate_cancel
-  (req_state : types.RequestState) (monotonic_now : Std.I64)
-  (wait_deadline_monotonic_ns : Std.I64) :
-  Result (core.result.Result types.RequestState types.CoreError)
-  := do
-  lease_fsm.evaluate_cancel_with_outcome req_state monotonic_now
-    wait_deadline_monotonic_ns types.CoreError.InvalidTransition
-
 /-- [haligward_lease_core::lease_fsm::evaluate_release]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 186:0-201:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 197:0-213:1
     Visibility: public -/
 def lease_fsm.evaluate_release
-  (lease_state : types.LeaseState) (monotonic_now : Std.I64)
-  (hard_end_monotonic_ns : Std.I64) :
+  (lease_state : types.LeaseState) (epoch : types.BootEpochMatch)
+  (monotonic_now : Std.I64) (hard_end_monotonic_ns : Std.I64) :
   Result types.LeaseState
   := do
   match lease_state with
   | types.LeaseState.Active =>
-    let b ← lease_fsm.is_deadline_reached monotonic_now hard_end_monotonic_ns
+    let b ←
+      lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+        hard_end_monotonic_ns
     if b
     then ok types.LeaseState.Expired
     else ok types.LeaseState.Released
@@ -421,16 +442,18 @@ def lease_fsm.evaluate_release
   | types.LeaseState.Evicted => ok types.LeaseState.Evicted
 
 /-- [haligward_lease_core::lease_fsm::evaluate_evict]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 205:0-220:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 217:0-233:1
     Visibility: public -/
 def lease_fsm.evaluate_evict
-  (lease_state : types.LeaseState) (monotonic_now : Std.I64)
-  (hard_end_monotonic_ns : Std.I64) :
+  (lease_state : types.LeaseState) (epoch : types.BootEpochMatch)
+  (monotonic_now : Std.I64) (hard_end_monotonic_ns : Std.I64) :
   Result types.LeaseState
   := do
   match lease_state with
   | types.LeaseState.Active =>
-    let b ← lease_fsm.is_deadline_reached monotonic_now hard_end_monotonic_ns
+    let b ←
+      lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+        hard_end_monotonic_ns
     if b
     then ok types.LeaseState.Expired
     else ok types.LeaseState.Evicted
@@ -439,7 +462,7 @@ def lease_fsm.evaluate_evict
   | types.LeaseState.Evicted => ok types.LeaseState.Evicted
 
 /-- [haligward_lease_core::lease_fsm::LeaseStepOp]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 225:0-229:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 238:0-242:1
     Visibility: public -/
 @[discriminant isize]
 inductive lease_fsm.LeaseStepOp where
@@ -448,14 +471,14 @@ inductive lease_fsm.LeaseStepOp where
 | Evict : lease_fsm.LeaseStepOp
 
 /-- [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::LeaseStepOp}::clone]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 223:9-223:14
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 236:9-236:14
     Visibility: public -/
 def lease_fsm.LeaseStepOp.Insts.CoreCloneClone.clone
   (self : lease_fsm.LeaseStepOp) : Result lease_fsm.LeaseStepOp := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::LeaseStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 223:9-223:14 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 236:9-236:14 -/
 @[reducible]
 def lease_fsm.LeaseStepOp.Insts.CoreCloneClone : core.clone.Clone
   lease_fsm.LeaseStepOp := {
@@ -463,7 +486,7 @@ def lease_fsm.LeaseStepOp.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::marker::Copy for haligward_lease_core::lease_fsm::LeaseStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 223:16-223:20 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 236:16-236:20 -/
 @[reducible]
 def lease_fsm.LeaseStepOp.Insts.CoreMarkerCopy : core.marker.Copy
   lease_fsm.LeaseStepOp := {
@@ -471,11 +494,12 @@ def lease_fsm.LeaseStepOp.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::lease_fsm::step_lease]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 232:0-252:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 245:0-270:1
     Visibility: public -/
 def lease_fsm.step_lease
   (lease_state : types.LeaseState) (op : lease_fsm.LeaseStepOp)
-  (monotonic_now : Std.I64) (hard_end_monotonic_ns : Std.I64) :
+  (epoch : types.BootEpochMatch) (monotonic_now : Std.I64)
+  (hard_end_monotonic_ns : Std.I64) :
   Result types.LeaseState
   := do
   match op with
@@ -483,7 +507,8 @@ def lease_fsm.step_lease
     match lease_state with
     | types.LeaseState.Active =>
       let b ←
-        lease_fsm.is_deadline_reached monotonic_now hard_end_monotonic_ns
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          hard_end_monotonic_ns
       if b
       then ok types.LeaseState.Expired
       else ok types.LeaseState.Active
@@ -491,12 +516,14 @@ def lease_fsm.step_lease
     | types.LeaseState.Expired => ok types.LeaseState.Expired
     | types.LeaseState.Evicted => ok types.LeaseState.Evicted
   | lease_fsm.LeaseStepOp.Release =>
-    lease_fsm.evaluate_release lease_state monotonic_now hard_end_monotonic_ns
+    lease_fsm.evaluate_release lease_state epoch monotonic_now
+      hard_end_monotonic_ns
   | lease_fsm.LeaseStepOp.Evict =>
-    lease_fsm.evaluate_evict lease_state monotonic_now hard_end_monotonic_ns
+    lease_fsm.evaluate_evict lease_state epoch monotonic_now
+      hard_end_monotonic_ns
 
 /-- [haligward_lease_core::lease_fsm::RequestStepOp]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 257:0-264:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 275:0-282:1
     Visibility: public -/
 @[discriminant isize]
 inductive lease_fsm.RequestStepOp where
@@ -508,14 +535,14 @@ inductive lease_fsm.RequestStepOp where
 | Evict : lease_fsm.RequestStepOp
 
 /-- [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RequestStepOp}::clone]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 255:9-255:14
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 273:9-273:14
     Visibility: public -/
 def lease_fsm.RequestStepOp.Insts.CoreCloneClone.clone
   (self : lease_fsm.RequestStepOp) : Result lease_fsm.RequestStepOp := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::clone::Clone for haligward_lease_core::lease_fsm::RequestStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 255:9-255:14 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 273:9-273:14 -/
 @[reducible]
 def lease_fsm.RequestStepOp.Insts.CoreCloneClone : core.clone.Clone
   lease_fsm.RequestStepOp := {
@@ -523,7 +550,7 @@ def lease_fsm.RequestStepOp.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::lease_fsm::{impl core::marker::Copy for haligward_lease_core::lease_fsm::RequestStepOp}]
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 255:16-255:20 -/
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 273:16-273:20 -/
 @[reducible]
 def lease_fsm.RequestStepOp.Insts.CoreMarkerCopy : core.marker.Copy
   lease_fsm.RequestStepOp := {
@@ -531,11 +558,12 @@ def lease_fsm.RequestStepOp.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::lease_fsm::step_request]:
-    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 267:0-322:1
+    Source: 'crates/haligward-lease-core/src/lease_fsm.rs', lines 285:0-347:1
     Visibility: public -/
 def lease_fsm.step_request
   (req_state : types.RequestState) (op : lease_fsm.RequestStepOp)
-  (monotonic_now : Std.I64) (deadline_monotonic_ns : Std.I64) :
+  (epoch : types.BootEpochMatch) (monotonic_now : Std.I64)
+  (deadline_monotonic_ns : Std.I64) :
   Result types.RequestState
   := do
   match req_state with
@@ -543,19 +571,22 @@ def lease_fsm.step_request
     match op with
     | lease_fsm.RequestStepOp.Promote =>
       let b ←
-        lease_fsm.is_deadline_reached monotonic_now deadline_monotonic_ns
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          deadline_monotonic_ns
       if b
       then ok types.RequestState.TimedOut
       else ok types.RequestState.Leased
     | lease_fsm.RequestStepOp.TimeoutCheck =>
       let b ←
-        lease_fsm.is_deadline_reached monotonic_now deadline_monotonic_ns
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          deadline_monotonic_ns
       if b
       then ok types.RequestState.TimedOut
       else ok types.RequestState.Queued
     | lease_fsm.RequestStepOp.Cancel =>
       let b ←
-        lease_fsm.is_deadline_reached monotonic_now deadline_monotonic_ns
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          deadline_monotonic_ns
       if b
       then ok types.RequestState.TimedOut
       else ok types.RequestState.Cancelled
@@ -569,14 +600,22 @@ def lease_fsm.step_request
     | lease_fsm.RequestStepOp.Cancel => ok types.RequestState.Leased
     | lease_fsm.RequestStepOp.Release =>
       let b ←
-        lease_fsm.is_deadline_reached monotonic_now deadline_monotonic_ns
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          deadline_monotonic_ns
       if b
       then ok types.RequestState.Expired
       else ok types.RequestState.Released
-    | lease_fsm.RequestStepOp.Expire => ok types.RequestState.Expired
+    | lease_fsm.RequestStepOp.Expire =>
+      let b ←
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          deadline_monotonic_ns
+      if b
+      then ok types.RequestState.Expired
+      else ok types.RequestState.Leased
     | lease_fsm.RequestStepOp.Evict =>
       let b ←
-        lease_fsm.is_deadline_reached monotonic_now deadline_monotonic_ns
+        lease_fsm.is_deadline_or_boot_reached epoch monotonic_now
+          deadline_monotonic_ns
       if b
       then ok types.RequestState.Expired
       else ok types.RequestState.Evicted
@@ -588,7 +627,7 @@ def lease_fsm.step_request
   | types.RequestState.Refused => ok types.RequestState.Refused
 
 /-- [haligward_lease_core::policy::PoolPolicyBounds]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 6:0-13:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 9:0-16:1
     Visibility: public -/
 structure policy.PoolPolicyBounds where
   max_lease_ns : Std.I64
@@ -599,14 +638,14 @@ structure policy.PoolPolicyBounds where
   max_active : Std.I64
 
 /-- [haligward_lease_core::policy::{impl core::clone::Clone for haligward_lease_core::policy::PoolPolicyBounds}::clone]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 4:9-4:14
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 7:9-7:14
     Visibility: public -/
 def policy.PoolPolicyBounds.Insts.CoreCloneClone.clone
   (self : policy.PoolPolicyBounds) : Result policy.PoolPolicyBounds := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::policy::{impl core::clone::Clone for haligward_lease_core::policy::PoolPolicyBounds}]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 4:9-4:14 -/
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 7:9-7:14 -/
 @[reducible]
 def policy.PoolPolicyBounds.Insts.CoreCloneClone : core.clone.Clone
   policy.PoolPolicyBounds := {
@@ -614,23 +653,45 @@ def policy.PoolPolicyBounds.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::policy::{impl core::marker::Copy for haligward_lease_core::policy::PoolPolicyBounds}]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 4:16-4:20 -/
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 7:16-7:20 -/
 @[reducible]
 def policy.PoolPolicyBounds.Insts.CoreMarkerCopy : core.marker.Copy
   policy.PoolPolicyBounds := {
   cloneInst := policy.PoolPolicyBounds.Insts.CoreCloneClone
 }
 
+/-- [haligward_lease_core::types::PositiveI64]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 174:0-174:28
+    Visibility: public -/
+@[reducible]
+def types.PositiveI64 := Std.I64
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::PositiveI64}::parse]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 177:4-183:5
+    Visibility: public -/
+def types.PositiveI64.parse
+  (v : Std.I64) :
+  Result (core.result.Result types.PositiveI64 types.CoreError)
+  := do
+  if v < 1#i64
+  then ok (core.result.Result.Err types.CoreError.InvalidRequest)
+  else ok (core.result.Result.Ok v)
+
 /-- [haligward_lease_core::policy::check_policy_max_lease]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 15:0-21:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 18:0-21:1
     Visibility: public -/
 def policy.check_policy_max_lease
   (max_lease_ns : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  if max_lease_ns <= 0#i64
-  then ok (core.result.Result.Err types.CoreError.InvalidRequest)
-  else ok (core.result.Result.Ok ())
+  let r ← types.PositiveI64.parse max_lease_ns
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::policy::check_policy_max_total]:
     Source: 'crates/haligward-lease-core/src/policy.rs', lines 23:0-29:1
@@ -644,41 +705,97 @@ def policy.check_policy_max_total
   else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::policy::check_policy_max_wait]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 31:0-37:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 31:0-34:1
     Visibility: public -/
 def policy.check_policy_max_wait
   (max_wait_ns : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  if max_wait_ns <= 0#i64
+  let r ← types.PositiveI64.parse max_wait_ns
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
+
+/-- [haligward_lease_core::types::NonNegativeI64]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 156:0-156:31
+    Visibility: public -/
+@[reducible]
+def types.NonNegativeI64 := Std.I64
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::NonNegativeI64}::parse]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 159:4-165:5
+    Visibility: public -/
+def types.NonNegativeI64.parse
+  (v : Std.I64) :
+  Result (core.result.Result types.NonNegativeI64 types.CoreError)
+  := do
+  if v < 0#i64
   then ok (core.result.Result.Err types.CoreError.InvalidRequest)
-  else ok (core.result.Result.Ok ())
+  else ok (core.result.Result.Ok v)
 
 /-- [haligward_lease_core::policy::check_policy_priority]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 39:0-45:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 36:0-39:1
     Visibility: public -/
 def policy.check_policy_priority
   (priority : Std.I64) : Result (core.result.Result Unit types.CoreError) := do
-  if priority < 0#i64
-  then ok (core.result.Result.Err types.CoreError.InvalidRequest)
-  else ok (core.result.Result.Ok ())
+  let r ← types.NonNegativeI64.parse priority
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
+
+/-- [haligward_lease_core::types::MaxActiveCap]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 249:0-252:1
+    Visibility: public -/
+@[discriminant isize]
+inductive types.MaxActiveCap where
+| Unlimited : types.MaxActiveCap
+| Bounded : types.PositiveI64 → types.MaxActiveCap
+
+/-- [haligward_lease_core::types::parse_max_active_cap]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 288:0-294:1
+    Visibility: public -/
+def types.parse_max_active_cap
+  (has_max : Bool) (max_active : Std.I64) :
+  Result (core.result.Result types.MaxActiveCap types.CoreError)
+  := do
+  if has_max
+  then
+    let r ← types.PositiveI64.parse max_active
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      ok (core.result.Result.Ok (types.MaxActiveCap.Bounded val))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        types.MaxActiveCap (core.convert.FromSame types.CoreError) residual
+  else ok (core.result.Result.Ok types.MaxActiveCap.Unlimited)
 
 /-- [haligward_lease_core::policy::check_policy_max_active]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 47:0-53:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 41:0-44:1
     Visibility: public -/
 def policy.check_policy_max_active
   (has_max_active : Bool) (max_active : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  if has_max_active
-  then
-    if max_active < 1#i64
-    then ok (core.result.Result.Err types.CoreError.InvalidRequest)
-    else ok (core.result.Result.Ok ())
-  else ok (core.result.Result.Ok ())
+  let r ← types.parse_max_active_cap has_max_active max_active
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::policy::validate_pool_policy]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 56:0-63:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 47:0-54:1
     Visibility: public -/
 def policy.validate_pool_policy
   (p : policy.PoolPolicyBounds) :
@@ -724,7 +841,7 @@ def policy.validate_pool_policy
       Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::types::WaitMode]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 172:0-175:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 116:0-119:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.WaitMode where
@@ -732,7 +849,7 @@ inductive types.WaitMode where
 | NoWait : types.WaitMode
 
 /-- [haligward_lease_core::types::PoolMode]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 125:0-128:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 69:0-72:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.PoolMode where
@@ -740,7 +857,7 @@ inductive types.PoolMode where
 | Command : types.PoolMode
 
 /-- [haligward_lease_core::policy::AcquirePolicyInput]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 68:0-81:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 59:0-78:1
     Visibility: public -/
 structure policy.AcquirePolicyInput where
   tag_exists : Bool
@@ -751,20 +868,26 @@ structure policy.AcquirePolicyInput where
   effective_max_lease_ns : Std.I64
   effective_max_wait_ns : Std.I64
   all_resources_disabled : Bool
-  can_grant_now : Bool
+  has_available_resource : Bool
+  pool_active_count : Std.I64
+  pool_max_active : types.MaxActiveCap
+  class_active_count : Std.I64
+  class_max_active : types.MaxActiveCap
+  same_class_waiting : Bool
+  higher_class_waiting : Bool
   tag_next_queue_seq : Std.I64
   has_class : Bool
   class_next_queue_seq : Std.I64
 
 /-- [haligward_lease_core::policy::{impl core::clone::Clone for haligward_lease_core::policy::AcquirePolicyInput}::clone]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 66:9-66:14
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 57:9-57:14
     Visibility: public -/
 def policy.AcquirePolicyInput.Insts.CoreCloneClone.clone
   (self : policy.AcquirePolicyInput) : Result policy.AcquirePolicyInput := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::policy::{impl core::clone::Clone for haligward_lease_core::policy::AcquirePolicyInput}]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 66:9-66:14 -/
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 57:9-57:14 -/
 @[reducible]
 def policy.AcquirePolicyInput.Insts.CoreCloneClone : core.clone.Clone
   policy.AcquirePolicyInput := {
@@ -772,7 +895,7 @@ def policy.AcquirePolicyInput.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::policy::{impl core::marker::Copy for haligward_lease_core::policy::AcquirePolicyInput}]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 66:16-66:20 -/
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 57:16-57:20 -/
 @[reducible]
 def policy.AcquirePolicyInput.Insts.CoreMarkerCopy : core.marker.Copy
   policy.AcquirePolicyInput := {
@@ -780,7 +903,7 @@ def policy.AcquirePolicyInput.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::policy::AcquireVerdict]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 85:0-88:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 82:0-85:1
     Visibility: public -/
 @[discriminant isize]
 inductive policy.AcquireVerdict where
@@ -788,14 +911,14 @@ inductive policy.AcquireVerdict where
 | Enqueue : policy.AcquireVerdict
 
 /-- [haligward_lease_core::policy::{impl core::clone::Clone for haligward_lease_core::policy::AcquireVerdict}::clone]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 83:9-83:14
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 80:9-80:14
     Visibility: public -/
 def policy.AcquireVerdict.Insts.CoreCloneClone.clone
   (self : policy.AcquireVerdict) : Result policy.AcquireVerdict := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::policy::{impl core::clone::Clone for haligward_lease_core::policy::AcquireVerdict}]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 83:9-83:14 -/
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 80:9-80:14 -/
 @[reducible]
 def policy.AcquireVerdict.Insts.CoreCloneClone : core.clone.Clone
   policy.AcquireVerdict := {
@@ -803,7 +926,7 @@ def policy.AcquireVerdict.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::policy::{impl core::marker::Copy for haligward_lease_core::policy::AcquireVerdict}]
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 83:16-83:20 -/
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 80:16-80:20 -/
 @[reducible]
 def policy.AcquireVerdict.Insts.CoreMarkerCopy : core.marker.Copy
   policy.AcquireVerdict := {
@@ -811,7 +934,7 @@ def policy.AcquireVerdict.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::policy::check_acquire_duration]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 90:0-98:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 87:0-95:1
     Visibility: public -/
 def policy.check_acquire_duration
   (duration_ns : Std.I64) (max_lease_ns : Std.I64) :
@@ -824,56 +947,164 @@ def policy.check_acquire_duration
     then ok (core.result.Result.Err types.CoreError.DurationExceedsMax)
     else ok (core.result.Result.Ok ())
 
+/-- [haligward_lease_core::types::WaitSpec]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 242:0-245:1
+    Visibility: public -/
+@[discriminant isize]
+inductive types.WaitSpec where
+| NoWait : types.WaitSpec
+| Wait : types.PositiveI64 → types.WaitSpec
+
+/-- [haligward_lease_core::types::parse_wait_spec]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 263:0-286:1
+    Visibility: public -/
+def types.parse_wait_spec
+  (mode : types.WaitMode) (has_timeout : Bool) (timeout_ns : Std.I64) :
+  Result (core.result.Result types.WaitSpec types.CoreError)
+  := do
+  match mode with
+  | types.WaitMode.Wait =>
+    if has_timeout
+    then
+      let r ← types.PositiveI64.parse timeout_ns
+      match r with
+      | core.result.Result.Ok timeout =>
+        ok (core.result.Result.Ok (types.WaitSpec.Wait timeout))
+      | core.result.Result.Err _ =>
+        ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+    else ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+  | types.WaitMode.NoWait =>
+    if has_timeout
+    then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+    else
+      if timeout_ns != 0#i64
+      then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+      else ok (core.result.Result.Ok types.WaitSpec.NoWait)
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::PositiveI64}::value]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 185:4-187:5
+    Visibility: public -/
+def types.PositiveI64.value (self : types.PositiveI64) : Result Std.I64 := do
+  ok self
+
 /-- [haligward_lease_core::policy::check_acquire_wait_strict]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 100:0-124:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 97:0-113:1
     Visibility: public -/
 def policy.check_acquire_wait_strict
   (wait_mode : types.WaitMode) (has_wait_timeout : Bool)
   (wait_timeout_ns : Std.I64) (max_wait_ns : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  match wait_mode with
-  | types.WaitMode.Wait =>
-    if has_wait_timeout
-    then
-      if wait_timeout_ns <= 0#i64
-      then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
-      else
-        if wait_timeout_ns > max_wait_ns
-        then ok (core.result.Result.Err types.CoreError.WaitExceedsMax)
-        else ok (core.result.Result.Ok ())
-    else ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
-  | types.WaitMode.NoWait =>
-    if has_wait_timeout
-    then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
-    else
-      if wait_timeout_ns != 0#i64
-      then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
+  let r ← types.parse_wait_spec wait_mode has_wait_timeout wait_timeout_ns
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | types.WaitSpec.NoWait => ok (core.result.Result.Ok ())
+    | types.WaitSpec.Wait timeout =>
+      let i ← types.PositiveI64.value timeout
+      if i > max_wait_ns
+      then ok (core.result.Result.Err types.CoreError.WaitExceedsMax)
       else ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::policy::check_acquire_wait]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 126:0-149:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 116:0-123:1
     Visibility: public -/
 def policy.check_acquire_wait
   (wait_mode : types.WaitMode) (wait_timeout_ns : Std.I64)
   (max_wait_ns : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  match wait_mode with
-  | types.WaitMode.Wait =>
-    if wait_timeout_ns <= 0#i64
-    then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
-    else
-      if wait_timeout_ns > max_wait_ns
-      then ok (core.result.Result.Err types.CoreError.WaitExceedsMax)
-      else ok (core.result.Result.Ok ())
-  | types.WaitMode.NoWait =>
-    if wait_timeout_ns != 0#i64
-    then ok (core.result.Result.Err types.CoreError.InvalidWaitTimeout)
-    else ok (core.result.Result.Ok ())
+  let has_timeout ←
+    match wait_mode with
+    | types.WaitMode.Wait => ok true
+    | types.WaitMode.NoWait => ok false
+  policy.check_acquire_wait_strict wait_mode has_timeout wait_timeout_ns
+    max_wait_ns
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::NonNegativeI64}::value]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 167:4-169:5
+    Visibility: public -/
+def types.NonNegativeI64.value
+  (self : types.NonNegativeI64) : Result Std.I64 := do
+  ok self
+
+/-- [haligward_lease_core::policy::has_capacity]:
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 125:0-134:1 -/
+def policy.has_capacity
+  (active_count : Std.I64) (cap : types.MaxActiveCap) : Result Bool := do
+  let r ← types.NonNegativeI64.parse active_count
+  match r with
+  | core.result.Result.Ok value =>
+    let count ← types.NonNegativeI64.value value
+    match cap with
+    | types.MaxActiveCap.Unlimited => ok true
+    | types.MaxActiveCap.Bounded limit =>
+      let i ← types.PositiveI64.value limit
+      ok (count < i)
+  | core.result.Result.Err _ => ok false
+
+/-- [haligward_lease_core::policy::can_grant_direct_acquire]:
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 137:0-152:1
+    Visibility: public -/
+def policy.can_grant_direct_acquire
+  (has_available_resource : Bool) (pool_active_count : Std.I64)
+  (pool_max_active : types.MaxActiveCap) (has_class : Bool)
+  (class_active_count : Std.I64) (class_max_active : types.MaxActiveCap)
+  (same_class_waiting : Bool) (higher_class_waiting : Bool) :
+  Result Bool
+  := do
+  if has_available_resource
+  then
+    let b ← policy.has_capacity pool_active_count pool_max_active
+    if b
+    then
+      if has_class
+      then
+        let b1 ← policy.has_capacity class_active_count class_max_active
+        if b1
+        then
+          if same_class_waiting
+          then ok false
+          else ok (¬ higher_class_waiting)
+        else ok false
+      else
+        if same_class_waiting
+        then ok false
+        else ok (¬ higher_class_waiting)
+    else ok false
+  else ok false
+
+/-- [haligward_lease_core::policy::can_promote_class_head]:
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 154:0-168:1
+    Visibility: public -/
+def policy.can_promote_class_head
+  (is_class_head : Bool) (has_available_resource : Bool)
+  (pool_active_count : Std.I64) (pool_max_active : types.MaxActiveCap)
+  (class_active_count : Std.I64) (class_max_active : types.MaxActiveCap)
+  (higher_class_waiting : Bool) :
+  Result Bool
+  := do
+  if is_class_head
+  then
+    if has_available_resource
+    then
+      let b ← policy.has_capacity pool_active_count pool_max_active
+      if b
+      then
+        let b1 ← policy.has_capacity class_active_count class_max_active
+        if b1
+        then ok (¬ higher_class_waiting)
+        else ok false
+      else ok false
+    else ok false
+  else ok false
 
 /-- [haligward_lease_core::policy::check_tag_exists]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 151:0-157:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 170:0-176:1
     Visibility: public -/
 def policy.check_tag_exists
   (tag_exists : Bool) : Result (core.result.Result Unit types.CoreError) := do
@@ -882,7 +1113,7 @@ def policy.check_tag_exists
   else ok (core.result.Result.Err types.CoreError.UnknownTag)
 
 /-- [haligward_lease_core::policy::check_pool_mode_admissible]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 159:0-164:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 178:0-183:1
     Visibility: public -/
 def policy.check_pool_mode_admissible
   (mode : types.PoolMode) :
@@ -894,7 +1125,7 @@ def policy.check_pool_mode_admissible
     ok (core.result.Result.Err types.CoreError.AdapterRequired)
 
 /-- [haligward_lease_core::policy::check_pool_not_disabled]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 166:0-172:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 185:0-191:1
     Visibility: public -/
 def policy.check_pool_not_disabled
   (all_resources_disabled : Bool) :
@@ -905,7 +1136,7 @@ def policy.check_pool_not_disabled
   else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::policy::check_queue_capacity]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 174:0-186:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 193:0-205:1
     Visibility: public -/
 def policy.check_queue_capacity
   (tag_next_queue_seq : Std.I64) (has_class : Bool)
@@ -930,7 +1161,7 @@ def policy.check_queue_capacity
       else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::policy::evaluate_acquire_policy]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 191:0-211:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 210:0-243:1
     Visibility: public -/
 def policy.evaluate_acquire_policy
   (inp : policy.AcquirePolicyInput) :
@@ -959,7 +1190,12 @@ def policy.evaluate_acquire_policy
           let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue _ =>
-            if inp.can_grant_now
+            let b ←
+              policy.can_grant_direct_acquire inp.has_available_resource
+                inp.pool_active_count inp.pool_max_active inp.has_class
+                inp.class_active_count inp.class_max_active
+                inp.same_class_waiting inp.higher_class_waiting
+            if b
             then ok (core.result.Result.Ok policy.AcquireVerdict.GrantNow)
             else
               match inp.wait_mode with
@@ -997,7 +1233,7 @@ def policy.evaluate_acquire_policy
       policy.AcquireVerdict (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::policy::waiter_outranks]:
-    Source: 'crates/haligward-lease-core/src/policy.rs', lines 214:0-220:1
+    Source: 'crates/haligward-lease-core/src/policy.rs', lines 246:0-252:1
     Visibility: public -/
 def policy.waiter_outranks
   (priority_a : Std.I64) (seq_a : Std.I64) (priority_b : Std.I64)
@@ -1009,7 +1245,7 @@ def policy.waiter_outranks
   else ok (seq_a < seq_b)
 
 /-- [haligward_lease_core::types::LeaseAction]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 188:0-208:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 132:0-152:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.LeaseAction where
@@ -1034,7 +1270,7 @@ inductive types.LeaseAction where
 | RbacList : types.LeaseAction
 
 /-- [haligward_lease_core::types::EffectiveRole]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 179:0-184:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 123:0-128:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.EffectiveRole where
@@ -1128,7 +1364,7 @@ def rbac.check_requester_bound
   else ok (core.result.Result.Err types.CoreError.Forbidden)
 
 /-- [haligward_lease_core::rbac::check_missing_target_authority]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 59:0-92:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 59:0-97:1
     Visibility: public -/
 def rbac.check_missing_target_authority
   (global_role : types.EffectiveRole) (has_any_grant_for_action : Bool)
@@ -1141,9 +1377,7 @@ def rbac.check_missing_target_authority
   | types.EffectiveRole.Watcher =>
     match action with
     | types.LeaseAction.ResourceAdd =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.ResourceDisable =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.ResourceEnable =>
@@ -1151,9 +1385,7 @@ def rbac.check_missing_target_authority
     | types.LeaseAction.ResourceRecover =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.PoolConfigure =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.LeaseAcquire =>
       if has_any_grant_for_action
       then ok (core.result.Result.Ok ())
@@ -1183,23 +1415,15 @@ def rbac.check_missing_target_authority
       else ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.EvictionList => ok (core.result.Result.Ok ())
     | types.LeaseAction.RbacGrant =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.RbacRevoke =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.RbacList =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
   | types.EffectiveRole.Consumer =>
     match action with
     | types.LeaseAction.ResourceAdd =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.ResourceDisable =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.ResourceEnable =>
@@ -1207,9 +1431,7 @@ def rbac.check_missing_target_authority
     | types.LeaseAction.ResourceRecover =>
       ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.PoolConfigure =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.LeaseAcquire =>
       if has_any_grant_for_action
       then ok (core.result.Result.Ok ())
@@ -1235,30 +1457,18 @@ def rbac.check_missing_target_authority
       else ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.EvictionList => ok (core.result.Result.Ok ())
     | types.LeaseAction.RbacGrant =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.RbacRevoke =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.RbacList =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+      ok (core.result.Result.Err types.CoreError.Forbidden)
   | types.EffectiveRole.Admin =>
     match action with
-    | types.LeaseAction.ResourceAdd =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.ResourceAdd => ok (core.result.Result.Ok ())
     | types.LeaseAction.ResourceDisable => ok (core.result.Result.Ok ())
     | types.LeaseAction.ResourceEnable => ok (core.result.Result.Ok ())
     | types.LeaseAction.ResourceRecover => ok (core.result.Result.Ok ())
-    | types.LeaseAction.PoolConfigure =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.PoolConfigure => ok (core.result.Result.Ok ())
     | types.LeaseAction.LeaseAcquire =>
       if has_any_grant_for_action
       then ok (core.result.Result.Ok ())
@@ -1282,21 +1492,12 @@ def rbac.check_missing_target_authority
       then ok (core.result.Result.Ok ())
       else ok (core.result.Result.Err types.CoreError.Forbidden)
     | types.LeaseAction.EvictionList => ok (core.result.Result.Ok ())
-    | types.LeaseAction.RbacGrant =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.LeaseAction.RbacRevoke =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
-    | types.LeaseAction.RbacList =>
-      if has_any_grant_for_action
-      then ok (core.result.Result.Ok ())
-      else ok (core.result.Result.Err types.CoreError.Forbidden)
+    | types.LeaseAction.RbacGrant => ok (core.result.Result.Ok ())
+    | types.LeaseAction.RbacRevoke => ok (core.result.Result.Ok ())
+    | types.LeaseAction.RbacList => ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::rbac::check_found_target_authority]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 94:0-162:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 99:0-167:1
     Visibility: public -/
 def rbac.check_found_target_authority
   (global_role : types.EffectiveRole) (scoped_role : types.EffectiveRole)
@@ -1486,7 +1687,7 @@ def rbac.check_found_target_authority
     | types.EffectiveRole.Admin => ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::rbac::evaluate_rbac]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 165:0-179:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 170:0-184:1
     Visibility: public -/
 def rbac.evaluate_rbac
   (inp : rbac.RbacEvalInput) :
@@ -1514,8 +1715,22 @@ def rbac.evaluate_rbac
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       Unit (core.convert.FromSame types.CoreError) residual
 
+/-- [haligward_lease_core::rbac::evaluate_rbac_revoke]:
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 202:0-211:1
+    Visibility: public -/
+def rbac.evaluate_rbac_revoke
+  (is_global_admin_grant : Bool) (remaining_global_admins : Std.I64) :
+  Result (core.result.Result Unit types.CoreError)
+  := do
+  if is_global_admin_grant
+  then
+    if remaining_global_admins <= 1#i64
+    then ok (core.result.Result.Err types.CoreError.InvalidTransition)
+    else ok (core.result.Result.Ok ())
+  else ok (core.result.Result.Ok ())
+
 /-- [haligward_lease_core::rbac::evaluate_rbac_revoke_checked]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 184:0-197:1
+    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 189:0-199:1
     Visibility: public -/
 def rbac.evaluate_rbac_revoke_checked
   (grant_exists : Bool) (is_global_admin_grant : Bool)
@@ -1524,34 +1739,19 @@ def rbac.evaluate_rbac_revoke_checked
   := do
   if grant_exists
   then
-    if is_global_admin_grant
-    then
-      if remaining_global_admins <= 1#i64
-      then ok (core.result.Result.Err types.CoreError.InvalidTransition)
-      else ok (core.result.Result.Ok true)
-    else ok (core.result.Result.Ok true)
+    let r ←
+      rbac.evaluate_rbac_revoke is_global_admin_grant remaining_global_admins
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      ok (core.result.Result.Ok true)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Bool (core.convert.FromSame types.CoreError) residual
   else ok (core.result.Result.Ok false)
 
-/-- [haligward_lease_core::rbac::evaluate_rbac_revoke]:
-    Source: 'crates/haligward-lease-core/src/rbac.rs', lines 200:0-206:1
-    Visibility: public -/
-def rbac.evaluate_rbac_revoke
-  (is_global_admin_grant : Bool) (remaining_global_admins : Std.I64) :
-  Result (core.result.Result Unit types.CoreError)
-  := do
-  let r ←
-    rbac.evaluate_rbac_revoke_checked true is_global_admin_grant
-      remaining_global_admins
-  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-  match cf with
-  | core.ops.control_flow.ControlFlow.Continue _ =>
-    ok (core.result.Result.Ok ())
-  | core.ops.control_flow.ControlFlow.Break residual =>
-    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      Unit (core.convert.FromSame types.CoreError) residual
-
 /-- [haligward_lease_core::types::ResourceState]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 140:0-146:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 84:0-90:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.ResourceState where
@@ -1562,7 +1762,7 @@ inductive types.ResourceState where
 | Quarantined : types.ResourceState
 
 /-- [haligward_lease_core::resource::ResourceSnapshot]
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 6:0-10:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 9:0-13:1
     Visibility: public -/
 structure resource.ResourceSnapshot where
   mode : types.PoolMode
@@ -1570,14 +1770,14 @@ structure resource.ResourceSnapshot where
   fencing_token : Std.I64
 
 /-- [haligward_lease_core::resource::{impl core::clone::Clone for haligward_lease_core::resource::ResourceSnapshot}::clone]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 4:9-4:14
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 7:9-7:14
     Visibility: public -/
 def resource.ResourceSnapshot.Insts.CoreCloneClone.clone
   (self : resource.ResourceSnapshot) : Result resource.ResourceSnapshot := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::resource::{impl core::clone::Clone for haligward_lease_core::resource::ResourceSnapshot}]
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 4:9-4:14 -/
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 7:9-7:14 -/
 @[reducible]
 def resource.ResourceSnapshot.Insts.CoreCloneClone : core.clone.Clone
   resource.ResourceSnapshot := {
@@ -1585,7 +1785,7 @@ def resource.ResourceSnapshot.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::resource::{impl core::marker::Copy for haligward_lease_core::resource::ResourceSnapshot}]
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 4:16-4:20 -/
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 7:16-7:20 -/
 @[reducible]
 def resource.ResourceSnapshot.Insts.CoreMarkerCopy : core.marker.Copy
   resource.ResourceSnapshot := {
@@ -1593,7 +1793,7 @@ def resource.ResourceSnapshot.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::resource::check_resource_available]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 12:0-17:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 15:0-20:1
     Visibility: public -/
 def resource.check_resource_available
   (state : types.ResourceState) :
@@ -1610,22 +1810,50 @@ def resource.check_resource_available
   | types.ResourceState.Quarantined =>
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
 
+/-- [haligward_lease_core::types::FencingToken]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 192:0-192:29
+    Visibility: public -/
+@[reducible]
+def types.FencingToken := Std.I64
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::FencingToken}::value]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 203:4-205:5
+    Visibility: public -/
+def types.FencingToken.value (self : types.FencingToken) : Result Std.I64 := do
+  ok self
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::FencingToken}::parse]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 195:4-201:5
+    Visibility: public -/
+def types.FencingToken.parse
+  (v : Std.I64) :
+  Result (core.result.Result types.FencingToken types.CoreError)
+  := do
+  if v < 0#i64
+  then ok (core.result.Result.Err types.CoreError.InvalidTransition)
+  else ok (core.result.Result.Ok v)
+
 /-- [haligward_lease_core::resource::check_fencing_below_max]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 19:0-25:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 22:0-28:1
     Visibility: public -/
 def resource.check_fencing_below_max
   (fencing_token : Std.I64) :
   Result (core.result.Result Unit types.CoreError)
   := do
-  if fencing_token < 0#i64
-  then ok (core.result.Result.Err types.CoreError.InvalidTransition)
-  else
-    if fencing_token = types.MAX_INT64
+  let r ← types.FencingToken.parse fencing_token
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let i ← types.FencingToken.value val
+    if i = types.MAX_INT64
     then ok (core.result.Result.Err types.CoreError.InvalidTransition)
     else ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame types.CoreError) residual
 
 /-- [haligward_lease_core::resource::check_pool_mode_manual]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 27:0-32:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 30:0-35:1
     Visibility: public -/
 def resource.check_pool_mode_manual
   (mode : types.PoolMode) :
@@ -1637,7 +1865,7 @@ def resource.check_pool_mode_manual
     ok (core.result.Result.Err types.CoreError.AdapterRequired)
 
 /-- [haligward_lease_core::resource::grant_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 36:0-45:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 39:0-48:1
     Visibility: public -/
 def resource.grant_resource
   (res : resource.ResourceSnapshot) :
@@ -1671,8 +1899,32 @@ def resource.grant_resource
       resource.ResourceSnapshot (core.convert.FromSame types.CoreError)
       residual
 
+/-- [haligward_lease_core::types::LeaseFencingToken]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 210:0-210:34
+    Visibility: public -/
+@[reducible]
+def types.LeaseFencingToken := Std.I64
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::LeaseFencingToken}::value]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 221:4-223:5
+    Visibility: public -/
+def types.LeaseFencingToken.value
+  (self : types.LeaseFencingToken) : Result Std.I64 := do
+  ok self
+
+/-- [haligward_lease_core::types::{haligward_lease_core::types::LeaseFencingToken}::parse]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 213:4-219:5
+    Visibility: public -/
+def types.LeaseFencingToken.parse
+  (v : Std.I64) :
+  Result (core.result.Result types.LeaseFencingToken types.CoreError)
+  := do
+  if v < 1#i64
+  then ok (core.result.Result.Err types.CoreError.InvalidTransition)
+  else ok (core.result.Result.Ok v)
+
 /-- [haligward_lease_core::resource::end_resource_lease]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 49:0-72:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 52:0-73:1
     Visibility: public -/
 def resource.end_resource_lease
   (res : resource.ResourceSnapshot) :
@@ -1682,12 +1934,14 @@ def resource.end_resource_lease
   | types.ResourceState.Available =>
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
   | types.ResourceState.Leased =>
-    if res.fencing_token < 1#i64
-    then ok (core.result.Result.Err types.CoreError.InvalidTransition)
-    else
+    let r ← types.LeaseFencingToken.parse res.fencing_token
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
       match res.mode with
       | types.PoolMode.Manual =>
-        if res.fencing_token = types.MAX_INT64
+        let i ← types.LeaseFencingToken.value val
+        if i = types.MAX_INT64
         then
           ok (core.result.Result.Ok
             { res with state := types.ResourceState.Disabled })
@@ -1697,6 +1951,10 @@ def resource.end_resource_lease
       | types.PoolMode.Command =>
         ok (core.result.Result.Ok
           { res with state := types.ResourceState.CleanupPending })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        resource.ResourceSnapshot (core.convert.FromSame types.CoreError)
+        residual
   | types.ResourceState.Disabled =>
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
   | types.ResourceState.CleanupPending =>
@@ -1705,7 +1963,7 @@ def resource.end_resource_lease
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
 
 /-- [haligward_lease_core::resource::disable_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 76:0-87:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 77:0-88:1
     Visibility: public -/
 def resource.disable_resource
   (res : resource.ResourceSnapshot) :
@@ -1724,7 +1982,7 @@ def resource.disable_resource
     ok (core.result.Result.Err types.CoreError.InvalidTransition)
 
 /-- [haligward_lease_core::resource::enable_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 91:0-103:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 92:0-104:1
     Visibility: public -/
 def resource.enable_resource
   (res : resource.ResourceSnapshot) :
@@ -1750,15 +2008,24 @@ def resource.enable_resource
       resource.ResourceSnapshot (core.convert.FromSame types.CoreError)
       residual
 
+/-- [haligward_lease_core::types::StopConfirmation]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 228:0-231:1
+    Visibility: public -/
+@[discriminant isize]
+inductive types.StopConfirmation where
+| Confirmed : types.StopConfirmation
+| Unconfirmed : types.StopConfirmation
+
 /-- [haligward_lease_core::resource::recover_resource]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 107:0-135:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 108:0-134:1
     Visibility: public -/
 def resource.recover_resource
-  (res : resource.ResourceSnapshot) (confirm_stopped : Bool) :
+  (res : resource.ResourceSnapshot) (confirm_stopped : types.StopConfirmation)
+  :
   Result (core.result.Result resource.ResourceSnapshot types.CoreError)
   := do
-  if confirm_stopped
-  then
+  match confirm_stopped with
+  | types.StopConfirmation.Confirmed =>
     match res.mode with
     | types.PoolMode.Manual =>
       ok (core.result.Result.Err types.CoreError.InvalidTransition)
@@ -1773,20 +2040,27 @@ def resource.recover_resource
       | types.ResourceState.CleanupPending =>
         ok (core.result.Result.Err types.CoreError.InvalidTransition)
       | types.ResourceState.Quarantined =>
-        if res.fencing_token < 0#i64
-        then ok (core.result.Result.Err types.CoreError.InvalidTransition)
-        else
-          if res.fencing_token = types.MAX_INT64
+        let r ← types.FencingToken.parse res.fencing_token
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let i ← types.FencingToken.value val
+          if i = types.MAX_INT64
           then
             ok (core.result.Result.Ok
               { res with state := types.ResourceState.Disabled })
           else
             ok (core.result.Result.Ok
               { res with state := types.ResourceState.Available })
-  else ok (core.result.Result.Err types.CoreError.InvalidRequest)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            resource.ResourceSnapshot (core.convert.FromSame types.CoreError)
+            residual
+  | types.StopConfirmation.Unconfirmed =>
+    ok (core.result.Result.Err types.CoreError.InvalidRequest)
 
 /-- [haligward_lease_core::resource::disable_if_saturated]:
-    Source: 'crates/haligward-lease-core/src/resource.rs', lines 138:0-153:1
+    Source: 'crates/haligward-lease-core/src/resource.rs', lines 137:0-152:1
     Visibility: public -/
 def resource.disable_if_saturated
   (res : resource.ResourceSnapshot) : Result resource.ResourceSnapshot := do
@@ -1799,6 +2073,500 @@ def resource.disable_if_saturated
   | types.ResourceState.Disabled => ok res
   | types.ResourceState.CleanupPending => ok res
   | types.ResourceState.Quarantined => ok res
+
+/-- [haligward_lease_core::scope::alphanumeric]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 4:0-6:1 -/
+def scope.alphanumeric (b : Std.U8) : Result Bool := do
+  if b >= 97#u8
+  then
+    if b <= 122#u8
+    then ok true
+    else if b >= 48#u8
+         then ok (b <= 57#u8)
+         else ok false
+  else if b >= 48#u8
+       then ok (b <= 57#u8)
+       else ok false
+
+/-- [haligward_lease_core::scope::separator]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 8:0-10:1 -/
+def scope.separator (b : Std.U8) : Result Bool := do
+  if b = 46#u8
+  then ok true
+  else if b = 95#u8
+       then ok true
+       else ok (b = 45#u8)
+
+/-- [haligward_lease_core::scope::valid_tag_bytes]: loop body 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 18:4-30:1
+    Visibility: public -/
+@[rust_loop_body]
+def scope.valid_tag_bytes_loop.body
+  (bytes : Slice Std.U8) (needs_alphanumeric : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len bytes
+  if i < i1
+  then
+    let b ← Slice.index_usize bytes i
+    let b1 ← scope.alphanumeric b
+    if b1
+    then let i2 ← i + 1#usize
+         ok (cont (false, i2))
+    else
+      if needs_alphanumeric
+      then ok (done false)
+      else
+        let b2 ← scope.separator b
+        if b2
+        then let i2 ← i + 1#usize
+             ok (cont (true, i2))
+        else ok (done false)
+  else ok (done (¬ needs_alphanumeric))
+
+/-- [haligward_lease_core::scope::valid_tag_bytes]: loop 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 18:4-30:1
+    Visibility: public -/
+@[rust_loop]
+def scope.valid_tag_bytes_loop
+  (bytes : Slice Std.U8) (needs_alphanumeric : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (needs_alphanumeric1, i1) => scope.valid_tag_bytes_loop.body bytes
+      needs_alphanumeric1 i1)
+    (needs_alphanumeric, i)
+
+/-- [haligward_lease_core::scope::valid_tag_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 12:0-30:1
+    Visibility: public -/
+def scope.valid_tag_bytes (bytes : Slice Std.U8) : Result Bool := do
+  let b ← core.slice.Slice.is_empty bytes
+  if b
+  then ok false
+  else
+    let i := Slice.len bytes
+    if i > 128#usize
+    then ok false
+    else scope.valid_tag_bytes_loop bytes true 0#usize
+
+/-- [haligward_lease_core::scope::valid_scope_prefix_bytes]: loop body 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 37:4-44:1
+    Visibility: public -/
+@[rust_loop_body]
+def scope.valid_scope_prefix_bytes_loop.body
+  (bytes : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len bytes
+  if i < i1
+  then
+    let i2 ← Slice.index_usize bytes i
+    let b ← scope.alphanumeric i2
+    if b
+    then let i3 ← i + 1#usize
+         ok (cont i3)
+    else
+      let b1 ← scope.separator i2
+      if b1
+      then let i3 ← i + 1#usize
+           ok (cont i3)
+      else ok (done false)
+  else ok (done true)
+
+/-- [haligward_lease_core::scope::valid_scope_prefix_bytes]: loop 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 37:4-44:1
+    Visibility: public -/
+@[rust_loop]
+def scope.valid_scope_prefix_bytes_loop
+  (bytes : Slice Std.U8) (i : Std.Usize) : Result Bool := do
+  loop
+    (fun i1 => scope.valid_scope_prefix_bytes_loop.body bytes i1)
+    i
+
+/-- [haligward_lease_core::scope::valid_scope_prefix_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 32:0-44:1
+    Visibility: public -/
+def scope.valid_scope_prefix_bytes (bytes : Slice Std.U8) : Result Bool := do
+  let b ← core.slice.Slice.is_empty bytes
+  if b
+  then ok false
+  else
+    let i := Slice.len bytes
+    if i > 128#usize
+    then ok false
+    else
+      let i1 ← Slice.index_usize bytes 0#usize
+      let b1 ← scope.alphanumeric i1
+      if b1
+      then scope.valid_scope_prefix_bytes_loop bytes 1#usize
+      else ok false
+
+/-- [haligward_lease_core::scope::valid_short_id_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 46:0-48:1
+    Visibility: public -/
+def scope.valid_short_id_bytes (bytes : Slice Std.U8) : Result Bool := do
+  let i := Slice.len bytes
+  if i <= 64#usize
+  then scope.valid_scope_prefix_bytes bytes
+  else ok false
+
+/-- [haligward_lease_core::scope::valid_subject_bytes]: loop body 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 55:4-72:1
+    Visibility: public -/
+@[rust_loop_body]
+def scope.valid_subject_bytes_loop.body
+  (bytes : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len bytes
+  if i < i1
+  then
+    let b ← Slice.index_usize bytes i
+    if b = 47#u8
+    then
+      let i2 ← i + 2#usize
+      let i3 := Slice.len bytes
+      if i2 < i3
+      then
+        let i4 ← i + 1#usize
+        let i5 ← Slice.index_usize bytes i4
+        if i5 = 46#u8
+        then
+          let i6 ← Slice.index_usize bytes i2
+          if i6 = 46#u8
+          then
+            let i7 ← i + 3#usize
+            let i8 := Slice.len bytes
+            if i7 = i8
+            then ok (done false)
+            else
+              let i9 ← Slice.index_usize bytes i7
+              if i9 = 47#u8
+              then ok (done false)
+              else ok (cont i4)
+          else ok (cont i4)
+        else ok (cont i4)
+      else let i4 ← i + 1#usize
+           ok (cont i4)
+    else
+      if b != 58#u8
+      then
+        let b1 ← scope.separator b
+        if b1
+        then let i2 ← i + 1#usize
+             ok (cont i2)
+        else
+          let b2 ← scope.alphanumeric b
+          if b2
+          then let i2 ← i + 1#usize
+               ok (cont i2)
+          else ok (done false)
+      else let i2 ← i + 1#usize
+           ok (cont i2)
+  else ok (done true)
+
+/-- [haligward_lease_core::scope::valid_subject_bytes]: loop 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 55:4-72:1
+    Visibility: public -/
+@[rust_loop]
+def scope.valid_subject_bytes_loop
+  (bytes : Slice Std.U8) (i : Std.Usize) : Result Bool := do
+  loop
+    (fun i1 => scope.valid_subject_bytes_loop.body bytes i1)
+    i
+
+/-- [haligward_lease_core::scope::valid_subject_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 50:0-72:1
+    Visibility: public -/
+def scope.valid_subject_bytes (bytes : Slice Std.U8) : Result Bool := do
+  let b ← core.slice.Slice.is_empty bytes
+  if b
+  then ok false
+  else
+    let i := Slice.len bytes
+    if i > 128#usize
+    then ok false
+    else
+      let i1 ← Slice.index_usize bytes 0#usize
+      let b1 ← scope.alphanumeric i1
+      if b1
+      then scope.valid_subject_bytes_loop bytes 1#usize
+      else ok false
+
+/-- [haligward_lease_core::scope::starts_with]: loop body 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 79:4-86:1 -/
+@[rust_loop_body]
+def scope.starts_with_loop.body
+  (bytes : Slice Std.U8) («prefix» : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len «prefix»
+  if i < i1
+  then
+    let i2 ← Slice.index_usize bytes i
+    let i3 ← Slice.index_usize «prefix» i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [haligward_lease_core::scope::starts_with]: loop 0:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 79:4-86:1 -/
+@[rust_loop]
+def scope.starts_with_loop
+  (bytes : Slice Std.U8) («prefix» : Slice Std.U8) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => scope.starts_with_loop.body bytes «prefix» i1)
+    i
+
+/-- [haligward_lease_core::scope::starts_with]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 74:0-86:1 -/
+def scope.starts_with
+  (bytes : Slice Std.U8) («prefix» : Slice Std.U8) : Result Bool := do
+  let i := Slice.len bytes
+  let i1 := Slice.len «prefix»
+  if i < i1
+  then ok false
+  else scope.starts_with_loop bytes «prefix» 0#usize
+
+/-- [haligward_lease_core::scope::equal]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 88:0-90:1 -/
+def scope.equal (a : Slice Std.U8) (b : Slice Std.U8) : Result Bool := do
+  let i := Slice.len a
+  let i1 := Slice.len b
+  if i = i1
+  then scope.starts_with a b
+  else ok false
+
+/-- [haligward_lease_core::scope::global]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 92:0-94:1 -/
+def scope.global (pattern : Slice Std.U8) : Result Bool := do
+  let i := Slice.len pattern
+  if i = 1#usize
+  then let i1 ← Slice.index_usize pattern 0#usize
+       ok (i1 = 42#u8)
+  else ok false
+
+/-- [haligward_lease_core::scope::validate_scope_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 96:0-104:1
+    Visibility: public -/
+def scope.validate_scope_bytes (pattern : Slice Std.U8) : Result Bool := do
+  let b ← scope.global pattern
+  if b
+  then ok true
+  else
+    let s ←
+      lift (Array.to_slice
+        (Array.make 4#usize [ 116#u8, 97#u8, 103#u8, 58#u8 ]))
+    let b1 ← scope.starts_with pattern s
+    if b1
+    then
+      let s1 ←
+        core.slice.index.Slice.index
+          (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) pattern
+          { start := 4#usize }
+      scope.valid_tag_bytes s1
+    else
+      let s1 ←
+        lift (Array.to_slice
+          (Array.make 7#usize [
+            112#u8, 114#u8, 101#u8, 102#u8, 105#u8, 120#u8, 58#u8
+            ]))
+      let b2 ← scope.starts_with pattern s1
+      if b2
+      then
+        let s2 ←
+          core.slice.index.Slice.index
+            (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) pattern
+            { start := 7#usize }
+        scope.valid_scope_prefix_bytes s2
+      else ok false
+
+/-- [haligward_lease_core::scope::validate_subject_pattern_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 106:0-112:1
+    Visibility: public -/
+def scope.validate_subject_pattern_bytes
+  (pat : Slice Std.U8) : Result Bool := do
+  let s ←
+    lift (Array.to_slice
+      (Array.make 5#usize [ 114#u8, 111#u8, 108#u8, 101#u8, 58#u8 ]))
+  let b ← scope.starts_with pat s
+  if b
+  then
+    let s1 ←
+      core.slice.index.Slice.index
+        (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) pat
+        { start := 5#usize }
+    scope.valid_short_id_bytes s1
+  else scope.valid_subject_bytes pat
+
+/-- [haligward_lease_core::scope::scope_matches_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 114:0-136:1
+    Visibility: public -/
+def scope.scope_matches_bytes
+  (pattern : Slice Std.U8) (target_tag : Slice Std.U8) : Result Bool := do
+  let b ← scope.validate_scope_bytes pattern
+  if b
+  then
+    let b1 ← core.slice.Slice.is_empty target_tag
+    if b1
+    then scope.global pattern
+    else
+      let b2 ← scope.valid_tag_bytes target_tag
+      if b2
+      then
+        let b3 ← scope.global pattern
+        if b3
+        then ok true
+        else
+          let s ←
+            lift (Array.to_slice
+              (Array.make 4#usize [ 116#u8, 97#u8, 103#u8, 58#u8 ]))
+          let b4 ← scope.starts_with pattern s
+          if b4
+          then
+            let s1 ←
+              core.slice.index.Slice.index
+                (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) pattern
+                { start := 4#usize }
+            scope.equal s1 target_tag
+          else
+            let «prefix» ←
+              core.slice.index.Slice.index
+                (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) pattern
+                { start := 7#usize }
+            let b5 ← scope.starts_with target_tag «prefix»
+            if b5
+            then
+              let n := Slice.len «prefix»
+              let i := Slice.len target_tag
+              if n = i
+              then ok true
+              else
+                let i1 ← n - 1#usize
+                let i2 ← Slice.index_usize «prefix» i1
+                let b6 ← scope.separator i2
+                if b6
+                then ok true
+                else
+                  let i3 ← Slice.index_usize target_tag n
+                  scope.separator i3
+            else ok false
+      else ok false
+  else ok false
+
+/-- [haligward_lease_core::scope::subject_matches_bytes]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 138:0-151:1
+    Visibility: public -/
+def scope.subject_matches_bytes
+  (grant_subject : Slice Std.U8) (caller_sub : Slice Std.U8)
+  (caller_role_profile : Slice Std.U8) :
+  Result Bool
+  := do
+  let b ← scope.valid_subject_bytes caller_sub
+  if b
+  then
+    let b1 ← scope.validate_subject_pattern_bytes grant_subject
+    if b1
+    then
+      let s ←
+        lift (Array.to_slice
+          (Array.make 5#usize [ 114#u8, 111#u8, 108#u8, 101#u8, 58#u8 ]))
+      let b2 ← scope.starts_with grant_subject s
+      if b2
+      then
+        let s1 ←
+          core.slice.index.Slice.index
+            (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8)
+            grant_subject { start := 5#usize }
+        scope.equal s1 caller_role_profile
+      else scope.equal grant_subject caller_sub
+    else ok false
+  else ok false
+
+/-- [haligward_lease_core::scope::role_max]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 153:0-160:1
+    Visibility: public -/
+def scope.role_max
+  (a : types.EffectiveRole) (b : types.EffectiveRole) :
+  Result types.EffectiveRole
+  := do
+  match a with
+  | types.EffectiveRole.None =>
+    match b with
+    | types.EffectiveRole.None => ok types.EffectiveRole.None
+    | types.EffectiveRole.Watcher => ok types.EffectiveRole.Watcher
+    | types.EffectiveRole.Consumer => ok types.EffectiveRole.Consumer
+    | types.EffectiveRole.Admin => ok types.EffectiveRole.Admin
+  | types.EffectiveRole.Watcher =>
+    match b with
+    | types.EffectiveRole.None => ok types.EffectiveRole.Watcher
+    | types.EffectiveRole.Watcher => ok types.EffectiveRole.Watcher
+    | types.EffectiveRole.Consumer => ok types.EffectiveRole.Consumer
+    | types.EffectiveRole.Admin => ok types.EffectiveRole.Admin
+  | types.EffectiveRole.Consumer =>
+    match b with
+    | types.EffectiveRole.None => ok types.EffectiveRole.Consumer
+    | types.EffectiveRole.Watcher => ok types.EffectiveRole.Consumer
+    | types.EffectiveRole.Consumer => ok types.EffectiveRole.Consumer
+    | types.EffectiveRole.Admin => ok types.EffectiveRole.Admin
+  | types.EffectiveRole.Admin => ok types.EffectiveRole.Admin
+
+/-- [haligward_lease_core::scope::effective_role_step]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 162:0-172:1
+    Visibility: public -/
+def scope.effective_role_step
+  (current : types.EffectiveRole) (matches_grant : Bool)
+  (grant_role : types.EffectiveRole) :
+  Result types.EffectiveRole
+  := do
+  if matches_grant
+  then scope.role_max current grant_role
+  else ok current
+
+/-- [haligward_lease_core::scope::translate_seallink_level_code]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 175:0-182:1
+    Visibility: public -/
+def scope.translate_seallink_level_code
+  (code : Std.U8) : Result types.EffectiveRole := do
+  match code with
+  | 1#uscalar => ok types.EffectiveRole.Watcher
+  | 2#uscalar => ok types.EffectiveRole.Consumer
+  | 3#uscalar => ok types.EffectiveRole.Admin
+  | _ => ok types.EffectiveRole.None
+
+/-- [haligward_lease_core::scope::check_claim_times]:
+    Source: 'crates/haligward-lease-core/src/scope.rs', lines 186:0-199:1
+    Visibility: public -/
+def scope.check_claim_times
+  (iat : Std.I64) (exp : Std.I64) (now_unix : Std.I64)
+  (max_skew_secs : Std.I64) :
+  Result (core.result.Result Unit types.CoreError)
+  := do
+  if iat <= 0#i64
+  then ok (core.result.Result.Err types.CoreError.Unauthenticated)
+  else
+    if exp <= iat
+    then ok (core.result.Result.Err types.CoreError.Unauthenticated)
+    else
+      if max_skew_secs < 0#i64
+      then ok (core.result.Result.Err types.CoreError.Unauthenticated)
+      else
+        let i ← iat - max_skew_secs
+        if now_unix < i
+        then ok (core.result.Result.Err types.CoreError.Unauthenticated)
+        else
+          if now_unix > exp
+          then
+            let i1 ← now_unix - exp
+            if i1 > max_skew_secs
+            then ok (core.result.Result.Err types.CoreError.Unauthenticated)
+            else ok (core.result.Result.Ok ())
+          else ok (core.result.Result.Ok ())
 
 /-- [haligward_lease_core::types::DEFAULT_MAX_LEASE_NS]
     Source: 'crates/haligward-lease-core/src/types.rs', lines 5:0-5:56
@@ -1842,28 +2610,28 @@ def types.CoreError.Insts.CoreMarkerCopy : core.marker.Copy types.CoreError
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::PoolMode}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 123:9-123:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 67:9-67:14
     Visibility: public -/
 def types.PoolMode.Insts.CoreCloneClone.clone
   (self : types.PoolMode) : Result types.PoolMode := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::PoolMode}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 123:9-123:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 67:9-67:14 -/
 @[reducible]
 def types.PoolMode.Insts.CoreCloneClone : core.clone.Clone types.PoolMode := {
   clone := types.PoolMode.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::PoolMode}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 123:16-123:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 67:16-67:20 -/
 @[reducible]
 def types.PoolMode.Insts.CoreMarkerCopy : core.marker.Copy types.PoolMode := {
   cloneInst := types.PoolMode.Insts.CoreCloneClone
 }
 
 /-- [haligward_lease_core::types::LeaseClass]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 132:0-136:1
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 76:0-80:1
     Visibility: public -/
 @[discriminant isize]
 inductive types.LeaseClass where
@@ -1872,14 +2640,14 @@ inductive types.LeaseClass where
 | JvmBuild : types.LeaseClass
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseClass}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 130:9-130:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 74:9-74:14
     Visibility: public -/
 def types.LeaseClass.Insts.CoreCloneClone.clone
   (self : types.LeaseClass) : Result types.LeaseClass := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseClass}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 130:9-130:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 74:9-74:14 -/
 @[reducible]
 def types.LeaseClass.Insts.CoreCloneClone : core.clone.Clone types.LeaseClass
   := {
@@ -1887,7 +2655,7 @@ def types.LeaseClass.Insts.CoreCloneClone : core.clone.Clone types.LeaseClass
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::LeaseClass}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 130:16-130:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 74:16-74:20 -/
 @[reducible]
 def types.LeaseClass.Insts.CoreMarkerCopy : core.marker.Copy types.LeaseClass
   := {
@@ -1895,14 +2663,14 @@ def types.LeaseClass.Insts.CoreMarkerCopy : core.marker.Copy types.LeaseClass
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::ResourceState}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 138:9-138:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 82:9-82:14
     Visibility: public -/
 def types.ResourceState.Insts.CoreCloneClone.clone
   (self : types.ResourceState) : Result types.ResourceState := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::ResourceState}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 138:9-138:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 82:9-82:14 -/
 @[reducible]
 def types.ResourceState.Insts.CoreCloneClone : core.clone.Clone
   types.ResourceState := {
@@ -1910,7 +2678,7 @@ def types.ResourceState.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::ResourceState}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 138:16-138:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 82:16-82:20 -/
 @[reducible]
 def types.ResourceState.Insts.CoreMarkerCopy : core.marker.Copy
   types.ResourceState := {
@@ -1918,14 +2686,14 @@ def types.ResourceState.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::RequestState}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 148:9-148:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 92:9-92:14
     Visibility: public -/
 def types.RequestState.Insts.CoreCloneClone.clone
   (self : types.RequestState) : Result types.RequestState := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::RequestState}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 148:9-148:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 92:9-92:14 -/
 @[reducible]
 def types.RequestState.Insts.CoreCloneClone : core.clone.Clone
   types.RequestState := {
@@ -1933,7 +2701,7 @@ def types.RequestState.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::RequestState}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 148:16-148:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 92:16-92:20 -/
 @[reducible]
 def types.RequestState.Insts.CoreMarkerCopy : core.marker.Copy
   types.RequestState := {
@@ -1941,14 +2709,14 @@ def types.RequestState.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseState}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 161:9-161:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 105:9-105:14
     Visibility: public -/
 def types.LeaseState.Insts.CoreCloneClone.clone
   (self : types.LeaseState) : Result types.LeaseState := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseState}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 161:9-161:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 105:9-105:14 -/
 @[reducible]
 def types.LeaseState.Insts.CoreCloneClone : core.clone.Clone types.LeaseState
   := {
@@ -1956,7 +2724,7 @@ def types.LeaseState.Insts.CoreCloneClone : core.clone.Clone types.LeaseState
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::LeaseState}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 161:16-161:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 105:16-105:20 -/
 @[reducible]
 def types.LeaseState.Insts.CoreMarkerCopy : core.marker.Copy types.LeaseState
   := {
@@ -1964,35 +2732,35 @@ def types.LeaseState.Insts.CoreMarkerCopy : core.marker.Copy types.LeaseState
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::WaitMode}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 170:9-170:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 114:9-114:14
     Visibility: public -/
 def types.WaitMode.Insts.CoreCloneClone.clone
   (self : types.WaitMode) : Result types.WaitMode := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::WaitMode}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 170:9-170:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 114:9-114:14 -/
 @[reducible]
 def types.WaitMode.Insts.CoreCloneClone : core.clone.Clone types.WaitMode := {
   clone := types.WaitMode.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::WaitMode}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 170:16-170:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 114:16-114:20 -/
 @[reducible]
 def types.WaitMode.Insts.CoreMarkerCopy : core.marker.Copy types.WaitMode := {
   cloneInst := types.WaitMode.Insts.CoreCloneClone
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::EffectiveRole}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 177:9-177:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 121:9-121:14
     Visibility: public -/
 def types.EffectiveRole.Insts.CoreCloneClone.clone
   (self : types.EffectiveRole) : Result types.EffectiveRole := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::EffectiveRole}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 177:9-177:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 121:9-121:14 -/
 @[reducible]
 def types.EffectiveRole.Insts.CoreCloneClone : core.clone.Clone
   types.EffectiveRole := {
@@ -2000,7 +2768,7 @@ def types.EffectiveRole.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::EffectiveRole}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 177:16-177:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 121:16-121:20 -/
 @[reducible]
 def types.EffectiveRole.Insts.CoreMarkerCopy : core.marker.Copy
   types.EffectiveRole := {
@@ -2008,14 +2776,14 @@ def types.EffectiveRole.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseAction}::clone]:
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 186:9-186:14
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 130:9-130:14
     Visibility: public -/
 def types.LeaseAction.Insts.CoreCloneClone.clone
   (self : types.LeaseAction) : Result types.LeaseAction := do
   ok self
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseAction}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 186:9-186:14 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 130:9-130:14 -/
 @[reducible]
 def types.LeaseAction.Insts.CoreCloneClone : core.clone.Clone types.LeaseAction
   := {
@@ -2023,11 +2791,269 @@ def types.LeaseAction.Insts.CoreCloneClone : core.clone.Clone types.LeaseAction
 }
 
 /-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::LeaseAction}]
-    Source: 'crates/haligward-lease-core/src/types.rs', lines 186:16-186:20 -/
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 130:16-130:20 -/
 @[reducible]
 def types.LeaseAction.Insts.CoreMarkerCopy : core.marker.Copy types.LeaseAction
   := {
   cloneInst := types.LeaseAction.Insts.CoreCloneClone
 }
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::NonNegativeI64}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 154:9-154:14
+    Visibility: public -/
+def types.NonNegativeI64.Insts.CoreCloneClone.clone
+  (self : types.NonNegativeI64) : Result types.NonNegativeI64 := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::NonNegativeI64}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 154:9-154:14 -/
+@[reducible]
+def types.NonNegativeI64.Insts.CoreCloneClone : core.clone.Clone
+  types.NonNegativeI64 := {
+  clone := types.NonNegativeI64.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::NonNegativeI64}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 154:16-154:20 -/
+@[reducible]
+def types.NonNegativeI64.Insts.CoreMarkerCopy : core.marker.Copy
+  types.NonNegativeI64 := {
+  cloneInst := types.NonNegativeI64.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::PositiveI64}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 172:9-172:14
+    Visibility: public -/
+def types.PositiveI64.Insts.CoreCloneClone.clone
+  (self : types.PositiveI64) : Result types.PositiveI64 := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::PositiveI64}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 172:9-172:14 -/
+@[reducible]
+def types.PositiveI64.Insts.CoreCloneClone : core.clone.Clone types.PositiveI64
+  := {
+  clone := types.PositiveI64.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::PositiveI64}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 172:16-172:20 -/
+@[reducible]
+def types.PositiveI64.Insts.CoreMarkerCopy : core.marker.Copy types.PositiveI64
+  := {
+  cloneInst := types.PositiveI64.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::FencingToken}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 190:9-190:14
+    Visibility: public -/
+def types.FencingToken.Insts.CoreCloneClone.clone
+  (self : types.FencingToken) : Result types.FencingToken := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::FencingToken}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 190:9-190:14 -/
+@[reducible]
+def types.FencingToken.Insts.CoreCloneClone : core.clone.Clone
+  types.FencingToken := {
+  clone := types.FencingToken.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::FencingToken}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 190:16-190:20 -/
+@[reducible]
+def types.FencingToken.Insts.CoreMarkerCopy : core.marker.Copy
+  types.FencingToken := {
+  cloneInst := types.FencingToken.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseFencingToken}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 208:9-208:14
+    Visibility: public -/
+def types.LeaseFencingToken.Insts.CoreCloneClone.clone
+  (self : types.LeaseFencingToken) : Result types.LeaseFencingToken := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::LeaseFencingToken}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 208:9-208:14 -/
+@[reducible]
+def types.LeaseFencingToken.Insts.CoreCloneClone : core.clone.Clone
+  types.LeaseFencingToken := {
+  clone := types.LeaseFencingToken.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::LeaseFencingToken}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 208:16-208:20 -/
+@[reducible]
+def types.LeaseFencingToken.Insts.CoreMarkerCopy : core.marker.Copy
+  types.LeaseFencingToken := {
+  cloneInst := types.LeaseFencingToken.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::StopConfirmation}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 226:9-226:14
+    Visibility: public -/
+def types.StopConfirmation.Insts.CoreCloneClone.clone
+  (self : types.StopConfirmation) : Result types.StopConfirmation := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::StopConfirmation}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 226:9-226:14 -/
+@[reducible]
+def types.StopConfirmation.Insts.CoreCloneClone : core.clone.Clone
+  types.StopConfirmation := {
+  clone := types.StopConfirmation.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::StopConfirmation}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 226:16-226:20 -/
+@[reducible]
+def types.StopConfirmation.Insts.CoreMarkerCopy : core.marker.Copy
+  types.StopConfirmation := {
+  cloneInst := types.StopConfirmation.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::BootEpochMatch}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 233:9-233:14
+    Visibility: public -/
+def types.BootEpochMatch.Insts.CoreCloneClone.clone
+  (self : types.BootEpochMatch) : Result types.BootEpochMatch := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::BootEpochMatch}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 233:9-233:14 -/
+@[reducible]
+def types.BootEpochMatch.Insts.CoreCloneClone : core.clone.Clone
+  types.BootEpochMatch := {
+  clone := types.BootEpochMatch.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::BootEpochMatch}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 233:16-233:20 -/
+@[reducible]
+def types.BootEpochMatch.Insts.CoreMarkerCopy : core.marker.Copy
+  types.BootEpochMatch := {
+  cloneInst := types.BootEpochMatch.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::WaitSpec}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 240:9-240:14
+    Visibility: public -/
+def types.WaitSpec.Insts.CoreCloneClone.clone
+  (self : types.WaitSpec) : Result types.WaitSpec := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::WaitSpec}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 240:9-240:14 -/
+@[reducible]
+def types.WaitSpec.Insts.CoreCloneClone : core.clone.Clone types.WaitSpec := {
+  clone := types.WaitSpec.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::WaitSpec}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 240:16-240:20 -/
+@[reducible]
+def types.WaitSpec.Insts.CoreMarkerCopy : core.marker.Copy types.WaitSpec := {
+  cloneInst := types.WaitSpec.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::MaxActiveCap}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 247:9-247:14
+    Visibility: public -/
+def types.MaxActiveCap.Insts.CoreCloneClone.clone
+  (self : types.MaxActiveCap) : Result types.MaxActiveCap := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::MaxActiveCap}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 247:9-247:14 -/
+@[reducible]
+def types.MaxActiveCap.Insts.CoreCloneClone : core.clone.Clone
+  types.MaxActiveCap := {
+  clone := types.MaxActiveCap.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::MaxActiveCap}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 247:16-247:20 -/
+@[reducible]
+def types.MaxActiveCap.Insts.CoreMarkerCopy : core.marker.Copy
+  types.MaxActiveCap := {
+  cloneInst := types.MaxActiveCap.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::MaxActivePatch]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 256:0-260:1
+    Visibility: public -/
+@[discriminant isize]
+inductive types.MaxActivePatch where
+| Unchanged : types.MaxActivePatch
+| Clear : types.MaxActivePatch
+| Set : types.PositiveI64 → types.MaxActivePatch
+
+/-- [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::MaxActivePatch}::clone]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 254:9-254:14
+    Visibility: public -/
+def types.MaxActivePatch.Insts.CoreCloneClone.clone
+  (self : types.MaxActivePatch) : Result types.MaxActivePatch := do
+  ok self
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::clone::Clone for haligward_lease_core::types::MaxActivePatch}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 254:9-254:14 -/
+@[reducible]
+def types.MaxActivePatch.Insts.CoreCloneClone : core.clone.Clone
+  types.MaxActivePatch := {
+  clone := types.MaxActivePatch.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [haligward_lease_core::types::{impl core::marker::Copy for haligward_lease_core::types::MaxActivePatch}]
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 254:16-254:20 -/
+@[reducible]
+def types.MaxActivePatch.Insts.CoreMarkerCopy : core.marker.Copy
+  types.MaxActivePatch := {
+  cloneInst := types.MaxActivePatch.Insts.CoreCloneClone
+}
+
+/-- [haligward_lease_core::types::parse_max_active_patch]:
+    Source: 'crates/haligward-lease-core/src/types.rs', lines 296:0-312:1
+    Visibility: public -/
+def types.parse_max_active_patch
+  (clear : Bool) (has_value : Bool) (value : Std.I64) :
+  Result (core.result.Result types.MaxActivePatch types.CoreError)
+  := do
+  if clear
+  then
+    if has_value
+    then ok (core.result.Result.Err types.CoreError.InvalidRequest)
+    else
+      if clear
+      then ok (core.result.Result.Ok types.MaxActivePatch.Clear)
+      else
+        if has_value
+        then
+          let r ← types.PositiveI64.parse value
+          let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+          match cf with
+          | core.ops.control_flow.ControlFlow.Continue val =>
+            ok (core.result.Result.Ok (types.MaxActivePatch.Set val))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              types.MaxActivePatch (core.convert.FromSame types.CoreError)
+              residual
+        else ok (core.result.Result.Ok types.MaxActivePatch.Unchanged)
+  else
+    if clear
+    then ok (core.result.Result.Ok types.MaxActivePatch.Clear)
+    else
+      if has_value
+      then
+        let r ← types.PositiveI64.parse value
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          ok (core.result.Result.Ok (types.MaxActivePatch.Set val))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            types.MaxActivePatch (core.convert.FromSame types.CoreError)
+            residual
+      else ok (core.result.Result.Ok types.MaxActivePatch.Unchanged)
 
 end haligward_lease_core

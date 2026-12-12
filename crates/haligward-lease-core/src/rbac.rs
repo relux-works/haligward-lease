@@ -66,7 +66,12 @@ pub fn check_missing_target_authority(
         _ => {}
     }
     match action {
-        LeaseAction::ResourceDisable
+        LeaseAction::RbacGrant
+        | LeaseAction::RbacRevoke
+        | LeaseAction::RbacList
+        | LeaseAction::ResourceAdd
+        | LeaseAction::PoolConfigure
+        | LeaseAction::ResourceDisable
         | LeaseAction::ResourceEnable
         | LeaseAction::ResourceRecover
         | LeaseAction::LeaseEvict => match global_role {
@@ -189,11 +194,8 @@ pub fn evaluate_rbac_revoke_checked(
     if !grant_exists {
         return Ok(false);
     }
-    if is_global_admin_grant && remaining_global_admins <= 1 {
-        Err(CoreError::InvalidTransition)
-    } else {
-        Ok(true)
-    }
+    evaluate_rbac_revoke(is_global_admin_grant, remaining_global_admins)?;
+    Ok(true)
 }
 
 /// Self-lockout protection (SPEC-002 HL-RBAC-004): refuses revoking an existing final global `admin` grant.
@@ -201,6 +203,9 @@ pub fn evaluate_rbac_revoke(
     is_global_admin_grant: bool,
     remaining_global_admins: i64,
 ) -> Result<(), CoreError> {
-    let _ = evaluate_rbac_revoke_checked(true, is_global_admin_grant, remaining_global_admins)?;
-    Ok(())
+    if is_global_admin_grant && remaining_global_admins <= 1 {
+        Err(CoreError::InvalidTransition)
+    } else {
+        Ok(())
+    }
 }

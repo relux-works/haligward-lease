@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,6 +80,77 @@ FROM audit WHERE request_id='audit-waiter' ORDER BY sequence`)
 VALUES(?, 'scheduler', 'caller', 'scheduler', 'promotion', 'request', 'audit-waiter', NULL, 'audit-waiter', 'waiter-caller', NULL, 0, 'bad-grant', 'ok', 'queued', 'leased')`, timestamp(time.Now().UTC()))
 	if err == nil || hardEndAuditCount(t, server) != before {
 		t.Fatalf("caller-labeled scheduler grant insert err=%v audit count %d -> %d, want constraint rejection with no row", err, before, hardEndAuditCount(t, server))
+	}
+}
+
+func TestSchedulerRanksUnclassifiedHeadsAfterEachPromotion(t *testing.T) {
+	base := hardEndBaseSample()
+	server := startHardEndServer(t, hardEndConfig(t, newControlledLeaseClock(base)))
+	for _, tag := range []string{"qa.a", "qa.z"} {
+		addManualResource(t, server, tag, tag+"-1")
+		result := directRequest(t, server, "pool.configure", "", map[string]any{"tag": tag, "requester_id": "admin", "priority": int64(10)})
+		if result.State != "configured" {
+			t.Fatalf("configure %s: %#v", tag, result)
+		}
+		acquireHardEndLease(t, server, "hold-"+tag, tag, 5*time.Second)
+	}
+	// Give qa.z a second slot so draining the first winning pool would
+	// incorrectly promote z-seq2 before the tied, lexically earlier a-seq2.
+	addManualResource(t, server, "qa.z", "qa.z-2")
+	acquireHardEndLease(t, server, "hold-z2", "qa.z", 5*time.Second)
+	queue := func(tag, id string, sequence int64) {
+		t.Helper()
+		result := directRequest(t, server, "lease.acquire", id, waitData(tag, time.Minute))
+		if result.State != "queued" || requestSequence(t, result.Data) != sequence {
+			t.Fatalf("queue %s: %#v, want sequence %d", id, result, sequence)
+		}
+	}
+	queue("qa.a", "a-dummy", 1)
+	if result := directRequest(t, server, "lease.cancel", "a-dummy", map[string]any{}); result.State != "cancelled" {
+		t.Fatalf("cancel dummy: %#v", result)
+	}
+	queue("qa.a", "a-seq2", 2)
+	queue("qa.z", "z-seq1", 1)
+	queue("qa.z", "z-seq2", 2)
+	runHardEndScheduler(t, server, hardEndSampleAfter(base, 5*time.Second, 5*time.Second))
+	rows, err := server.store.db.Query("SELECT request_id FROM audit WHERE cause='promotion' AND from_state='queued' AND to_state='leased' ORDER BY sequence")
+	want := []string{"z-seq1", "a-seq2", "z-seq2"}
+	if err != nil || len(rows) != len(want) {
+		t.Fatalf("promotions = %#v, %v, want %v", rows, err, want)
+	}
+	for i, id := range want {
+		if rowString(rows[i], "request_id") != id {
+			t.Fatalf("promotions = %#v, want %v", rows, want)
+		}
+	}
+}
+
+func TestLegacyOversizedResourceExhaustion(t *testing.T) {
+	for _, phase := range []string{"startup", "scheduler"} {
+		t.Run(phase, func(t *testing.T) {
+			base := hardEndBaseSample()
+			config := hardEndConfig(t, newControlledLeaseClock(base))
+			server := startHardEndServer(t, config)
+			addManualResource(t, server, "qa.legacy", "control")
+			id := strings.Repeat("r", 140)
+			at := timestamp(base.Wall)
+			if _, err := server.store.db.Exec("INSERT INTO resources VALUES(?,'qa.legacy','available',?,?,?)", id, int64(math.MaxInt64), at, at); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "startup" {
+				if err := server.Close(); err != nil {
+					t.Fatal(err)
+				}
+				server = startHardEndServer(t, config)
+			} else if changed, code := server.store.RunScheduler(); !changed || code != "" {
+				t.Fatalf("scheduler changed=%v code=%q", changed, code)
+			}
+			rows, err := server.store.db.Query(`SELECT a.cause,a.cause_ref_kind,a.cause_ref_id FROM resources r JOIN audit a ON a.target_id=r.id
+WHERE r.id=? AND r.state='disabled' AND r.fencing_token=? AND a.to_state='disabled'`, id, int64(math.MaxInt64))
+			if err != nil || len(rows) != 1 || rowString(rows[0], "cause") != "exhaustion" || rows[0]["cause_ref_kind"] != nil || rows[0]["cause_ref_id"] != nil {
+				t.Fatalf("exhaustion audit = %#v, %v, want disabled resource with null reference pair", rows, err)
+			}
+		})
 	}
 }
 

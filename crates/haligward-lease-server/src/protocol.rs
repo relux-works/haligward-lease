@@ -4,21 +4,33 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use haligward_lease_wire::*;
+use haligward_lease_core::{
+    PositiveI64, WaitMode, check_acquire_duration, check_acquire_wait_strict,
+    parse_max_active_patch, parse_wait_spec,
+};
+use haligward_lease_wire::refined::{
+    HookName, LeaseId, RequestId, RequesterId, ResourceId, ScopePattern, ShortId, SubjectPattern,
+    Tag, WebhookUrl,
+};
+use haligward_lease_wire::{
+    AuthRole, AuthTarget, Grant, MAX_FRAME_BYTES, VerifiedIdentity, WireResponse, action_for_op,
+    authorize_identity, core_error_code, is_key_operation, known_operation,
+    op_accepts_requester_id, parse_strict_i64, valid_hook_name_or_clear, valid_json_string_unicode,
+    valid_lease_class, valid_printable_reason, valid_request_id, validate_strict_json_object,
+};
 use serde_json::{Map, Value, value::RawValue};
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{AuthProviderMode, ServerConfig};
 use crate::sso_api::{SsoCaller, SsoGlobalRole};
 use crate::store_api::{
-    AcquireInput, LeaseStore, PoolPolicyInput, StoreError, StoreOutcome, TerminalEvent,
+    AcquireInput, HookPatch, LeaseStore, PoolPolicyInput, StoreError, StoreOutcome, TerminalEvent,
 };
 
 pub type RawObject = BTreeMap<String, Box<RawValue>>;
 
 pub struct AuthenticatedCaller {
-    pub identity: Identity,
+    pub identity: VerifiedIdentity,
     pub sso: Option<SsoCaller>,
 }
 
@@ -140,13 +152,11 @@ fn fields(data: &RawObject, required: &[&str], optional: &[&str]) -> bool {
             .keys()
             .all(|key| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
 }
-fn caller_id(data: &RawObject) -> Result<String, &'static str> {
+fn caller_id(data: &RawObject) -> Result<RequesterId, &'static str> {
     if !raw(data, "requester_id").is_some_and(valid_json_string_unicode) {
         return Err("invalid_requester_id");
     }
-    string(data, "requester_id")
-        .filter(|v| valid_requester_id(v))
-        .ok_or("invalid_requester_id")
+    RequesterId::try_from(string(data, "requester_id").ok_or("invalid_requester_id")?)
 }
 fn str_field(data: &RawObject, key: &str) -> Result<String, &'static str> {
     string(data, key).ok_or("invalid_request")
@@ -169,6 +179,31 @@ fn optional_string(
             Err("invalid_request")
         }
     })
+}
+fn optional_refined<T>(
+    data: &RawObject,
+    key: &str,
+    parse: impl FnOnce(String) -> Result<T, &'static str>,
+) -> Result<Option<T>, &'static str> {
+    if !data.contains_key(key) {
+        return Ok(None);
+    }
+    str_field(data, key).and_then(parse).map(Some)
+}
+fn optional_hook_patch<T>(
+    data: &RawObject,
+    key: &str,
+    parse: impl FnOnce(String) -> Result<T, &'static str>,
+) -> Result<HookPatch<T>, &'static str> {
+    if !data.contains_key(key) {
+        return Ok(HookPatch::Unchanged);
+    }
+    let value = str_field(data, key)?;
+    if value.is_empty() {
+        Ok(HookPatch::Clear)
+    } else {
+        parse(value).map(HookPatch::Set)
+    }
 }
 fn optional_int(data: &RawObject, key: &str) -> Result<Option<i64>, &'static str> {
     if data.contains_key(key) {
@@ -227,17 +262,23 @@ impl<S: LeaseStore> Protocol<S> {
                 .as_ref()
                 .ok_or("unauthenticated")?;
             let caller = runtime.authenticate_session(token).map_err(|error| {
-                if error.status == 403 {
-                    "forbidden"
+                if error.code == "CLOCK_UNAVAILABLE" {
+                    "clock_unavailable"
                 } else {
-                    "unauthenticated"
+                    match error.status {
+                        403 => "forbidden",
+                        500.. => "storage_unavailable",
+                        _ => "unauthenticated",
+                    }
                 }
             })?;
             if caller.disabled || caller.global_role == SsoGlobalRole::Guest {
                 return Err("forbidden");
             }
+            let identity = VerifiedIdentity::from_verified_sso(caller.identity.clone())
+                .map_err(|_| "unauthenticated")?;
             return Ok(AuthenticatedCaller {
-                identity: caller.identity.clone(),
+                identity,
                 sso: Some(caller),
             });
         }
@@ -279,33 +320,10 @@ impl<S: LeaseStore> Protocol<S> {
                     created_at: String::new(),
                 }),
                 SsoGlobalRole::User => {
-                    // Go accepts bare project IDs in addition to canonical scope strings.
-                    for (scope, level) in &sso.scopes {
-                        let scope = scope.trim();
-                        let scope = if scope == "*"
-                            || scope.starts_with("tag:")
-                            || scope.starts_with("prefix:")
-                        {
-                            scope.to_owned()
-                        } else {
-                            format!("tag:{scope}")
-                        };
-                        let role = match level.as_str() {
-                            "admin" | "pool_admin" => AuthRole::Admin,
-                            "write" | "consumer" => AuthRole::Consumer,
-                            "read" | "watcher" => AuthRole::Watcher,
-                            _ => continue,
-                        };
-                        if validate_scope(&scope) {
-                            grants.push(Grant {
-                                subject: caller.identity.sub.clone(),
-                                role,
-                                scope,
-                                granted_by: "seallink".to_owned(),
-                                created_at: String::new(),
-                            });
-                        }
-                    }
+                    grants.extend(crate::sso_api::translate_seallink_scopes(
+                        &caller.identity.sub,
+                        &sso.scopes,
+                    ));
                 }
             }
         }
@@ -496,44 +514,52 @@ impl<S: LeaseStore> Protocol<S> {
                 let duration_ns = int_field(d, "duration_ns")?;
                 let wait_mode = str_field(d, "wait_mode")?;
                 let wait_timeout_ns = optional_int(d, "wait_timeout_ns")?;
-                if !valid_request_id(id) {
-                    return Err("invalid_request_id");
-                }
-                if !valid_tag_or_resource_id(&tag) {
-                    return Err("invalid_tag");
-                }
-                if duration_ns <= 0 {
-                    return Err("invalid_duration");
-                }
-                if wait_mode != "wait" && wait_mode != "no_wait" {
-                    return Err("invalid_wait_mode");
-                }
-                if (wait_mode == "wait" && !wait_timeout_ns.is_some_and(|n| n > 0))
-                    || (wait_mode == "no_wait" && wait_timeout_ns.is_some())
-                {
-                    return Err("invalid_wait_timeout");
-                }
+                let id = RequestId::try_from(id)?;
+                let tag = Tag::try_from(tag)?;
+                check_acquire_duration(duration_ns, i64::MAX).map_err(core_error_code)?;
+                let duration_ns =
+                    PositiveI64::parse(duration_ns).map_err(|_| "invalid_duration")?;
+                let mode = match wait_mode.as_str() {
+                    "wait" => WaitMode::Wait,
+                    "no_wait" => WaitMode::NoWait,
+                    _ => return Err("invalid_wait_mode"),
+                };
+                check_acquire_wait_strict(
+                    mode,
+                    wait_timeout_ns.is_some(),
+                    wait_timeout_ns.unwrap_or(0),
+                    i64::MAX,
+                )
+                .map_err(core_error_code)?;
+                let wait_spec = parse_wait_spec(
+                    mode,
+                    wait_timeout_ns.is_some(),
+                    wait_timeout_ns.unwrap_or(0),
+                )
+                .map_err(core_error_code)?;
+                let notify_webhook = optional_refined(d, "notify_webhook", WebhookUrl::try_from)?;
+                let notify_sanctuary_holder =
+                    optional_refined(d, "notify_sanctuary_holder", ShortId::try_from)?;
+                let notify_sanctuary_supervisor =
+                    optional_refined(d, "notify_sanctuary_supervisor", ShortId::try_from)?;
+                let notify_callback = optional_refined(d, "notify_callback", |s| {
+                    let name = HookName::try_from(s)?;
+                    if self.config.callbacks.contains_key(name.as_str()) {
+                        Ok(name)
+                    } else {
+                        Err("invalid_request")
+                    }
+                })?;
                 self.store.acquire(AcquireInput {
-                    request_id: id.to_owned(),
+                    request_id: id,
                     requester_id,
                     tag,
                     duration_ns,
-                    wait_mode,
-                    wait_timeout_ns,
-                    notify_webhook: optional_string(d, "notify_webhook", valid_webhook_url)?,
-                    notify_sanctuary_holder: optional_string(d, "notify_sanctuary_holder", |s| {
-                        !s.is_empty() && valid_hook_name_or_clear(s)
-                    })?,
-                    notify_sanctuary_supervisor: optional_string(
-                        d,
-                        "notify_sanctuary_supervisor",
-                        |s| !s.is_empty() && valid_hook_name_or_clear(s),
-                    )?,
-                    notify_callback: optional_string(d, "notify_callback", |s| {
-                        !s.is_empty()
-                            && valid_hook_name_or_clear(s)
-                            && self.config.callbacks.contains_key(s)
-                    })?,
+                    wait_spec,
+                    notify_webhook,
+                    notify_sanctuary_holder,
+                    notify_sanctuary_supervisor,
+                    notify_callback,
                 })
             }
             "resource.add" => {
@@ -543,21 +569,17 @@ impl<S: LeaseStore> Protocol<S> {
                 let resource = str_field(d, "resource_id")?;
                 let mode = str_field(d, "mode")?;
                 let class = optional_string(d, "class", valid_lease_class)?;
-                if !valid_tag_or_resource_id(&tag) {
-                    return Err("invalid_tag");
-                }
-                if !valid_tag_or_resource_id(&resource) {
-                    return Err("invalid_resource_id");
-                }
+                let tag = Tag::try_from(tag)?;
+                let resource = ResourceId::try_from(resource)?;
                 if mode != "manual" && mode != "command" {
                     return Err("invalid_pool_mode");
                 }
                 self.store.add_resource_with_class(
-                    &tag,
+                    tag.as_str(),
                     class.as_deref(),
-                    &resource,
+                    resource.as_str(),
                     &mode,
-                    &requester,
+                    requester.as_str(),
                 )
             }
             "resource.disable" | "resource.enable" | "resource.recover" => {
@@ -576,13 +598,12 @@ impl<S: LeaseStore> Protocol<S> {
                 } else {
                     false
                 };
-                if !valid_tag_or_resource_id(&resource) {
-                    return Err("invalid_resource_id");
-                }
+                let resource = ResourceId::try_from(resource)?;
                 if recover && !confirm {
                     return Err("invalid_request");
                 }
-                self.store.set_resource(op, &resource, confirm, &requester)
+                self.store
+                    .set_resource(op, resource.as_str(), confirm, requester.as_str())
             }
             "pool.configure" => {
                 let requester_id = caller_id(d)?;
@@ -604,22 +625,29 @@ impl<S: LeaseStore> Protocol<S> {
                 {
                     return Err("invalid_request");
                 }
-                let tag = string(d, "tag")
-                    .filter(|s| valid_tag_or_resource_id(s))
-                    .ok_or("invalid_tag")?;
+                let tag = Tag::try_from(string(d, "tag").ok_or("invalid_tag")?)?;
                 let max_lease_ns = optional_int(d, "max_lease_ns")?;
                 let max_total_lease_ns = optional_int(d, "max_total_lease_ns")?;
                 let max_wait_ns = optional_int(d, "max_wait_ns")?;
                 let priority = optional_int(d, "priority")?;
                 let clear_max_active = raw(d, "max_active").is_some_and(|s| s.trim() == "null");
-                let max_active = if clear_max_active {
+                let max_active_raw = if clear_max_active {
                     None
                 } else {
                     optional_int(d, "max_active")?
                 };
-                if max_active.is_some_and(|n| n <= 0) {
-                    return Err("invalid_request");
-                }
+                let max_active = parse_max_active_patch(
+                    clear_max_active,
+                    max_active_raw.is_some(),
+                    max_active_raw.unwrap_or(0),
+                )
+                .map_err(core_error_code)?;
+                let default_webhook_url =
+                    optional_hook_patch(d, "default_webhook_url", WebhookUrl::try_from)?;
+                let default_sanctuary_supervisor =
+                    optional_hook_patch(d, "default_sanctuary_supervisor", ShortId::try_from)?;
+                let default_callback_name =
+                    optional_hook_patch(d, "default_callback_name", HookName::try_from)?;
                 self.store.configure_pool(PoolPolicyInput {
                     tag,
                     requester_id,
@@ -628,35 +656,22 @@ impl<S: LeaseStore> Protocol<S> {
                     max_wait_ns,
                     priority,
                     max_active,
-                    clear_max_active,
-                    default_webhook_url: optional_string(d, "default_webhook_url", |s| {
-                        s.is_empty() || valid_webhook_url(s)
-                    })?,
-                    default_sanctuary_supervisor: optional_string(
-                        d,
-                        "default_sanctuary_supervisor",
-                        valid_hook_name_or_clear,
-                    )?,
-                    default_callback_name: optional_string(
-                        d,
-                        "default_callback_name",
-                        valid_hook_name_or_clear,
-                    )?,
+                    default_webhook_url,
+                    default_sanctuary_supervisor,
+                    default_callback_name,
                 })
             }
             "lease.release" => {
                 require(&["lease_id"], &[])?;
-                let lease = str_field(d, "lease_id")?;
-                if !valid_lease_id(&lease) {
-                    return Err("invalid_lease_id");
-                }
-                self.store.release(&lease)
+                let lease = LeaseId::try_from(str_field(d, "lease_id")?)?;
+                self.store.release(lease.as_str())
             }
             "lease.renew" => {
                 require(&["lease_id", "duration_ns"], &["requester_id"])?;
                 let lease = str_field(d, "lease_id")?;
                 let duration = int_field(d, "duration_ns")?;
-                if !valid_lease_id(&lease) || duration <= 0 {
+                let lease = LeaseId::try_from(lease).map_err(|_| "invalid_request")?;
+                if duration <= 0 {
                     return Err("invalid_request");
                 }
                 let requester = if d.contains_key("requester_id") {
@@ -664,22 +679,25 @@ impl<S: LeaseStore> Protocol<S> {
                 } else {
                     None
                 };
-                self.store.renew(&lease, duration, requester.as_deref())
+                self.store.renew(
+                    lease.as_str(),
+                    duration,
+                    requester.as_ref().map(RequesterId::as_str),
+                )
             }
             "lease.evict" => {
                 require(&["lease_id", "requester_id"], &["reason"])?;
                 let lease = str_field(d, "lease_id")?;
                 let requester = caller_id(d).map_err(|_| "invalid_request")?;
-                if !valid_lease_id(&lease) {
-                    return Err("invalid_request");
-                }
+                let lease = LeaseId::try_from(lease).map_err(|_| "invalid_request")?;
                 let reason =
                     optional_string(d, "reason", valid_printable_reason)?.unwrap_or_default();
-                self.store.evict(&lease, &requester, &reason)
+                self.store
+                    .evict(lease.as_str(), requester.as_str(), &reason)
             }
             "eviction.list" => {
                 require(&[], &["lease_id", "limit"])?;
-                let lease = optional_string(d, "lease_id", valid_lease_id)?;
+                let lease = optional_string(d, "lease_id", |s| LeaseId::try_from(s).is_ok())?;
                 let limit = optional_int(d, "limit")?.unwrap_or(20);
                 if !(1..=100).contains(&limit) {
                     return Err("invalid_request");
@@ -702,11 +720,8 @@ impl<S: LeaseStore> Protocol<S> {
                     self.store.class_queue_status(&class)
                 } else {
                     require(&["tag"], &[])?;
-                    let tag = str_field(d, "tag")?;
-                    if !valid_tag_or_resource_id(&tag) {
-                        return Err("invalid_request");
-                    }
-                    self.store.queue_status(Some(&tag))
+                    let tag = Tag::try_from(str_field(d, "tag")?).map_err(|_| "invalid_request")?;
+                    self.store.queue_status(Some(tag.as_str()))
                 }
             }
             "audit.list" => {
@@ -723,15 +738,13 @@ impl<S: LeaseStore> Protocol<S> {
             }
             "lease.wait" | "lease.cancel" => {
                 require(&[], &[])?;
-                if !valid_request_id(id) {
-                    return Err("invalid_request_id");
-                }
+                let id = RequestId::try_from(id)?;
                 if op == "lease.cancel" {
-                    self.store.cancel(id)
+                    self.store.cancel(id.as_str())
                 } else {
                     // The store contract exposes snapshots instead of a blocking Wait method.
                     self.store.run_scheduler_pass().map_err(|e| e.wire_code())?;
-                    let status = self.store.status(Some(id), None);
+                    let status = self.store.status(Some(id.as_str()), None);
                     if !status.code.is_empty() {
                         status
                     } else {
@@ -761,43 +774,45 @@ impl<S: LeaseStore> Protocol<S> {
                     return Err("invalid_request");
                 }
                 if d.contains_key("request_id") {
-                    let request = str_field(d, "request_id")?;
-                    if !valid_request_id(&request) {
-                        return Err("invalid_request_id");
-                    }
-                    *response_id = request.clone();
-                    self.store.status(Some(&request), None)
+                    let request = RequestId::try_from(str_field(d, "request_id")?)?;
+                    *response_id = request.as_str().to_owned();
+                    self.store.status(Some(request.as_str()), None)
                 } else {
                     require(&["lease_id"], &[])?;
-                    let lease = str_field(d, "lease_id")?;
-                    if !valid_lease_id(&lease) {
-                        return Err("invalid_lease_id");
-                    }
-                    self.store.status(None, Some(&lease))
+                    let lease = LeaseId::try_from(str_field(d, "lease_id")?)?;
+                    self.store.status(None, Some(lease.as_str()))
                 }
             }
             "rbac.grant" | "rbac.revoke" => {
                 let requester = caller_id(d)?;
                 require(&["subject", "role", "scope", "requester_id"], &[])?;
-                let subject = str_field(d, "subject")?;
+                let subject = SubjectPattern::try_from(str_field(d, "subject")?)?;
                 let role = str_field(d, "role")?;
-                let scope = str_field(d, "scope")?;
-                if !validate_subject_pattern(&subject)
-                    || AuthRole::parse(&role).is_none()
-                    || !validate_scope(&scope)
-                {
+                let scope = ScopePattern::try_from(str_field(d, "scope")?)?;
+                if AuthRole::parse(&role).is_none() {
                     return Err("invalid_request");
                 }
                 if op == "rbac.grant" {
-                    self.store.grant_rbac(&subject, &role, &scope, &requester)
+                    self.store.grant_rbac(
+                        subject.as_str(),
+                        &role,
+                        scope.as_str(),
+                        requester.as_str(),
+                    )
                 } else {
-                    self.store.revoke_rbac(&subject, &role, &scope, &requester)
+                    self.store.revoke_rbac(
+                        subject.as_str(),
+                        &role,
+                        scope.as_str(),
+                        requester.as_str(),
+                    )
                 }
             }
             "rbac.list" => {
                 require(&[], &["subject", "scope"])?;
-                let subject = optional_string(d, "subject", validate_subject_pattern)?;
-                let scope = optional_string(d, "scope", validate_scope)?;
+                let subject =
+                    optional_string(d, "subject", |s| SubjectPattern::try_from(s).is_ok())?;
+                let scope = optional_string(d, "scope", |s| ScopePattern::try_from(s).is_ok())?;
                 self.store.rbac_list(subject.as_deref(), scope.as_deref())
             }
             _ => return Err("unknown_operation"),
@@ -811,37 +826,8 @@ impl<S: LeaseStore> Protocol<S> {
         id: &str,
         cancel: &CancellationToken,
     ) -> Result<TerminalEvent, &'static str> {
-        let mut events = self.store.subscribe_events();
-        loop {
-            if cancel.is_cancelled() {
-                return Err("daemon_unavailable");
-            }
-            let store = self.store.clone();
-            let request_id = id.to_owned();
-            let (event, queued) =
-                tokio::task::spawn_blocking(move || store.event_snapshot(&request_id))
-                    .await
-                    .map_err(|_| "storage_unavailable")?
-                    .map_err(|e| e.wire_code())?;
-            if let Some(event) = event {
-                return Ok(event);
-            }
-            if !queued {
-                return Err("result_unknown");
-            }
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err("daemon_unavailable"),
-                    event = events.recv() => match event {
-                        Ok(event) if event.request_id == id => return Ok(event),
-                        Ok(_) => continue,
-                        Err(broadcast::error::RecvError::Lagged(_)) => break,
-                        Err(broadcast::error::RecvError::Closed) => return Err("result_unknown"),
-                    }
-                }
-            }
-        }
+        let permits = crate::server::blocking_pool();
+        crate::server::wait_for_terminal(&self.store, id, &permits, cancel).await
     }
 
     pub async fn complete_wait(

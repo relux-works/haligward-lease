@@ -1,8 +1,8 @@
 //! Concrete `ServeHook` wiring `haligward-lease serve` to `haligward-lease-server`.
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +14,10 @@ use haligward_lease_server::{
     validate_callbacks,
 };
 use haligward_lease_wire::format_utc_nanos;
+use zeroize::Zeroizing;
 
 use crate::hooks::{ServeConfig, ServeHook, parse_go_duration};
+use crate::local_fs::{open_parent, open_read_at};
 use crate::session_cache::now_unix;
 use crate::transport::Cancellation;
 
@@ -99,50 +101,22 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn check_ancestors_no_user_symlink(path: &Path) -> Result<(), &'static str> {
-    let mut cur = PathBuf::new();
-    let mut comps: Vec<Component<'_>> = path.components().collect();
-    if comps.pop().is_none() {
-        return Err("invalid_request");
-    }
-    for comp in comps {
-        cur.push(comp.as_os_str());
-        if matches!(comp, Component::RootDir | Component::CurDir | Component::ParentDir) {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(&cur).map_err(|_| "invalid_request")?;
-        if meta.file_type().is_symlink() && meta.uid() != 0 {
-            return Err("invalid_request");
-        }
-    }
-    Ok(())
-}
-
-fn read_webhook_secret_bounded(path: &Path) -> Result<Vec<u8>, &'static str> {
-    check_ancestors_no_user_symlink(path)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).custom_flags(
-        (nix::fcntl::OFlag::O_NOFOLLOW
-            | nix::fcntl::OFlag::O_NONBLOCK
-            | nix::fcntl::OFlag::O_CLOEXEC)
-            .bits(),
-    );
-    let file = opts.open(path).map_err(|_| "invalid_request")?;
+fn read_webhook_secret_bounded(path: &Path) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+    let (dir, leaf) = open_parent(path, None).map_err(|_| "invalid_request")?;
+    let file = open_read_at(&dir, leaf).map_err(|_| "invalid_request")?;
     let meta = file.metadata().map_err(|_| "invalid_request")?;
     if !meta.is_file()
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-        || (meta.permissions().mode() & 0o077 != 0)
+        || meta.nlink() != 1
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
     {
         return Err("invalid_request");
     }
-    let cap = usize::try_from(meta.len().min((MAX_WEBHOOK_SECRET_BYTES + 1) as u64))
-        .unwrap_or(MAX_WEBHOOK_SECRET_BYTES + 1);
-    let mut buf = Vec::with_capacity(cap);
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_WEBHOOK_SECRET_BYTES + 1));
     file.take((MAX_WEBHOOK_SECRET_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|_| "invalid_request")?;
     if buf.len() > MAX_WEBHOOK_SECRET_BYTES {
-        buf.fill(0);
         return Err("invalid_request");
     }
     while matches!(buf.last(), Some(b'\r' | b'\n')) {
@@ -192,7 +166,7 @@ pub fn build_server_config(cfg: &ServeConfig) -> Result<ServerConfig, &'static s
 
     if !cfg.get("webhook-secret-file").is_empty() {
         let secret = read_webhook_secret_bounded(Path::new(cfg.get("webhook-secret-file")))?;
-        out.webhook_secret = Some(secret.into());
+        out.webhook_secret = Some(secret);
     }
 
     let mut callbacks = BTreeMap::new();
@@ -219,9 +193,8 @@ pub fn build_server_config(cfg: &ServeConfig) -> Result<ServerConfig, &'static s
         let (ed_map, default_ed) = if ed_pubs.is_empty() {
             (BTreeMap::new(), None)
         } else {
-            let mut map = load_ed25519_public_key_map(ed_pubs).map_err(|_| "invalid_request")?;
-            let default_key = map.remove("");
-            (map, default_key)
+            let ring = load_ed25519_public_key_map(ed_pubs).map_err(|_| "invalid_request")?;
+            (ring.named, ring.default)
         };
         let verifier = MultiKeyJwsVerifier::new(
             hmac.as_deref().map(Vec::as_slice),
@@ -235,4 +208,38 @@ pub fn build_server_config(cfg: &ServeConfig) -> Result<ServerConfig, &'static s
     }
 
     Ok(out)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{OpenOptionsExt, symlink},
+    };
+
+    #[test]
+    fn webhook_secret_refuses_parent_traversal_and_hardlinks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::Builder::new().tempdir_in("/tmp")?;
+        let secret = dir.path().join("secret");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&secret)?
+            .write_all(b"fixture-secret\r\n")?;
+        assert_eq!(&*read_webhook_secret_bounded(&secret)?, b"fixture-secret");
+
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub)?;
+        assert!(read_webhook_secret_bounded(&sub.join("../secret")).is_err());
+        let alias = dir.path().join("alias");
+        symlink(&sub, &alias)?;
+        assert!(read_webhook_secret_bounded(&alias.join("../secret")).is_err());
+
+        fs::hard_link(&secret, dir.path().join("other-name"))?;
+        assert!(read_webhook_secret_bounded(&secret).is_err());
+        Ok(())
+    }
 }

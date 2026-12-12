@@ -1,33 +1,34 @@
 //! Private Unix JSON-Lines transport and instance ownership.
 #![forbid(unsafe_code)]
 
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use haligward_lease_wire::MAX_FRAME_BYTES;
+use rustix::fs::{self as unix, AtFlags, FileType, Mode, OFlags, Stat};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::fs_safe::{self, PRIVATE, same_file, stat_at};
 use crate::protocol::{Protocol, refusal, terminal_wire_event};
+use crate::server::{blocking_pool, request_blocking, wait_for_terminal};
 use crate::store_api::LeaseStore;
 
 fn denied(code: &str) -> io::Error {
     io::Error::other(code)
 }
 
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-fn owned_socket(meta: &Metadata, uid: u32) -> bool {
-    meta.file_type().is_socket() && meta.uid() == uid && meta.mode() & 0o7777 == 0o600
+fn owned_socket(meta: &Stat, uid: u32) -> bool {
+    FileType::from_raw_mode(meta.st_mode) == FileType::Socket
+        && meta.st_uid == uid
+        && Mode::from_raw_mode(meta.st_mode) == PRIVATE
 }
 
 /// Tests can exercise the same check with an explicit expected UID.
@@ -40,27 +41,53 @@ pub fn check_peer_uid(stream: &UnixStream, owner_uid: u32) -> io::Result<()> {
 }
 
 pub fn ensure_private_directory(path: &Path, uid: u32) -> io::Result<()> {
-    // Inspect all components; macOS /tmp and /var aliases are canonicalized by callers.
-    let parent = path.parent().ok_or_else(|| denied("unsafe_state_path"))?;
-    let canonical_parent = fs::canonicalize(parent)?;
-    if canonical_parent != parent {
-        return Err(denied("unsafe_state_path"));
+    fs_safe::ensure_private_dir(path, uid).map(|_| ())
+}
+
+struct SocketPath {
+    parent: File,
+    name: OsString,
+}
+
+impl SocketPath {
+    fn stat(&self) -> io::Result<Stat> {
+        stat_at(&self.parent, &self.name)
     }
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(path)?
+
+    fn unlink(&self) -> io::Result<()> {
+        Ok(unix::unlinkat(&self.parent, &self.name, AtFlags::empty())?)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn set_private(&self) -> io::Result<()> {
+        Ok(unix::chmodat(
+            &self.parent,
+            &self.name,
+            PRIVATE,
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_private(&self) -> io::Result<()> {
+        // Linux chmodat lacks no-follow support in rustix. Pin the socket
+        // itself with O_PATH before changing the mode through its descriptor.
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let fd = unix::openat(
+            &self.parent,
+            &self.name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if FileType::from_raw_mode(unix::fstat(&fd)?.st_mode) != FileType::Socket {
+            return Err(denied("unsafe_state_path"));
         }
-        Err(e) => return Err(e),
+        std::fs::set_permissions(
+            format!("/proc/self/fd/{}", fd.as_raw_fd()),
+            std::fs::Permissions::from_mode(0o600),
+        )
     }
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
-        return Err(denied("unsafe_state_path"));
-    }
-    if meta.mode() & 0o7777 != 0o700 {
-        return Err(denied("permissions_invalid"));
-    }
-    Ok(())
 }
 
 pub struct BoundUnixServer {
@@ -70,19 +97,19 @@ pub struct BoundUnixServer {
 
 /// Owns the lock until the listening socket and its workers have stopped.
 pub struct SocketOwnership {
-    path: PathBuf,
-    socket_meta: Metadata,
+    socket: Arc<SocketPath>,
+    socket_meta: Stat,
     _lock: File,
 }
 
 impl Drop for SocketOwnership {
     fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.path)
+        if let Ok(meta) = self.socket.stat()
             && same_file(&meta, &self.socket_meta)
-            && meta.file_type().is_socket()
-            && meta.uid() == self.socket_meta.uid()
+            && FileType::from_raw_mode(meta.st_mode) == FileType::Socket
+            && meta.st_uid == self.socket_meta.st_uid
         {
-            let _ = fs::remove_file(&self.path);
+            let _ = self.socket.unlink();
         }
         // Keep the lock inode: unlinking it can let two processes lock different files.
     }
@@ -108,59 +135,51 @@ pub fn validate_paths(path: &Path, state_dir: &Path) -> io::Result<()> {
         {
             return Err(denied("unsafe_state_path"));
         }
-        for ancestor in candidate.ancestors() {
-            match fs::symlink_metadata(ancestor) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    return Err(denied("unsafe_state_path"));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err(denied("unsafe_state_path")),
-            }
+        match fs_safe::open_dir_no_symlinks(candidate) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(denied("unsafe_state_path")),
         }
     }
     Ok(())
 }
 
 struct StaleBackup {
-    path: PathBuf,
-    backup: PathBuf,
+    socket: Arc<SocketPath>,
+    backup: String,
 }
 impl Drop for StaleBackup {
     fn drop(&mut self) {
-        // Restore the old inode only if no replacement exists. Keep the backup if restoration fails.
-        if self.path.symlink_metadata().is_err() && fs::hard_link(&self.backup, &self.path).is_err()
-        {
-            return;
+        // linkat never replaces a new socket. Keep the backup on any other error.
+        let dir = &self.socket.parent;
+        match unix::linkat(dir, &self.backup, dir, &self.socket.name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {
+                let _ = unix::unlinkat(dir, &self.backup, AtFlags::empty());
+            }
+            Err(_) => {}
         }
-        let _ = fs::remove_file(&self.backup);
     }
 }
 
 fn backup_stale(
-    path: &Path,
-    original: &Metadata,
-    unlink: impl FnOnce(&Path) -> io::Result<()>,
+    socket: &Arc<SocketPath>,
+    original: &Stat,
+    unlink: impl FnOnce(&SocketPath) -> io::Result<()>,
 ) -> io::Result<StaleBackup> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| denied("socket_stale_uncertain"))?;
-    let backup = parent.join(format!(
-        ".stale-{}",
-        hex::encode(rand::random::<[u8; 16]>())
-    ));
-    fs::hard_link(path, &backup).map_err(|_| denied("socket_stale_uncertain"))?;
+    let uncertain = |_| denied("socket_stale_uncertain");
+    let backup = format!(".stale-{}", hex::encode(rand::random::<[u8; 16]>()));
+    let dir = &socket.parent;
+    unix::linkat(dir, &socket.name, dir, &backup, AtFlags::empty())
+        .map_err(|_| denied("socket_stale_uncertain"))?;
     let guard = StaleBackup {
-        path: path.to_owned(),
+        socket: socket.clone(),
         backup,
     };
-    if !same_file(
-        original,
-        &fs::symlink_metadata(&guard.backup).map_err(|_| denied("socket_stale_uncertain"))?,
-    ) {
+    let saved = stat_at(dir, OsStr::new(&guard.backup)).map_err(uncertain)?;
+    if !same_file(original, &saved) || !same_file(original, &socket.stat().map_err(uncertain)?) {
         return Err(denied("socket_stale_uncertain"));
     }
-    unlink(path).map_err(|_| denied("socket_stale_uncertain"))?;
+    unlink(socket).map_err(uncertain)?;
     Ok(guard)
 }
 
@@ -169,6 +188,7 @@ fn backup_stale(
 /// Dropping before `finish_bind` restores the original stale socket inode.
 pub struct PreparedUnixBind {
     path: PathBuf,
+    socket: Arc<SocketPath>,
     uid: u32,
     lock: File,
     stale_backup: Option<StaleBackup>,
@@ -176,30 +196,43 @@ pub struct PreparedUnixBind {
 
 impl PreparedUnixBind {
     pub fn finish_bind(self) -> io::Result<BoundUnixServer> {
-        self.finish_bind_with_permissions(|path| {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        })
+        self.finish_bind_with_permissions(SocketPath::set_private)
     }
 
     fn finish_bind_with_permissions(
         self,
-        set_permissions: impl FnOnce(&Path) -> io::Result<()>,
+        set_permissions: impl FnOnce(&SocketPath) -> io::Result<()>,
     ) -> io::Result<BoundUnixServer> {
         let PreparedUnixBind {
             path,
+            socket,
             uid,
             lock,
             stale_backup,
         } = self;
+        // bind(2) takes a path. Recheck the pinned parent before binding and
+        // perform all subsequent inspection and cleanup relative to its fd.
+        let (parent, _) = fs_safe::parent_leaf(&path)?;
+        if !same_file(
+            &unix::fstat(&socket.parent)?,
+            &unix::fstat(fs_safe::open_dir_no_symlinks(parent)?)?,
+        ) {
+            return Err(denied("unsafe_state_path"));
+        }
         let listener = UnixListener::bind(&path)?;
-        let socket_meta = fs::symlink_metadata(&path)?;
+        let socket_meta = socket.stat()?;
+        if FileType::from_raw_mode(socket_meta.st_mode) != FileType::Socket
+            || socket_meta.st_uid != uid
+        {
+            return Err(denied("unsafe_state_path"));
+        }
         let ownership = SocketOwnership {
-            path: path.clone(),
+            socket,
             socket_meta,
             _lock: lock,
         };
-        set_permissions(&path)?;
-        let current = fs::symlink_metadata(&path)?;
+        set_permissions(&ownership.socket)?;
+        let current = ownership.socket.stat()?;
         if !same_file(&current, &ownership.socket_meta) || !owned_socket(&current, uid) {
             return Err(denied("unsafe_state_path"));
         }
@@ -214,52 +247,51 @@ impl PreparedUnixBind {
 pub async fn prepare_bind(path: &Path, state_dir: &Path) -> io::Result<PreparedUnixBind> {
     validate_paths(path, state_dir)?;
     let uid = nix::unistd::geteuid().as_raw();
-    let parent = path.parent().ok_or_else(|| denied("unsafe_state_path"))?;
-    ensure_private_directory(state_dir, uid)?;
-    ensure_private_directory(parent, uid)?;
-    let lock_path = state_dir.join("service.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&lock_path)?;
-    let meta = lock.metadata()?;
-    let named_meta = fs::symlink_metadata(&lock_path)?;
-    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 || !same_file(&meta, &named_meta) {
+    let (parent, name) = fs_safe::parent_leaf(path)?;
+    let state = fs_safe::ensure_private_dir(state_dir, uid)?;
+    let socket = Arc::new(SocketPath {
+        parent: fs_safe::ensure_private_dir(parent, uid)?,
+        name: name.to_owned(),
+    });
+    let lock_name = OsStr::new("service.lock");
+    let flags =
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let lock = File::from(unix::openat(&state, lock_name, flags, PRIVATE)?);
+    let meta = unix::fstat(&lock)?;
+    fs_safe::check_file_0600(&meta, uid)?;
+    if !same_file(&meta, &stat_at(&state, lock_name)?) {
         return Err(denied("unsafe_state_path"));
-    }
-    if meta.mode() & 0o7777 != 0o600 {
-        return Err(denied("permissions_invalid"));
     }
     lock.try_lock().map_err(|_| denied("instance_running"))?;
     let mut stale_backup = None;
-    match fs::symlink_metadata(path) {
+    match socket.stat() {
         Ok(original) => {
-            if !original.file_type().is_socket() || original.uid() != uid {
+            if FileType::from_raw_mode(original.st_mode) != FileType::Socket
+                || original.st_uid != uid
+            {
                 return Err(denied("unsafe_state_path"));
             }
-            if original.mode() & 0o7777 != 0o600 {
+            if Mode::from_raw_mode(original.st_mode) != PRIVATE {
                 return Err(denied("permissions_invalid"));
             }
             match tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(path)).await {
                 Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {}
                 _ => return Err(denied("socket_stale_uncertain")),
             }
-            let current =
-                fs::symlink_metadata(path).map_err(|_| denied("socket_stale_uncertain"))?;
+            let current = socket
+                .stat()
+                .map_err(|_| denied("socket_stale_uncertain"))?;
             if !same_file(&original, &current) || !owned_socket(&current, uid) {
                 return Err(denied("socket_stale_uncertain"));
             }
-            stale_backup = Some(backup_stale(path, &original, |path| fs::remove_file(path))?);
+            stale_backup = Some(backup_stale(&socket, &original, SocketPath::unlink)?);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     Ok(PreparedUnixBind {
         path: path.to_owned(),
+        socket,
         uid,
         lock,
         stale_backup,
@@ -270,11 +302,11 @@ pub async fn bind(path: &Path, state_dir: &Path) -> io::Result<BoundUnixServer> 
     prepare_bind(path, state_dir).await?.finish_bind()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 async fn bind_with_permissions(
     path: &Path,
     state_dir: &Path,
-    set_permissions: impl FnOnce(&Path) -> io::Result<()>,
+    set_permissions: impl FnOnce(&SocketPath) -> io::Result<()>,
 ) -> io::Result<BoundUnixServer> {
     prepare_bind(path, state_dir)
         .await?
@@ -339,6 +371,16 @@ pub async fn serve_connection<S: LeaseStore>(
     owner_uid: u32,
     cancel: CancellationToken,
 ) -> io::Result<()> {
+    serve_connection_with_permits(stream, protocol, owner_uid, cancel, blocking_pool()).await
+}
+
+async fn serve_connection_with_permits<S: LeaseStore>(
+    stream: UnixStream,
+    protocol: Arc<Protocol<S>>,
+    owner_uid: u32,
+    cancel: CancellationToken,
+    blocking_permits: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     if check_peer_uid(reader.get_ref(), owner_uid).is_err() {
         write_json(
@@ -350,7 +392,15 @@ pub async fn serve_connection<S: LeaseStore>(
         return Ok(());
     }
     loop {
-        let frame = tokio::select! { biased; _ = cancel.cancelled() => return Ok(()), frame = read_frame(&mut reader) => frame? };
+        // Bound idle peers and partial frames, never a queued lease or its event.
+        let frame = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader)) => match frame {
+                Ok(frame) => frame?,
+                Err(_) => return Ok(()),
+            },
+        };
         let bytes = match frame {
             Frame::Complete(bytes) => bytes,
             Frame::Eof => return Ok(()),
@@ -365,28 +415,26 @@ pub async fn serve_connection<S: LeaseStore>(
             }
         };
         let worker_protocol = protocol.clone();
-        let (response, malformed) = tokio::task::spawn_blocking(move || {
+        let (response, malformed) = request_blocking(&blocking_permits, &cancel, move || {
             worker_protocol.handle_authenticated_json(&bytes, "", false)
         })
-        .await
-        .map_err(io::Error::other)?;
+        .await?;
         write_json(reader.get_mut(), &response, &cancel).await?;
         if response.state == "queued"
             && matches!(response.op.as_str(), "lease.acquire" | "lease.wait")
         {
             let id = response.request_id.as_deref().unwrap_or("");
-            let wait = protocol.wait_for_terminal(id, &cancel);
+            let wait = wait_for_terminal(&protocol.store, id, &blocking_permits, &cancel);
             // A clean read-half EOF also occurs for SHUT_WR: the peer can still read its result.
             let event = wait.await;
             match event {
                 Ok(event) => {
                     let outcome = {
                         let store = protocol.store.clone();
-                        tokio::task::spawn_blocking(move || {
+                        request_blocking(&blocking_permits, &cancel, move || {
                             terminal_wire_event(store.as_ref(), event)
                         })
-                        .await
-                        .map_err(io::Error::other)?
+                        .await?
                     };
                     match outcome {
                         Ok(event) => write_json(reader.get_mut(), &event, &cancel).await?,
@@ -412,6 +460,15 @@ pub async fn serve<S: LeaseStore>(
     protocol: Arc<Protocol<S>>,
     cancel: CancellationToken,
 ) -> io::Result<()> {
+    serve_with_permits(listener, protocol, cancel, blocking_pool()).await
+}
+
+pub(crate) async fn serve_with_permits<S: LeaseStore>(
+    listener: UnixListener,
+    protocol: Arc<Protocol<S>>,
+    cancel: CancellationToken,
+    blocking_permits: Arc<tokio::sync::Semaphore>,
+) -> io::Result<()> {
     let uid = nix::unistd::geteuid().as_raw();
     let mut workers = JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -424,7 +481,11 @@ pub async fn serve<S: LeaseStore>(
                 Ok((stream, _)) => {
                     if let Ok(permit) = permits.clone().try_acquire_owned() {
                         let protocol = protocol.clone(); let cancel = cancel.child_token();
-                        workers.spawn(async move { let _permit = permit; serve_connection(stream, protocol, uid, cancel).await });
+                        let blocking_permits = blocking_permits.clone();
+                        workers.spawn(async move {
+                            let _permit = permit;
+                            serve_connection_with_permits(stream, protocol, uid, cancel, blocking_permits).await
+                        });
                     }
                 },
                 Err(e) if transient_accept_error(&e) => {
@@ -454,9 +515,11 @@ pub fn transient_accept_error(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     fn root() -> Result<tempfile::TempDir, io::Error> {
@@ -480,13 +543,17 @@ mod tests {
         let listener = UnixListener::bind(&socket)?;
         drop(listener);
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-        let original = fs::symlink_metadata(&socket)?;
+        let anchored = Arc::new(SocketPath {
+            parent: fs_safe::open_dir_no_symlinks(&state)?,
+            name: "service.sock".into(),
+        });
+        let original = anchored.stat()?;
         let failed =
             bind_with_permissions(&socket, &state, |_| Err(denied("permissions_invalid"))).await;
         assert!(failed.is_err());
-        assert!(same_file(&original, &fs::symlink_metadata(&socket)?));
+        assert!(same_file(&original, &anchored.stat()?));
         let bound = bind(&socket, &state).await?;
-        assert!(!same_file(&original, &fs::symlink_metadata(&socket)?));
+        assert!(!same_file(&original, &anchored.stat()?));
         drop(bound);
         assert!(!socket.exists());
         Ok(())
@@ -500,11 +567,15 @@ mod tests {
         let listener = UnixListener::bind(&socket)?;
         drop(listener);
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-        let original = fs::symlink_metadata(&socket)?;
+        let anchored = Arc::new(SocketPath {
+            parent: fs_safe::open_dir_no_symlinks(&state)?,
+            name: "service.sock".into(),
+        });
+        let original = anchored.stat()?;
         for remove_first in [false, true] {
-            let failed = backup_stale(&socket, &original, |path| {
+            let failed = backup_stale(&anchored, &original, |path| {
                 if remove_first {
-                    fs::remove_file(path)?;
+                    path.unlink()?;
                 }
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             });
@@ -512,13 +583,13 @@ mod tests {
                 failed.err().map(|e| e.to_string()).as_deref(),
                 Some("socket_stale_uncertain")
             );
-            assert!(same_file(&original, &fs::symlink_metadata(&socket)?));
+            assert!(same_file(&original, &anchored.stat()?));
             assert_eq!(fs::read_dir(&state)?.count(), 1);
         }
-        let guard = backup_stale(&socket, &original, |path| fs::remove_file(path))?;
+        let guard = backup_stale(&anchored, &original, SocketPath::unlink)?;
         assert!(!socket.exists());
         drop(guard);
-        assert!(same_file(&original, &fs::symlink_metadata(&socket)?));
+        assert!(same_file(&original, &anchored.stat()?));
         Ok(())
     }
 }

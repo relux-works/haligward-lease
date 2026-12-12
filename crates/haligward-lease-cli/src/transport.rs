@@ -242,6 +242,7 @@ async fn read_frame(
 /// Optional role inspection, cancellable during both headers and body reads.
 /// Failure to inspect does not prevent the authenticated RPC from being attempted.
 pub fn inspect_identity(base: &str, token: &str, cancel: &Cancellation) -> Option<Value> {
+    haligward_lease_server::tls::ensure_crypto_provider();
     let rt = runtime().ok()?;
     rt.block_on(async {
         let probe = async {
@@ -278,6 +279,7 @@ pub struct HttpClient {
 }
 impl HttpClient {
     pub fn new(base_url: &str, token: &str) -> Self {
+        haligward_lease_server::tls::ensure_crypto_provider();
         Self {
             base_url: base_url.into(),
             token: token.into(),

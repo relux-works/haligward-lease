@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
-use haligward_lease_core::{PoolMode, ResourceSnapshot, ResourceState};
+use haligward_lease_core::{
+    FencingToken, LeaseFencingToken, PoolMode, ResourceSnapshot, ResourceState,
+};
 use haligward_lease_wire::{Grant, LeaseRecord, RequestRecord, ResourceRecord};
 use rand::RngCore;
 use rusqlite::{Connection, Params, TransactionBehavior, params, types::ValueRef};
@@ -14,7 +16,10 @@ use tokio::sync::{broadcast, watch};
 use crate::clock::{Clock, ClockError, ClockSample, read_clock_sample};
 use crate::config::ServerConfig;
 use crate::notify::Notifier;
-use crate::store_api::*;
+use crate::store_api::{
+    AcquireInput, LeaseStore, PendingEvictionJob, PoolPolicyInput, ResolvedAuthTarget, StoreError,
+    StoreOutcome, TerminalEvent,
+};
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 pub(crate) type Data = Map<String, Value>;
@@ -150,7 +155,11 @@ pub(crate) fn lease(db: &Connection, id: &str) -> Result<Option<Lease>> {
         [id],
     )?
     .pop()
-    .map(decode)
+    .map(|row| {
+        let item: Lease = decode(row)?;
+        LeaseFencingToken::parse(item.fencing_token).map_err(|_| StoreError::StorageUnavailable)?;
+        Ok(item)
+    })
     .transpose()
 }
 pub(crate) fn resource(db: &Connection, id: &str) -> Result<Option<ResourceRecord>> {
@@ -173,7 +182,9 @@ pub(crate) fn resource_snapshot(r: &ResourceRecord) -> Result<ResourceSnapshot> 
     Ok(ResourceSnapshot {
         mode,
         state,
-        fencing_token: r.fencing_token,
+        fencing_token: FencingToken::value(
+            FencingToken::parse(r.fencing_token).map_err(|_| StoreError::StorageUnavailable)?,
+        ),
     })
 }
 pub(crate) fn resource_state(state: ResourceState) -> &'static str {
@@ -251,13 +262,16 @@ pub(crate) fn audit(db: &Connection, sample: &ClockSample, a: Audit<'_>) -> Resu
         legacy = false;
     }
     let (kind, component, cause, ref_kind, ref_id) = match a.cause {
-        Some((cause, kind, id)) => (
-            "system",
-            Some("scheduler"),
-            Some(cause),
-            Some(kind),
-            Some(id),
-        ),
+        Some((cause, kind, id)) => {
+            // Preserve auditability for legacy pre-128-byte resource IDs without violating
+            // the schema's `length(CAST(cause_ref_id AS BLOB)) BETWEEN 1 AND 128` CHECK.
+            let (rk, ri) = if !id.is_empty() && id.len() <= 128 {
+                (Some(kind), Some(id))
+            } else {
+                (None, None)
+            };
+            ("system", Some("scheduler"), Some(cause), rk, ri)
+        }
         None => ("caller", None, None, None, None),
     };
     db.execute("INSERT INTO audit(at,operation,actor_kind,actor_component,cause,cause_ref_kind,cause_ref_id,origin,request_id,requester_id,holder_id,legacy_unattributed,target_id,result_code,from_state,to_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",

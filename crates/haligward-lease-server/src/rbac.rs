@@ -1,7 +1,7 @@
 //! Persistent grants and authorization target lookup for the authentication layer.
 use haligward_lease_core::evaluate_rbac_revoke_checked;
 use haligward_lease_wire::{
-    AuthRole, Grant, parse_strict_json_string, valid_lease_id, valid_request_id,
+    AuthRole, Grant, core_error_code, parse_strict_json_string, valid_lease_id, valid_request_id,
     valid_requester_id, valid_tag_or_resource_id, validate_scope, validate_subject_pattern,
 };
 use rusqlite::{Connection, params};
@@ -135,7 +135,7 @@ pub(crate) fn revoke(
         let removed =
             match evaluate_rbac_revoke_checked(exists, role == "admin" && scope == "*", count) {
                 Ok(b) => b,
-                Err(e) => return Ok(StoreOutcome::error(e.as_str())),
+                Err(e) => return Ok(StoreOutcome::error(core_error_code(e))),
             };
         if removed {
             db.execute(

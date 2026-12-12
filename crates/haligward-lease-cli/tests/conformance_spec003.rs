@@ -1,9 +1,10 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 mod common;
 use common::{HttpFixture, TestResult, args};
 use haligward_lease_cli::{
     service_lifecycle::*,
-    service_ops::{self, ServicePlatform},
+    service_ops::{self, BootoutOutcome, ServicePlatform},
     session_cache::*,
     sso_admin_cmd,
     sso_auth_cmd::{self, LoginExecutor},
@@ -72,6 +73,7 @@ fn c3_05_login_cached_superadmin_daily_admin_logout() -> TestResult {
         }
     })?;
     let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let file = dir.path().join("sessions.json");
     let path = file.to_str().ok_or("invalid test path")?;
     let signer = Signer {
@@ -286,6 +288,7 @@ fn sso_administration_and_invite_routes() -> TestResult {
         (200, json!({"ok":true,"identities":[]}))
     })?;
     let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let file = dir.path().join("sessions.json");
     let path = file.to_str().ok_or("path")?;
     save_cached_session(
@@ -405,6 +408,10 @@ impl ServicePlatform for Platform {
         self.calls.borrow_mut().push(args(a));
         Ok("state = running\npid = 4242\n".into())
     }
+    fn bootout(&self, target: &str) -> BootoutOutcome {
+        self.calls.borrow_mut().push(args(&["bootout", target]));
+        BootoutOutcome::Unloaded
+    }
     fn health(&self, _: &str) -> Result<Value, &'static str> {
         Ok(
             json!({"status":"ok","ok":true,"auth":{"provider":"seallink","service_id":"haligward-lease.local"}}),
@@ -416,13 +423,13 @@ impl ServicePlatform for Platform {
 }
 #[test]
 fn c3_06_mocked_aqua_install_status_uninstall() -> TestResult {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in("/tmp")?;
     let bin = root.path().join(".local/bin/haligward-lease");
     fs::create_dir_all(bin.parent().ok_or("parent")?)?;
     fs::write(&bin, b"fixture executable")?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
     let p = Platform {
-        root: root.path().into(),
+        root: root.path().canonicalize()?,
         os: "darwin",
         calls: RefCell::new(vec![]),
     };

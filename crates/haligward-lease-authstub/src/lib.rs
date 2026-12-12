@@ -11,12 +11,13 @@ pub mod verifier;
 
 pub use haligward_lease_wire::auth::*;
 pub use jws::{
-    ALG_EDDSA, ALG_HS256, MAX_TOKEN_BYTES, MIN_HMAC_SECRET_BYTES, RECOMMENDED_HMAC_SECRET_BYTES,
-    SignOptions, sign_ed25519, sign_hs256, validate_key_id,
+    ALG_EDDSA, ALG_HS256, JwsAlg, MAX_TOKEN_BYTES, MIN_HMAC_SECRET_BYTES,
+    RECOMMENDED_HMAC_SECRET_BYTES, SignOptions, sign_ed25519, sign_hs256, validate_key_id,
 };
 pub use keys::{
-    generate_ed25519_keypair, load_ed25519_private_key_pem, load_ed25519_public_key_map,
-    load_ed25519_public_key_pem, load_hmac_secret_file, write_ed25519_keypair_pem,
+    Ed25519KeyRing, generate_ed25519_keypair, load_ed25519_private_key_pem,
+    load_ed25519_public_key_map, load_ed25519_public_key_pem, load_hmac_secret_file,
+    write_ed25519_keypair_pem,
 };
 pub use verifier::{Clock, MultiKeyJwsVerifier};
 

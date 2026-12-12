@@ -1,12 +1,15 @@
 //! State-directory resolution and filesystem preflight.
 //!
 //! The SQLite store must only be opened after these checks have succeeded.
-use std::fs;
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 use nix::unistd::{Uid, User};
+use rustix::fs::{self as unix, AtFlags, Stat};
+
+use crate::fs_safe::{self, stat_at};
 
 use crate::config::ServerConfig;
 use crate::store_api::StoreError;
@@ -48,9 +51,14 @@ pub fn resolve_state_dir(config: &ServerConfig) -> Result<PathBuf> {
 /// Select a legacy directory without following its final component.
 pub fn default_state_dir(home: &Path) -> Result<PathBuf> {
     let preferred = home.join(".haligward-lease");
+    let parent = match fs_safe::open_dir_no_symlinks(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == ErrorKind::NotFound => return absolute(&preferred),
+        Err(_) => return Err(unsafe_path()),
+    };
     for name in [".haligward-lease", ".archon-lease", ".swarma-lease"] {
         let candidate = home.join(name);
-        match fs::symlink_metadata(&candidate) {
+        match stat_at(&parent, OsStr::new(name)) {
             Ok(_) => return absolute(&candidate),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(unsafe_path()),
@@ -70,9 +78,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     let mut result = PathBuf::new();
     for component in input.components() {
         match component {
-            Component::ParentDir => {
-                result.pop();
-            }
+            Component::ParentDir => return Err(unsafe_path()),
             Component::CurDir => {}
             other => result.push(other.as_os_str()),
         }
@@ -83,53 +89,32 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 /// Reject symlinks in every component, create a missing final directory, and
 /// require ownership and exact private permissions on the state directory.
 pub fn ensure_state_dir(path: &Path, owner_uid: u32) -> Result<()> {
-    let path = absolute(path)?;
-    let mut current = PathBuf::new();
-    let components: Vec<_> = path.components().collect();
-    for (index, component) in components.iter().enumerate() {
-        current.push(component.as_os_str());
-        let last = index + 1 == components.len();
-        let metadata = match fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound && last => {
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                match builder.create(&current) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                    Err(_) => return Err(unsafe_path()),
-                }
-                fs::symlink_metadata(&current).map_err(|_| unsafe_path())?
-            }
-            Err(_) => return Err(unsafe_path()),
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(unsafe_path());
-        }
-        if last && metadata.uid() != owner_uid {
-            return Err(unsafe_path());
-        }
-        if last && metadata.mode() & 0o7777 != 0o700 {
-            return Err(StoreError::Startup("permissions_invalid".into()));
-        }
-    }
-    Ok(())
+    state_directory(path, owner_uid).map(|_| ())
 }
 
-/// Verify a database or SQLite sidecar before it is opened.
+fn preflight_error(error: std::io::Error) -> StoreError {
+    if error.to_string() == "permissions_invalid" {
+        StoreError::Startup("permissions_invalid".into())
+    } else {
+        unsafe_path()
+    }
+}
+
+fn state_directory(path: &Path, uid: u32) -> Result<File> {
+    fs_safe::ensure_private_dir(&absolute(path)?, uid).map_err(preflight_error)
+}
+
+/// Verify a database or SQLite sidecar, including its single-link invariant.
 pub fn check_owned_file(path: &Path, owner_uid: u32) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).map_err(|_| unsafe_path())?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.uid() != owner_uid {
-        return Err(unsafe_path());
-    }
-    if metadata.mode() & 0o7777 != 0o600 {
-        return Err(StoreError::Startup("permissions_invalid".into()));
-    }
-    Ok(())
+    let (parent, name) = fs_safe::parent_leaf(path).map_err(|_| unsafe_path())?;
+    let dir = fs_safe::open_dir_no_symlinks(parent).map_err(|_| unsafe_path())?;
+    check_owned_stat(&stat_at(&dir, name).map_err(|_| unsafe_path())?, owner_uid)
 }
 
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
+fn check_owned_stat(meta: &Stat, uid: u32) -> Result<()> {
+    fs_safe::check_file_0600(meta, uid).map_err(preflight_error)
+}
+
 use std::time::Duration;
 
 use haligward_lease_core::{DEFAULT_MAX_LEASE_NS, DEFAULT_MAX_WAIT_NS, JVM_MAX_LEASE_NS};
@@ -139,12 +124,12 @@ use crate::clock::{Clock, ClockSample, read_clock_sample};
 use crate::schema;
 use crate::store::{Result, new_id};
 
-fn sidecars(dir: &Path, uid: u32, exists: bool) -> Result<()> {
+fn sidecars(dir: &File, uid: u32, exists: bool) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
-        let path = dir.join(format!("leases.sqlite{suffix}"));
-        match fs::symlink_metadata(&path) {
+        let name = format!("leases.sqlite{suffix}");
+        match stat_at(dir, OsStr::new(&name)) {
             Ok(_) if !exists || suffix == "-journal" => return Err(state_corrupt()),
-            Ok(_) => check_owned_file(&path, uid)?,
+            Ok(meta) => check_owned_stat(&meta, uid)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(unsafe_path()),
         }
@@ -156,12 +141,12 @@ fn state_corrupt() -> StoreError {
     StoreError::Startup("state_corrupt".into())
 }
 
-fn cleanup_bootstrap(dir: &Path, uid: u32) -> Result<()> {
+fn cleanup_bootstrap(dir: &File, uid: u32) -> Result<()> {
     let mut bases = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(dir).map_err(|_| unsafe_path())? {
+    for entry in unix::Dir::read_from(dir).map_err(|_| unsafe_path())? {
         let entry = entry.map_err(|_| unsafe_path())?;
         let name = entry.file_name();
-        let name = name.to_str().ok_or_else(unsafe_path)?;
+        let name = name.to_str().map_err(|_| unsafe_path())?;
         let Some(nonce) = name.strip_prefix(".leases.sqlite.init-") else {
             continue;
         };
@@ -178,20 +163,20 @@ fn cleanup_bootstrap(dir: &Path, uid: u32) -> Result<()> {
     let mut removable = Vec::new();
     for base in bases {
         for suffix in ["", "-journal", "-wal", "-shm"] {
-            let path = dir.join(format!("{base}{suffix}"));
-            match fs::symlink_metadata(&path) {
+            let name = format!("{base}{suffix}");
+            match stat_at(dir, OsStr::new(&name)) {
                 Ok(_) if matches!(suffix, "-wal" | "-shm") => return Err(state_corrupt()),
-                Ok(_) => {
-                    check_owned_file(&path, uid)?;
-                    removable.push(path);
+                Ok(meta) => {
+                    check_owned_stat(&meta, uid)?;
+                    removable.push(name);
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(_) => return Err(unsafe_path()),
             }
         }
     }
-    for path in removable {
-        fs::remove_file(path).map_err(|_| state_corrupt())?;
+    for name in removable {
+        unix::unlinkat(dir, name, AtFlags::empty()).map_err(|_| state_corrupt())?;
     }
     Ok(())
 }
@@ -260,19 +245,20 @@ pub(crate) fn seed_classes(db: &Connection, at: &str) -> Result<()> {
     Ok(())
 }
 
-fn bootstrap(dir: &Path, uid: u32, clock: &dyn Clock) -> Result<()> {
-    cleanup_bootstrap(dir, uid)?;
-    let path = dir.join(format!(".leases.sqlite.init-{}", new_id()?));
-    let file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| unsafe_path())?;
-    check_owned_file(&path, uid)?;
+const OPEN_DATABASE: OpenFlags =
+    OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
+
+fn bootstrap(dir: &Path, parent: &File, uid: u32, clock: &dyn Clock) -> Result<()> {
+    cleanup_bootstrap(parent, uid)?;
+    let name = format!(".leases.sqlite.init-{}", new_id()?);
+    let name = OsStr::new(&name);
+    let file = fs_safe::create_private_file(parent, name).map_err(|_| unsafe_path())?;
+    let original = unix::fstat(&file).map_err(|_| unsafe_path())?;
+    check_owned_stat(&original, uid)?;
     let result = (|| {
-        let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // SQLite needs a pathname for its journals. Refuse symlinks in its VFS
+        // and verify the directory entry still names our inode before publishing.
+        let mut db = Connection::open_with_flags(dir.join(name), OPEN_DATABASE)?;
         db.execute_batch(
             "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
         )?;
@@ -280,15 +266,11 @@ fn bootstrap(dir: &Path, uid: u32, clock: &dyn Clock) -> Result<()> {
         let sample = read_clock_sample(clock)?;
         let at = sample.wall_timestamp()?;
         tx.execute_batch(&schema::ddl(4)?)?;
+        let max_lease_ns = DEFAULT_MAX_LEASE_NS;
+        let max_wait_ns = DEFAULT_MAX_WAIT_NS;
         tx.execute(
             "INSERT INTO settings VALUES(1,4,?,?,?,?,?)",
-            params![
-                uid,
-                DEFAULT_MAX_LEASE_NS,
-                DEFAULT_MAX_WAIT_NS,
-                sample.boot_session_id,
-                at
-            ],
+            params![uid, max_lease_ns, max_wait_ns, sample.boot_session_id, at],
         )?;
         seed_classes(&tx, &at)?;
         for (tag, resource) in [
@@ -306,14 +288,20 @@ fn bootstrap(dir: &Path, uid: u32, clock: &dyn Clock) -> Result<()> {
         db.close().map_err(|_| StoreError::StorageUnavailable)?;
         file.sync_all()
             .map_err(|_| StoreError::StorageUnavailable)?;
-        fs::rename(&path, dir.join("leases.sqlite")).map_err(|_| StoreError::StorageUnavailable)?;
-        fs::File::open(dir)
-            .and_then(|d| d.sync_all())
+        let current = stat_at(parent, name).map_err(|_| unsafe_path())?;
+        check_owned_stat(&current, uid)?;
+        if !fs_safe::same_file(&original, &current) {
+            return Err(unsafe_path());
+        }
+        unix::renameat(parent, name, parent, "leases.sqlite")
+            .map_err(|_| StoreError::StorageUnavailable)?;
+        parent
+            .sync_all()
             .map_err(|_| StoreError::StorageUnavailable)?;
         Ok(())
     })();
     if result.is_err() {
-        cleanup_bootstrap(dir, uid)?;
+        cleanup_bootstrap(parent, uid)?;
     }
     result
 }
@@ -333,21 +321,21 @@ pub(crate) fn open_database(config: &ServerConfig, clock: &dyn Clock) -> Result<
 fn open_database_inner(config: &ServerConfig, clock: &dyn Clock) -> Result<Connection> {
     let dir = resolve_state_dir(config)?;
     let uid = Uid::effective().as_raw();
-    ensure_state_dir(&dir, uid)?;
+    let parent = state_directory(&dir, uid)?;
     let path = dir.join("leases.sqlite");
-    let exists = match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            check_owned_file(&path, uid)?;
+    let exists = match stat_at(&parent, OsStr::new("leases.sqlite")) {
+        Ok(meta) => {
+            check_owned_stat(&meta, uid)?;
             true
         }
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(_) => return Err(unsafe_path()),
     };
-    sidecars(&dir, uid, exists)?;
+    sidecars(&parent, uid, exists)?;
     if !exists {
-        bootstrap(&dir, uid, clock)?;
+        bootstrap(&dir, &parent, uid, clock)?;
     }
-    let mut db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut db = Connection::open_with_flags(&path, OPEN_DATABASE)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     if exists {
@@ -360,7 +348,7 @@ fn open_database_inner(config: &ServerConfig, clock: &dyn Clock) -> Result<Conne
     }
     db.execute_batch("PRAGMA journal_mode=WAL;")?;
     verify_schema(&db, uid)?;
-    sidecars(&dir, uid, true)?;
+    sidecars(&parent, uid, true)?;
     Ok(db)
 }
 

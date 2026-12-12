@@ -377,7 +377,7 @@ func httpWireRequest(r *http.Request) (WireRequest, error) {
 		}
 	} else if len(parts) == 4 && parts[0] == "v1" && parts[1] == "resources" {
 		id := parts[2]
-		if !tagIDPattern.MatchString(id) {
+		if !validTagOrResourceID(id) {
 			return request, errors.New("id")
 		}
 		if r.Method != http.MethodPost {
@@ -400,7 +400,7 @@ func httpWireRequest(r *http.Request) (WireRequest, error) {
 			return request, errors.New("route")
 		}
 	} else if len(parts) == 4 && parts[0] == "v1" && parts[1] == "pools" && parts[3] == "policy" && r.Method == http.MethodPost {
-		if !tagIDPattern.MatchString(parts[2]) {
+		if !validTagOrResourceID(parts[2]) {
 			return request, errors.New("tag")
 		}
 		request.Op = "pool.configure"
@@ -450,7 +450,9 @@ func httpStatus(code string) int {
 		return http.StatusNotFound
 	case "request_id_conflict", "duplicate_resource_id", "pool_mode_mismatch", "invalid_transition", "request_not_cancellable", "no_wait_busy", "pool_disabled", "duration_exceeds_max", "wait_exceeds_max", "adapter_required", "queue_sequence_exhausted", "lease_released", "lease_expired", "lease_evicted", "request_timed_out", "request_cancelled":
 		return http.StatusConflict
-	case "storage_unavailable", "clock_unavailable", "result_unknown", "daemon_unavailable":
+	case "daemon_unavailable", "clock_unavailable", "result_unknown", "storage_unavailable",
+		"state_corrupt", "state_incompatible", "permissions_invalid", "unsafe_state_path",
+		"socket_path_too_long", "instance_running", "socket_stale_uncertain":
 		return http.StatusServiceUnavailable
 	default:
 		if strings.HasPrefix(code, "invalid_") || code == "unknown_operation" || code == "unsupported_version" {

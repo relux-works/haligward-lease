@@ -1,3 +1,5 @@
+#![cfg(not(miri))]
+
 //! Live transport conformance for SPEC-001..004 / CONF-001..004.
 #![forbid(unsafe_code)]
 
@@ -7,16 +9,17 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Condvar, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, SystemTime};
 
 use haligward_lease_core::CoreError;
 use haligward_lease_server::{
-    AcquireInput, Clock, ClockError, ClockSample, ExternalSsoRuntime, LeaseStore,
-    PendingEvictionJob, PoolPolicyInput, ResolvedAuthTarget, ServerConfig, SsoCaller,
-    SsoGlobalRole, SsoHttpError, StoreError, StoreOutcome, TerminalEvent,
+    AcquireInput, Clock, ClockError, ClockSample, EvictionDispatcher, EvictionNotice,
+    ExternalSsoRuntime, HookPatch, LeaseStore, PendingEvictionJob, PoolPolicyInput,
+    ResolvedAuthTarget, SanctuaryNotifier, ServerConfig, SsoCaller, SsoGlobalRole, SsoHttpError,
+    StoreError, StoreOutcome, TerminalEvent,
     http_server::SESSION_COOKIE,
     protocol::{Protocol, RawObject, parse_bearer_token},
     seallink_identity,
@@ -25,8 +28,8 @@ use haligward_lease_server::{
     unix_server,
 };
 use haligward_lease_wire::{
-    AuthRole, Grant, Identity, IdentityVerifier, MAX_FRAME_BYTES, PrincipalKind, WireResponse,
-    is_key_operation,
+    AuthRole, Grant, Identity, IdentityVerifier, MAX_FRAME_BYTES, PrincipalKind, VerifiedIdentity,
+    WireResponse, is_key_operation,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Map, Value, json};
@@ -74,6 +77,7 @@ struct MemoryStore {
     fail_target: AtomicBool,
     forbidden_thread: Mutex<Option<std::thread::ThreadId>>,
     status_override: Mutex<Option<StoreOutcome>>,
+    record_gate: Option<Arc<BlockingGate>>,
 }
 
 impl Default for MemoryStore {
@@ -90,6 +94,7 @@ impl Default for MemoryStore {
             fail_target: AtomicBool::new(false),
             forbidden_thread: Mutex::new(None),
             status_override: Mutex::new(None),
+            record_gate: None,
         }
     }
 }
@@ -148,23 +153,25 @@ impl MemoryStore {
 impl LeaseStore for MemoryStore {
     fn acquire(&self, input: AcquireInput) -> StoreOutcome {
         self.check_thread();
-        if input.tag == "missing" {
+        if input.tag.as_str() == "missing" {
             return StoreOutcome::error("unknown_tag");
         }
-        if input.tag == "conflict" {
+        if input.tag.as_str() == "conflict" {
             return StoreOutcome::error("request_id_conflict");
         }
-        if input.tag == "unavailable" {
+        if input.tag.as_str() == "unavailable" {
             return StoreOutcome::error("storage_unavailable");
         }
-        let queued = input.tag == "busy";
+        let queued = input.tag.as_str() == "busy";
         let data = object(
-            json!({"request":{"request_id":input.request_id,"requester_id":input.requester_id,"tag":input.tag,"state":if queued {"queued"} else {"leased"}}}),
+            json!({"request":{"request_id":input.request_id.as_str(),"requester_id":input.requester_id.as_str(),"tag":input.tag.as_str(),"state":if queued {"queued"} else {"leased"}}}),
         );
         let mut state = lock(&self.state);
         state.calls.push("lease.acquire".to_owned());
         state.last_acquire = Some(input.clone());
-        state.requests.insert(input.request_id.clone(), input);
+        state
+            .requests
+            .insert(input.request_id.as_str().to_owned(), input);
         StoreOutcome::ok(if queued { "queued" } else { "granted" }, data)
     }
     fn add_resource_with_class(
@@ -322,8 +329,8 @@ impl LeaseStore for MemoryStore {
                 request_id.to_owned()
             };
             if let Some(request) = state.requests.get(&id) {
-                target.target_tag = request.tag.clone();
-                target.owner_sub = request.requester_id.clone();
+                target.target_tag = request.tag.as_str().to_owned();
+                target.owner_sub = request.requester_id.as_str().to_owned();
             } else {
                 target.found = false;
             }
@@ -372,7 +379,30 @@ impl LeaseStore for MemoryStore {
         Ok(*lock(&self.deadline))
     }
     fn pending_eviction_jobs(&self) -> Result<Vec<PendingEvictionJob>, StoreError> {
-        Ok(Vec::new())
+        if self.record_gate.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok((1..=9)
+            .map(|id| PendingEvictionJob {
+                id,
+                attempts: 0,
+                channel: "sanctuary_holder".into(),
+                target: "worker".into(),
+                notice: EvictionNotice {
+                    event: "lease.evicted".into(),
+                    trigger: "admin".into(),
+                    lease_id: format!("{id:032x}"),
+                    request_id: id.to_string(),
+                    tag: "pool".into(),
+                    resource_id: "resource".into(),
+                    holder_id: None,
+                    fencing_token: id,
+                    evicted_by: "admin".into(),
+                    ended_at: String::new(),
+                    ended_resource_state: "available".into(),
+                },
+            })
+            .collect())
     }
     fn record_eviction_result(
         &self,
@@ -381,6 +411,10 @@ impl LeaseStore for MemoryStore {
         _attempts: i64,
         _last_error_code: Option<&str>,
     ) -> Result<(), StoreError> {
+        if let Some(gate) = &self.record_gate {
+            gate.block();
+            return Err(StoreError::StorageUnavailable);
+        }
         Ok(())
     }
 }
@@ -405,20 +439,22 @@ struct StubVerifier {
     calls: AtomicUsize,
 }
 impl IdentityVerifier for StubVerifier {
-    fn verify(&self, token: &str) -> Result<Identity, CoreError> {
+    fn verify(&self, token: &str) -> Result<VerifiedIdentity, CoreError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        match token {
-            "stub-admin" => Ok(identity("admin")),
-            "stub-consumer" => Ok(identity("consumer")),
-            "stub-watcher" => Ok(identity("watcher")),
-            _ => Err(CoreError::Unauthenticated),
-        }
+        let id = match token {
+            "stub-admin" => identity("admin"),
+            "stub-consumer" => identity("consumer"),
+            "stub-watcher" => identity("watcher"),
+            _ => return Err(CoreError::Unauthenticated),
+        };
+        VerifiedIdentity::from_verified_stub(id, 10)
     }
 }
 
 #[derive(Default)]
 struct MockSso {
     calls: AtomicUsize,
+    auth_gate: Option<Arc<BlockingGate>>,
     routes: Mutex<Vec<String>>,
     forbidden_thread: Mutex<Option<std::thread::ThreadId>>,
 }
@@ -451,6 +487,9 @@ impl ExternalSsoRuntime for MockSso {
     fn authenticate_session(&self, token: &str) -> Result<SsoCaller, SsoHttpError> {
         self.check_thread();
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.auth_gate {
+            gate.block();
+        }
         let role = match token {
             "slsso_admin" | "slsso_disabled" => SsoGlobalRole::Admin,
             "slsso_superadmin" => SsoGlobalRole::Superadmin,
@@ -479,12 +518,14 @@ impl ExternalSsoRuntime for MockSso {
             identity: seallink_identity("test-subject", role),
             sub: "test-subject".to_owned(),
             name: "test-account".to_owned(),
+            card_digest: "test-digest".to_owned(),
+            record: json!({"sub":"test-subject","role":role.as_str(),"card_digest":"test-digest"}),
             global_role: role,
             disabled: token == "slsso_disabled",
             scopes,
             capabilities: vec!["*".to_owned()],
             session_id: "test-session".to_owned(),
-            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+            expires_at: 4_070_908_800,
         })
     }
     fn create_challenge(&self, _body: Value) -> Result<Value, SsoHttpError> {
@@ -509,7 +550,11 @@ impl ExternalSsoRuntime for MockSso {
     fn status(&self, _caller: &SsoCaller) -> Result<Value, SsoHttpError> {
         self.response("status")
     }
-    fn list_identities(&self, _caller: &SsoCaller) -> Result<Value, SsoHttpError> {
+    fn list_identities(
+        &self,
+        _caller: &SsoCaller,
+        _role_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError> {
         self.response("identities")
     }
     fn list_guests(&self, _caller: &SsoCaller) -> Result<Value, SsoHttpError> {
@@ -521,7 +566,11 @@ impl ExternalSsoRuntime for MockSso {
     fn revoke_identity(&self, _caller: &SsoCaller, _body: Value) -> Result<Value, SsoHttpError> {
         self.response("revoke")
     }
-    fn list_invites(&self, _caller: &SsoCaller) -> Result<Value, SsoHttpError> {
+    fn list_invites(
+        &self,
+        _caller: &SsoCaller,
+        _project_id_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError> {
         self.response("invites")
     }
     fn mint_invite(&self, _caller: &SsoCaller, _body: Value) -> Result<Value, SsoHttpError> {
@@ -1016,10 +1065,19 @@ async fn scoped_rbac_identity_binding_and_hook_injection() -> TestResult {
             .last_acquire
             .as_ref()
             .ok_or_else(|| io::Error::other("missing acquire"))?;
-        assert_eq!(input.requester_id, "consumer");
-        assert_eq!(input.notify_sanctuary_holder.as_deref(), Some("worker"));
+        assert_eq!(input.requester_id.as_str(), "consumer");
         assert_eq!(
-            input.notify_sanctuary_supervisor.as_deref(),
+            input
+                .notify_sanctuary_holder
+                .as_ref()
+                .map(|id| id.as_str()),
+            Some("worker")
+        );
+        assert_eq!(
+            input
+                .notify_sanctuary_supervisor
+                .as_ref()
+                .map(|id| id.as_str()),
             Some("supervisor")
         );
     }
@@ -1157,10 +1215,9 @@ fn dispatch_all_nineteen_operations_and_policy_null() -> TestResult {
         .last_policy
         .as_ref()
         .ok_or_else(|| io::Error::other("missing policy"))?;
-    assert!(policy.clear_max_active);
-    assert_eq!(policy.max_active, None);
+    assert_eq!(policy.max_active, haligward_lease_core::MaxActivePatch::Clear);
     assert_eq!(policy.priority, Some(-1));
-    assert_eq!(policy.default_callback_name.as_deref(), Some(""));
+    assert_eq!(policy.default_callback_name, HookPatch::Clear);
     Ok(())
 }
 
@@ -1512,6 +1569,12 @@ async fn all_sso_and_role_routes_and_aliases() -> TestResult {
         let body: Value = response.json().await?;
         if *expected == "me" {
             assert_eq!(body["sub"], "test-subject");
+            assert_eq!(body["expires_at"], 4_070_908_800_i64);
+            assert_eq!(body["session_expires_at"], 4_070_908_800_i64);
+            assert_eq!(
+                body["scopes"],
+                json!([{"project_id":"pool","level":"write"}])
+            );
             assert_eq!(
                 body["actor_id"],
                 seallink_identity("test-subject", SsoGlobalRole::Admin).sub
@@ -1520,6 +1583,20 @@ async fn all_sso_and_role_routes_and_aliases() -> TestResult {
             assert_eq!(body["route"], *expected);
         }
     }
+    let me: Value = client
+        .get(format!("{base}/auth/me"))
+        .bearer_auth("slsso_collision")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        me["scopes"],
+        json!([
+            {"project_id":"pool","level":"write"},
+            {"project_id":"tag:pool","level":"read"}
+        ])
+    );
     for path in ["/v1/auth/me", "/v1/sso/status", "/v1/roles"] {
         let response = client.get(format!("{base}{path}")).send().await?;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -1845,18 +1922,12 @@ async fn live_unix_queue_event_and_http_blocking_wait() -> TestResult {
     let response = tokio::time::timeout(Duration::from_secs(3), worker).await???;
     assert_eq!(response["code"], "request_cancelled");
     // lease.wait also blocks on an existing queued request.
-    store.acquire(AcquireInput {
-        request_id: "wait-op".to_owned(),
-        requester_id: "admin".to_owned(),
-        tag: "busy".to_owned(),
-        duration_ns: 1,
-        wait_mode: "no_wait".to_owned(),
-        wait_timeout_ns: None,
-        notify_webhook: None,
-        notify_sanctuary_holder: None,
-        notify_sanctuary_supervisor: None,
-        notify_callback: None,
-    });
+    store.acquire(
+        AcquireInput::parse(
+            "wait-op", "admin", "busy", 1, "no_wait", None, None, None, None, None,
+        )
+        .map_err(io::Error::other)?,
+    );
     let base_clone = base.clone();
     let worker = tokio::spawn(async move {
         rpc(
@@ -1982,8 +2053,9 @@ jx/9wBNDdUYJzV8lZalGzc03Q7UXnQedd2I=
 "#;
 
 fn tls_files(dir: &TempDir) -> Result<(PathBuf, PathBuf), io::Error> {
-    let cert = dir.path().join("test-cert.pem");
-    let key = dir.path().join("test-key.pem");
+    let root = dir.path().canonicalize()?;
+    let cert = root.join("test-cert.pem");
+    let key = root.join("test-key.pem");
     std::fs::write(&cert, TEST_TLS_PEM)?;
     std::fs::write(&key, TEST_TLS_PEM)?;
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
@@ -2108,7 +2180,33 @@ fn tls_partial_missing_and_invalid_pem_fail_closed() -> TestResult {
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
     assert!(prepare_tls(&config).is_err());
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-    let key_link = dir.path().join("test-key-link.pem");
+    let root = dir.path().canonicalize()?;
+    let alias = root.join("hard-link.pem");
+    std::fs::hard_link(&key, &alias)?;
+    assert!(prepare_tls(&config).is_err());
+    std::fs::remove_file(alias)?;
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o400))?;
+    std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o644))?;
+    assert!(prepare_tls(&config)?.is_some());
+    let link = root.join("alias");
+    std::os::unix::fs::symlink(&root, &link)?;
+    for bad in [
+        ServerConfig {
+            tls_key_file: Some(link.join("test-key.pem")),
+            ..config.clone()
+        },
+        ServerConfig {
+            tls_cert_file: Some(link.join("test-cert.pem")),
+            ..config.clone()
+        },
+        ServerConfig {
+            tls_client_ca_file: Some(link.join("test-cert.pem")),
+            ..config.clone()
+        },
+    ] {
+        assert!(prepare_tls(&bad).is_err());
+    }
+    let key_link = root.join("test-key-link.pem");
     std::os::unix::fs::symlink(&key, &key_link)?;
     assert!(
         prepare_tls(&ServerConfig {
@@ -3212,6 +3310,456 @@ async fn admitted_connections_are_bounded_and_released_on_both_listeners() -> Te
         0
     );
     drop(http_clients);
+    server.close().await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct BlockingGate {
+    entered: AtomicUsize,
+    open: Mutex<bool>,
+    resume: Condvar,
+}
+
+impl BlockingGate {
+    fn block(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        // Always let the runtime drain if an assertion fails before release.
+        drop(
+            self.resume
+                .wait_timeout_while(lock(&self.open), Duration::from_secs(15), |open| !*open),
+        );
+    }
+
+    fn release(&self) {
+        *lock(&self.open) = true;
+        self.resume.notify_all();
+    }
+
+    async fn wait_for(&self, count: usize) -> TestResult {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.entered.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+impl SanctuaryNotifier for BlockingGate {
+    fn notify(&self, _: &str, _: &EvictionNotice, _: &str) -> Result<(), String> {
+        self.block();
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn eviction_permits_drain_after_notifier_and_result_write() -> TestResult {
+    let notify = Arc::new(BlockingGate::default());
+    let records = Arc::new(BlockingGate::default());
+    let store = Arc::new(MemoryStore {
+        record_gate: Some(records.clone()),
+        ..MemoryStore::default()
+    });
+    let dispatcher = EvictionDispatcher::new(
+        store,
+        &ServerConfig {
+            sanctuary_notifier: Some(notify.clone()),
+            hook_timeout: Duration::from_millis(20),
+            ..ServerConfig::default()
+        },
+    )?;
+    dispatcher.dispatch_pending().await;
+    notify.wait_for(8).await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(notify.entered.load(Ordering::SeqCst), 8);
+    assert_eq!(records.entered.load(Ordering::SeqCst), 0);
+    notify.release();
+    records.wait_for(8).await?;
+    assert_eq!(notify.entered.load(Ordering::SeqCst), 8);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), dispatcher.stop())
+            .await
+            .is_err()
+    );
+    records.release();
+    tokio::time::timeout(Duration::from_secs(3), dispatcher.stop()).await?;
+    assert_eq!(dispatcher.record_failures(), 8);
+    assert_eq!(notify.entered.load(Ordering::SeqCst), 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_multiplexing_bounds_blocking_work_across_disconnect() -> TestResult {
+    check_h2_disconnect(false).await
+}
+
+#[tokio::test]
+async fn close_waits_for_disconnected_h2_workers_before_releasing_ownership() -> TestResult {
+    check_h2_disconnect(true).await
+}
+
+async fn check_h2_disconnect(close_while_blocked: bool) -> TestResult {
+    use axum::body::Body;
+    use hyper::client::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let dir = private_temp_dir()?;
+    let gate = Arc::new(BlockingGate::default());
+    let config = ServerConfig {
+        seallink_service_id: Some("test-service".into()),
+        seallink_runtime: Some(Arc::new(MockSso {
+            auth_gate: Some(gate.clone()),
+            ..MockSso::default()
+        })),
+        ..base_config(&dir)?
+    };
+    let (store, mut server, base) = running(config).await?;
+    let addr = server.http_addr().ok_or("no HTTP")?;
+    let mut drivers = Vec::new();
+    let mut streams = tokio::task::JoinSet::new();
+    for connection in 1..=2 {
+        let stream = TcpStream::connect(addr).await?;
+        let (mut sender, driver) =
+            http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
+        drivers.push(tokio::spawn(driver));
+        // Complete the SETTINGS exchange before submitting more than 16 streams.
+        if connection == 1 {
+            let health = hyper::Request::get(format!("{base}/healthz")).body(Body::empty())?;
+            let response = sender.send_request(health).await?;
+            assert_eq!(response.version(), hyper::Version::HTTP_2);
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        for _ in 0..17 {
+            let request = hyper::Request::get(format!("{base}/auth/me"))
+                .header("authorization", "Bearer slsso_admin")
+                .body(Body::empty())?;
+            streams.spawn(sender.send_request(request));
+        }
+        gate.wait_for(16 * connection).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 16 * connection);
+    }
+    for driver in drivers {
+        driver.abort();
+        let _ = driver.await;
+    }
+    streams.shutdown().await;
+    // With both connections gone, their synchronous SDK calls are still running.
+    let mut probe = Box::pin(
+        Client::new()
+            .get(format!("{base}/auth/me"))
+            .bearer_auth("slsso_admin")
+            .send(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut probe)
+            .await
+            .is_err()
+    );
+    assert_eq!(gate.entered.load(Ordering::SeqCst), 32);
+    let passes = store.passes.load(Ordering::SeqCst);
+    store.changes.send_modify(|v| *v += 1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.passes.load(Ordering::SeqCst) == passes {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    if !close_while_blocked {
+        gate.release();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), probe)
+                .await??
+                .status(),
+            StatusCode::OK
+        );
+        server.close().await?;
+        return Ok(());
+    }
+    drop(probe);
+    let socket = server.socket_path().to_owned();
+    let service_lock = std::fs::File::open(dir.path().join("service.lock"))?;
+    let mut close = Box::pin(server.close());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut close)
+            .await
+            .is_err()
+    );
+    assert!(socket.exists());
+    assert!(matches!(
+        service_lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(3), close).await??;
+    assert!(!socket.exists());
+    service_lock.try_lock()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn drop_outside_runtime_drains_a_cancelled_request() -> TestResult {
+    let dir = private_temp_dir()?;
+    let gate = Arc::new(BlockingGate::default());
+    let (_, server, _) = running(ServerConfig {
+        seallink_service_id: Some("test-service".into()),
+        seallink_runtime: Some(Arc::new(MockSso {
+            auth_gate: Some(gate.clone()),
+            ..MockSso::default()
+        })),
+        ..base_config(&dir)?
+    })
+    .await?;
+    let socket = server.socket_path().to_owned();
+    let body = serde_json::to_vec(&frame("service.status", "", json!({})))?;
+    tokio::select! {
+        result = gate.wait_for(1) => result?,
+        _ = server.handle_bytes_with_auth(&body, 0, "slsso_admin", true) => {
+            return Err("request returned while blocked".into());
+        }
+    }
+    std::thread::spawn(move || drop(server))
+        .join()
+        .map_err(|_| "drop failed")?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(socket.exists());
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while socket.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_unix_frames_expire_while_a_queued_lease_survives() -> TestResult {
+    let dir = private_temp_dir()?;
+    let (store, mut server, _) = running(base_config(&dir)?).await?;
+    let mut waiter = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+    let mut data = acquire("busy");
+    data["requester_id"] = json!("caller");
+    let mut request = serde_json::to_vec(&frame("lease.acquire", "slow-wait", data))?;
+    request.push(b'\n');
+    waiter.get_mut().write_all(&request).await?;
+    assert_eq!(line(&mut waiter).await?["state"], "queued");
+    store.wait_subscribed().await?;
+    let mut stalled = Vec::new();
+    for i in 1..unix_server::MAX_CONNECTIONS {
+        let mut stream = UnixStream::connect(server.socket_path()).await?;
+        if i % 2 == 0 {
+            stream.write_all(b"{").await?;
+        }
+        stalled.push(stream);
+    }
+    let mut byte = [0];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stalled[0].read(&mut byte))
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        for mut stream in stalled {
+            assert_eq!(stream.read(&mut byte).await?, 0);
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    let mut active = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+    active
+        .get_mut()
+        .write_all(b"{\"version\":1,\"type\":\"request\",\"op\":\"service.status\",\"data\":{}}\n")
+        .await?;
+    assert_eq!(line(&mut active).await?["state"], "ok");
+    store.terminal("slow-wait", "");
+    assert_eq!(line(&mut waiter).await?["name"], "lease.granted");
+    server.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_sso_posts_reject_before_polling_the_body() -> TestResult {
+    use axum::body::{Body, Bytes};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tower::ServiceExt;
+
+    struct UnreadBody(Arc<AtomicBool>);
+    impl hyper::body::Body for UnreadBody {
+        type Data = Bytes;
+        type Error = io::Error;
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
+            self.0.store(true, Ordering::SeqCst);
+            Poll::Ready(Some(Err(io::Error::other("unexpected read"))))
+        }
+    }
+
+    for provider in ["stub", "seallink"] {
+        let config = ServerConfig {
+            auth_provider: Some(provider.into()),
+            seallink_service_id: Some("test-service".into()),
+            seallink_runtime: Some(Arc::new(MockSso::default())),
+            ..ServerConfig::default()
+        };
+        let router = haligward_lease_server::http_server::router(
+            Arc::new(Protocol::new(Arc::new(MemoryStore::default()), config)),
+            CancellationToken::new(),
+        );
+        for path in [
+            "/v1/auth/invites/redeem",
+            "/auth/invites/redeem",
+            "/v1/sso/approve",
+            "/auth/admin/approve",
+            "/v1/sso/revoke",
+            "/v1/sso/invites",
+            "/v1/sso/invites/revoke",
+            "/auth/invites/revoke",
+            "/v1/roles",
+        ] {
+            for (token, expected) in [("", 401), ("slsso_invalid", 401), ("slsso_disabled", 403)] {
+                let polled = Arc::new(AtomicBool::new(false));
+                let mut req = hyper::Request::post(path);
+                if !token.is_empty() {
+                    req = req.header("authorization", format!("Bearer {token}"));
+                }
+                let request = req.body(Body::new(UnreadBody(polled.clone())))?;
+                let response = router.clone().oneshot(request).await?;
+                assert!(!polled.load(Ordering::SeqCst), "{path}");
+                assert_eq!(
+                    response.status().as_u16(),
+                    if provider == "stub" { 503 } else { expected },
+                    "{path}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn database_sidecars_and_lock_refuse_hard_links() -> TestResult {
+    use haligward_lease_server::storage::check_owned_file;
+    let dir = private_temp_dir()?;
+    let root = dir.path().canonicalize()?;
+    let uid = rustix::process::geteuid().as_raw();
+    for name in [
+        "leases.sqlite",
+        "leases.sqlite-wal",
+        "leases.sqlite-shm",
+        "service.lock",
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, b"")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        check_owned_file(&path, uid)?;
+        std::fs::hard_link(&path, root.join(format!("{name}.alias")))?;
+        assert!(
+            matches!(check_owned_file(&path, uid), Err(StoreError::Startup(code)) if code == "unsafe_state_path")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_socket_restores_stale_inode_in_the_opened_parent() -> TestResult {
+    let dir = private_temp_dir()?;
+    let root = dir.path().canonicalize()?;
+    let state = root.join("state");
+    let parent = root.join("sockets");
+    let moved = root.join("original");
+    std::fs::create_dir(&parent)?;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+    let socket = parent.join("s.sock");
+    drop(UnixListener::bind(&socket)?);
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let stale = std::fs::symlink_metadata(&socket)?.ino();
+    let prepared = unix_server::prepare_bind(&socket, &state).await?;
+    std::fs::rename(&parent, &moved)?;
+    std::fs::create_dir(&parent)?;
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))?;
+    assert!(prepared.finish_bind().is_err());
+    assert!(!socket.exists());
+    assert_eq!(
+        std::fs::symlink_metadata(moved.join("s.sock"))?.ino(),
+        stale
+    );
+    assert_eq!(std::fs::read_dir(&moved)?.count(), 1);
+    assert!(
+        unix_server::prepare_bind(&parent.join("../s.sock"), &state)
+            .await
+            .is_err()
+    );
+    assert!(
+        unix_server::prepare_bind(&socket, &root.join("sockets/../state"))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_queued_leases_release_workers_and_survive_frame_deadlines() -> TestResult {
+    use axum::body::Body;
+    use haligward_lease_server::server::MAX_BLOCKING_WORKERS;
+    use hyper::client::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let dir = private_temp_dir()?;
+    let (store, mut server, base) = running(base_config(&dir)?).await?;
+    let addr = server.http_addr().ok_or("no HTTP")?;
+    let count = MAX_BLOCKING_WORKERS + 1;
+    let mut drivers = tokio::task::JoinSet::new();
+    let mut responses = tokio::task::JoinSet::new();
+    for first in (0..count).step_by(16) {
+        let stream = TcpStream::connect(addr).await?;
+        let (mut sender, driver) =
+            http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
+        drivers.spawn(driver);
+        for i in first..(first + 16).min(count) {
+            let frame = frame("lease.acquire", &format!("h2-wait-{i}"), acquire("busy"));
+            let request = hyper::Request::post(format!("{base}/v1/rpc"))
+                .header("authorization", "Bearer stub-admin")
+                .body(Body::from(serde_json::to_vec(&frame)?))?;
+            responses.spawn(sender.send_request(request));
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.events.receiver_count() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(store.events.receiver_count(), count);
+    let health = Client::new().get(format!("{base}/healthz")).send();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), health)
+            .await??
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5200), responses.join_next())
+            .await
+            .is_err()
+    );
+    // Overflow the small broadcast channel in one turn to exercise lag recovery.
+    for i in 0..count {
+        store.terminal(&format!("h2-wait-{i}"), "");
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(result) = responses.join_next().await {
+            assert_eq!(result??.status(), StatusCode::OK);
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })
+    .await??;
+    drivers.shutdown().await;
     server.close().await?;
     Ok(())
 }

@@ -5,10 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
-haligward-lease-core = { path = "../haligward-lease-core" }
-
 [dev-dependencies]
+haligward-lease-core = { path = "../haligward-lease-core" }
 proptest = "1"
 
 [lints]

@@ -209,14 +209,14 @@ func (s *Store) resolveAuthorizationTarget(op, requestID string, data map[string
 	switch op {
 	case "lease.acquire", "resource.add", "pool.configure":
 		tag, ok := jsonStringValue(data["tag"])
-		if !ok || !tagIDPattern.MatchString(tag) {
+		if !ok || !validTagOrResourceID(tag) {
 			return "", "", false, nil
 		}
 		return tag, "", true, nil
 	case "queue.status":
 		if raw, ok := data["tag"]; ok {
 			tag, valid := jsonStringValue(raw)
-			if valid && tagIDPattern.MatchString(tag) {
+			if valid && validTagOrResourceID(tag) {
 				return tag, "", true, nil
 			}
 		}
@@ -229,7 +229,7 @@ func (s *Store) resolveAuthorizationTarget(op, requestID string, data map[string
 		switch op {
 		case "resource.disable", "resource.enable", "resource.recover":
 			id, ok := jsonStringValue(data["resource_id"])
-			if !ok || !tagIDPattern.MatchString(id) {
+			if !ok || !validTagOrResourceID(id) {
 				return nil
 			}
 			rows, qErr := tx.Query(`SELECT tag FROM resources WHERE id=?`, id)

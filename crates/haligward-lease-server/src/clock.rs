@@ -23,7 +23,10 @@ impl ClockSample {
 
     /// Formats `self.wall + delta_ns` as UTC RFC3339 with 9 fractional digits.
     pub fn wall_timestamp_plus_ns(&self, delta_ns: i64) -> Result<String, ClockError> {
-        let base = self.wall.duration_since(UNIX_EPOCH).map_err(|_| ClockError)?;
+        let base = self
+            .wall
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ClockError)?;
         let base_secs = i64::try_from(base.as_secs()).map_err(|_| ClockError)?;
         let base_nanos = i64::from(base.subsec_nanos());
         let total = i128::from(base_secs)
@@ -60,7 +63,10 @@ pub fn read_clock_sample(clock: &dyn Clock) -> Result<ClockSample, ClockError> {
     if !valid_uuid(&sample.boot_session_id) || sample.monotonic_ns < 0 {
         return Err(ClockError);
     }
-    let _ = sample.wall.duration_since(UNIX_EPOCH).map_err(|_| ClockError)?;
+    let _ = sample
+        .wall
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ClockError)?;
     Ok(sample)
 }
 
@@ -100,4 +106,3 @@ fn boot_session_id_raw() -> Result<String, ClockError> {
     let ctl = sysctl::Ctl::new("kern.bootsessionuuid").map_err(|_| ClockError)?;
     ctl.value_string().map_err(|_| ClockError)
 }
-

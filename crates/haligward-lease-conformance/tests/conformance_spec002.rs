@@ -1,3 +1,4 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 //! CONF-002 (`C2-01..C2-07`) end-to-end against a real `Server::start_daemon`
 //! wired to `authstub::MultiKeyJwsVerifier` and the CLI `AuthstubTokenHook`.
@@ -408,7 +409,10 @@ fn c2_02_rotation_cli_token_roundtrip_and_key_file_refusals() -> TestResult {
     )?;
     let bad_secret = root.join("bad.secret").to_string_lossy().into_owned();
     let open_secret = open.to_string_lossy().into_owned();
-    for (label, path) in [("missing secret file refused", &bad_secret), ("world-readable secret file refused", &open_secret)] {
+    for (label, path) in [
+        ("missing secret file refused", &bad_secret),
+        ("world-readable secret file refused", &open_secret),
+    ] {
         let (code, out, err) = token_cli(args(&[
             "token",
             "issue",

@@ -1,7 +1,13 @@
 //! Resource and lease lifecycle mutations, with pure transitions delegated to core.
-use haligward_lease_core::*;
+use haligward_lease_core::{
+    BootEpochMatch, CoreError, LeaseState, RenewInput, RequestState, StopConfirmation,
+    check_renew_duration_positive, disable_resource, enable_resource, end_resource_lease,
+    evaluate_cancel_with_outcome, evaluate_evict, evaluate_release, evaluate_renew,
+    recover_resource,
+};
 use haligward_lease_wire::{
-    mapped_lease_class, valid_lease_class, valid_printable_reason, valid_requester_id,
+    core_error_code, mapped_lease_class, parse_core_error_code, valid_lease_class,
+    valid_printable_reason, valid_requester_id, valid_tag_or_resource_id,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -23,6 +29,12 @@ pub(crate) fn add_resource(
 ) -> StoreOutcome {
     if !valid_requester_id(caller) {
         return StoreOutcome::error("invalid_requester_id");
+    }
+    if !valid_tag_or_resource_id(tag) {
+        return StoreOutcome::error("invalid_tag");
+    }
+    if !valid_tag_or_resource_id(id) {
+        return StoreOutcome::error("invalid_resource_id");
     }
     let class = class.filter(|s| !s.is_empty());
     if class.is_some_and(|c| !valid_lease_class(c) || mode != "manual")
@@ -74,9 +86,10 @@ pub(crate) fn add_resource(
             },
         )?;
         schedule_queued(db, sample, events)?;
+        let added = resource(db, id)?;
         Ok(ok(
             "added",
-            json!({"pool":{"tag":tag,"mode":mode},"resource":resource(db,id)?}),
+            json!({"pool":{"tag":tag,"mode":mode},"resource":added}),
         ))
     }))
 }
@@ -90,20 +103,28 @@ pub(crate) fn set_resource(
     if !valid_requester_id(caller) {
         return StoreOutcome::error("invalid_requester_id");
     }
+    if !valid_tag_or_resource_id(id) {
+        return StoreOutcome::error("invalid_resource_id");
+    }
     outcome(store.transaction(true, |db, sample, events| {
         let Some(res) = resource(db, id)? else {
             return Ok(StoreOutcome::error("unknown_resource"));
         };
         let snapshot = resource_snapshot(&res)?;
+        let confirmation = if confirm {
+            StopConfirmation::Confirmed
+        } else {
+            StopConfirmation::Unconfirmed
+        };
         let (state, result) = match op {
             "resource.disable" => ("disabled", disable_resource(snapshot)),
             "resource.enable" => ("enabled", enable_resource(snapshot)),
-            "resource.recover" => ("recovered", recover_resource(snapshot, confirm)),
+            "resource.recover" => ("recovered", recover_resource(snapshot, confirmation)),
             _ => return Ok(StoreOutcome::error("unknown_operation")),
         };
         let next = match result {
             Ok(next) => next,
-            Err(e) => return Ok(StoreOutcome::error(e.as_str())),
+            Err(e) => return Ok(StoreOutcome::error(core_error_code(e))),
         };
         let target = resource_state(next.state);
         if target != res.state {
@@ -127,7 +148,8 @@ pub(crate) fn set_resource(
             )?;
             schedule_queued(db, sample, events)?;
         }
-        Ok(ok(state, json!({"resource":resource(db,id)?})))
+        let updated = resource(db, id)?;
+        Ok(ok(state, json!({"resource":updated})))
     }))
 }
 fn lease_state(state: &str) -> Result<LeaseState> {
@@ -202,8 +224,14 @@ pub(crate) fn release(store: &Store, id: &str) -> StoreOutcome {
         let Some(item) = lease(db, id)? else {
             return Ok(StoreOutcome::error("unknown_lease"));
         };
+        let epoch = if item.boot_session_id == sample.boot_session_id {
+            BootEpochMatch::SameBoot
+        } else {
+            BootEpochMatch::BootChanged
+        };
         let next = evaluate_release(
             lease_state(&item.state)?,
+            epoch,
             sample.monotonic_ns,
             item.hard_end_monotonic_ns,
         );
@@ -224,8 +252,14 @@ pub(crate) fn evict(store: &Store, id: &str, caller: &str, reason: &str) -> Stor
         let Some(item) = lease(db, id)? else {
             return Ok(StoreOutcome::error("unknown_lease"));
         };
+        let epoch = if item.boot_session_id == sample.boot_session_id {
+            BootEpochMatch::SameBoot
+        } else {
+            BootEpochMatch::BootChanged
+        };
         let next = evaluate_evict(
             lease_state(&item.state)?,
+            epoch,
             sample.monotonic_ns,
             item.hard_end_monotonic_ns,
         );
@@ -266,8 +300,14 @@ pub(crate) fn renew(store: &Store, id: &str, duration: i64, caller: Option<&str>
         let data = request_result(db, &item.request_id)?;
         let class = policy::pool_class(db, &item.tag)?;
         let p = policy::effective(db, &item.tag, class.as_deref())?;
+        let boot_epoch = if item.boot_session_id == sample.boot_session_id {
+            BootEpochMatch::SameBoot
+        } else {
+            BootEpochMatch::BootChanged
+        };
         let verdict = match evaluate_renew(RenewInput {
             lease_state: lease_state(&item.state)?,
+            boot_epoch,
             monotonic_now: sample.monotonic_ns,
             granted_monotonic_ns: item.granted_monotonic_ns,
             current_hard_end_monotonic_ns: item.hard_end_monotonic_ns,
@@ -276,7 +316,7 @@ pub(crate) fn renew(store: &Store, id: &str, duration: i64, caller: Option<&str>
             max_total_lease_ns: p.max_total_lease_ns,
         }) {
             Ok(v) => v,
-            Err(e) => return Ok(StoreOutcome::error_with_data(e.as_str(), data)),
+            Err(e) => return Ok(StoreOutcome::error_with_data(core_error_code(e), data)),
         };
         db.execute(
             "UPDATE leases SET duration_ns=?,hard_end_at=?,hard_end_monotonic_ns=? WHERE id=?",
@@ -326,19 +366,37 @@ pub(crate) fn cancel(store: &Store, id: &str) -> StoreOutcome {
             _ => return Err(StoreError::StorageUnavailable),
         };
         let stored_refusal = if matches!(state, RequestState::Refused) {
-            [CoreError::DurationExceedsMax, CoreError::WaitExceedsMax,
-             CoreError::UnknownTag, CoreError::AdapterRequired, CoreError::PoolDisabled,
-             CoreError::NoWaitBusy, CoreError::QueueSequenceExhausted]
-                .into_iter()
-                .find(|e| Some(e.as_str()) == req.outcome_code.as_deref())
-                .ok_or(StoreError::StorageUnavailable)?
+            match req.outcome_code.as_deref().and_then(parse_core_error_code) {
+                Some(
+                    err @ (CoreError::DurationExceedsMax
+                    | CoreError::WaitExceedsMax
+                    | CoreError::UnknownTag
+                    | CoreError::AdapterRequired
+                    | CoreError::PoolDisabled
+                    | CoreError::NoWaitBusy
+                    | CoreError::QueueSequenceExhausted),
+                ) => err,
+                _ => return Err(StoreError::StorageUnavailable),
+            }
         } else {
             CoreError::InvalidTransition
         };
+        let epoch = if req.queue_boot_session_id.as_deref() == Some(&sample.boot_session_id) {
+            BootEpochMatch::SameBoot
+        } else {
+            BootEpochMatch::BootChanged
+        };
         if let Err(e) = evaluate_cancel_with_outcome(
-            state, sample.monotonic_ns, req.wait_deadline_monotonic_ns.unwrap_or(0), stored_refusal,
+            state,
+            epoch,
+            sample.monotonic_ns,
+            req.wait_deadline_monotonic_ns.unwrap_or(0),
+            stored_refusal,
         ) {
-            return Ok(StoreOutcome::error_with_data(e.as_str(), request_result(db, id)?));
+            return Ok(StoreOutcome::error_with_data(
+                core_error_code(e),
+                request_result(db, id)?,
+            ));
         }
         db.execute(
             "UPDATE requests SET state='cancelled',outcome_code='request_cancelled',updated_at=? WHERE request_id=?",

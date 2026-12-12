@@ -18,21 +18,36 @@ Haligward Lease maintains a **verified Rust Edition 2024 + Lean 4** workspace al
 
 ## Build, verify, and run
 
+Install `rust-test` 0.2.3 on the controller and at `~/.local/bin/rust-test` on the SSH build host. Replace `build-host` with the SSH destination. The Rust and Lean verification targets require `REMOTE` and give each run 600 seconds by default. Strict proof-tree verification also requires access to the Axiloom project on the controller through machine-local `.axiloom.json`.
+
 ```sh
-# Verified Lean 4 proof gate (Charon + Aeneas + lake build + CheckAxioms)
-make verify-lean
+# Strict Lean 4 proof tree, extraction, and shell-seam checks
+make proof-tree REMOTE=build-host
 
-# Static checks (go vet + cargo clippy --workspace --all-targets -- -D warnings)
-make vet
+# Clippy, workspace tests (including CONF-001..004 and the Go oracle), and dependency checks
+make lint test security REMOTE=build-host
 
-# Full Go (-race) + Rust workspace & doc tests
-make test
+# Go vet and race tests on the machine running make
+make go-test
 
-# Executable CONF-001..004 + Rust-vs-Go oracle conformance suite
-make conformance
-
-# Build release binaries (haligward-lease, archon-lease, swarma-lease)
+# Build Go packages and Rust release binaries locally
 make build
+```
+
+`make verify-proof-tree` aliases `make proof-tree`, and `make conformance` runs the same suite as `make test`. `make vet REMOTE=build-host` combines offloaded Rust lint with local `go vet`. The `proof`, `prop`, and `miri` targets also run on the build host.
+
+For an identical controller and worker binary, Make derives the expected worker SHA-256 from the binary selected by `RUST_TEST` (default `rust-test`). To select a worker for a different platform, pass `WORKER_MANIFEST` with the path to the release's platform manifest. You can also pass an independently verified `WORKER_SHA` when `WORKER_MANIFEST` is unset. Set `REV` to a full commit OID to verify committed inputs.
+
+### Schema v3 proof attestation
+
+Commit the verification inputs first. Generate the attestation for that exact commit, then record `lean/proof-attestation.json` in a second commit. Use the first commit's OID again when comparing the recorded attestation with a fresh run.
+
+```sh
+verified_rev=$(git rev-parse HEAD)
+make proof-attest REMOTE=build-host REV="$verified_rev"
+git add lean/proof-attestation.json
+git commit -m "Record schema v3 proof attestation"
+make proof-compare REMOTE=build-host REV="$verified_rev"
 ```
 
 The legacy Go toolchain commands remain supported for dual-implementation oracle testing (Go 1.25.5+ with CGO SQLite):
@@ -152,7 +167,8 @@ The legacy `haligward-lease launch-agent` plist renderer remains available for m
 
 | Tool or entry point | Use | Exact commands / entry point | Output |
 | --- | --- | --- | --- |
-| Rust + Lean 4 toolchain (`make`) | Verify Lean 4 proofs, lint, test, conformance, and build release binaries | `make verify-lean`; `make vet`; `make test`; `make conformance`; `make build` | Zero-`sorry` Lean 4 proof verification (`CheckAxioms`), Clippy/nextest/conformance pass, and staged Rust binaries under `target/release/{haligward-lease,archon-lease,swarma-lease}`. |
+| `rust-test` 0.2.3 (`make`) | Verify Lean 4 proofs, lint, test, conformance, and dependency policy | `make proof-tree lint test security REMOTE=build-host` | Proof, Clippy, workspace test, and dependency check results. |
+| Go and Rust build toolchains (`make`) | Build release binaries | `make build` | Rust binaries under `target/release/{haligward-lease,archon-lease,swarma-lease}`. |
 | Go toolchain and CGO SQLite library | Format, vet, test, and build | `gofmt -w cmd internal`; `go vet ./...`; `CGO_ENABLED=1 go test -race -count=1 ./...`; `go build -o .temp/bin/haligward-lease ./cmd/haligward-lease` | Diagnostics go to the terminal; the binary is `.temp/bin/haligward-lease`; scratch artifacts belong in ignored `.temp/`. |
 | Haligward Lease CLI | Run the service and manage resources, leases, policies, queues, and delivery records | `.temp/bin/haligward-lease serve`; command examples above | JSON responses go to stdout; service logs go to stderr; persistent state is in the selected state directory. |
 | HTTP/JSON API | Use the service from another machine or application | Configure with `serve --listen`; call `/healthz`, `/v1/rpc`, or the REST routes above | JSON responses are returned over HTTP; TLS keys and webhook secrets are read from configured files. |

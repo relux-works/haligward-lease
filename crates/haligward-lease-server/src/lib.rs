@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod config;
 pub mod eviction;
+pub(crate) mod fs_safe;
 pub mod http_server;
 pub mod lifecycle;
 pub mod notify;
@@ -40,6 +41,6 @@ pub use sso_api::{
 };
 pub use store::Store;
 pub use store_api::{
-    AcquireInput, EvictionNotice, LeaseStore, PendingEvictionJob, PoolPolicyInput,
+    AcquireInput, EvictionNotice, HookPatch, LeaseStore, PendingEvictionJob, PoolPolicyInput,
     ResolvedAuthTarget, StoreError, StoreOutcome, TerminalEvent,
 };

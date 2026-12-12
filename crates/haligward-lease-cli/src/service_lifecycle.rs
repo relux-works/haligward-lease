@@ -6,7 +6,7 @@ use crate::{
 use std::{
     fs,
     net::IpAddr,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:9110";
@@ -81,12 +81,15 @@ pub fn validate_installed_binary(
     let meta = fs::symlink_metadata(&abs).map_err(|_| "standalone binary not found")?;
     let resolved = fs::canonicalize(&abs).map_err(|_| "cannot resolve binary")?;
     let target = fs::metadata(&resolved).map_err(|_| "cannot inspect binary")?;
-    if !target.is_file() || target.permissions().mode() & 0o111 == 0 {
+    if !target.is_file() || target.mode() & 0o111 == 0 {
         return Err("binary must be a regular executable file");
     }
     // Writable binaries remain refused with --allow-dev-path, matching Go's safety invariant.
-    if target.permissions().mode() & 0o022 != 0 {
+    if target.mode() & 0o022 != 0 {
         return Err("binary has unsafe group/other write permissions");
+    }
+    if target.uid() != 0 && target.uid() != rustix::process::geteuid().as_raw() {
+        return Err("binary must be owned by the effective user or root");
     }
     if !allow_dev
         && (meta.file_type().is_symlink() || has_git_ancestor(&resolved) || is_temp(&resolved))
@@ -201,6 +204,12 @@ pub fn parse_install(
     }
     s.binary_path =
         validate_installed_binary(&s.binary_path, f.contains_key("--allow-dev-path"), is_temp)?;
+    // Apply the daemon's component and socket length checks even for --dry-run.
+    haligward_lease_server::unix_server::validate_paths(
+        &s.state_dir.join("service.sock"),
+        &s.state_dir,
+    )
+    .map_err(|_| "invalid state directory or socket path")?;
     s.log_path = if f.contains_key("--log") {
         std::path::absolute(get("--log", "")).map_err(|_| "invalid log path")?
     } else {

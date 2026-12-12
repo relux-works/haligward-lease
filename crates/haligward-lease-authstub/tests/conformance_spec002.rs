@@ -12,9 +12,13 @@ use sha2::Sha256;
 use std::{
     collections::BTreeMap,
     error::Error,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+#[cfg(not(miri))]
+use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    sync::{Arc, atomic::AtomicBool},
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -22,6 +26,7 @@ const NOW: i64 = 1_800_000_000;
 const SECRET: &[u8] = b"authstub-test-hmac-secret-0123456789";
 const HS_HEADER: &str = r#"{"alg":"HS256","typ":"lease-auth-stub+jwt"}"#;
 
+#[cfg(not(miri))]
 fn tempdir() -> Result<tempfile::TempDir, Box<dyn Error>> {
     Ok(tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?)
 }
@@ -96,7 +101,7 @@ fn rejected(v: &MultiKeyJwsVerifier, token: &str) {
 fn jws_header_type_is_stub_specific() -> TestResult {
     let v = hs_verifier()?;
     let good = sign_hs(&base_identity())?;
-    assert_eq!(v.verify_token(&good)?, base_identity());
+    assert_eq!(v.verify_token(&good)?.into_identity(), base_identity());
     let legacy = raw_hs(
         r#"{"alg":"HS256","typ":"pantheon+jwt"}"#,
         &serde_json::to_string(&base_identity())?,
@@ -130,12 +135,15 @@ fn c2_01_sign_verify_round_trip() -> TestResult {
         )?,
     ];
     for token in tokens {
-        assert_eq!(v.verify_token(&token)?, want);
+        assert_eq!(v.verify_token(&token)?.into_identity(), want);
     }
     let minimal = minimal_identity();
     let mut expected = minimal.clone();
     expected.iss = DEFAULT_STUB_ISSUER.into();
-    assert_eq!(v.verify_token(&sign_hs(&minimal)?)?, expected);
+    assert_eq!(
+        v.verify_token(&sign_hs(&minimal)?)?.into_identity(),
+        expected
+    );
     // Deterministic compact bytes and field order match the Go reference.
     let header = B64.encode(HS_HEADER);
     let payload = r#"{"iss":"haligward-lease-auth-stub","sub":"agent:build-runner-agent","kind":"agent","role_profile":"ap-role-tech-lead","execution":"exec-01","supervisor":"sysadmin-lead","host":"build-host","iat":1799999940,"exp":1800000600,"jti":"jti-0001"}"#;
@@ -151,7 +159,8 @@ fn c2_01_eddsa_kidless_requires_default_key() -> TestResult {
     let v = verifier(None, &BTreeMap::from([("k1".into(), public)]), None, &[])?;
     rejected(&v, &sign_ed(&base_identity(), &key, None)?);
     assert_eq!(
-        v.verify_token(&sign_ed(&base_identity(), &key, Some("k1"))?)?,
+        v.verify_token(&sign_ed(&base_identity(), &key, Some("k1"))?)?
+            .into_identity(),
         base_identity()
     );
     Ok(())
@@ -168,7 +177,7 @@ fn c2_01_verifier_rejections() -> TestResult {
         &[],
     )?;
     let good = sign_hs(&base_identity())?;
-    assert_eq!(v.verify_token(&good)?, base_identity());
+    assert_eq!(v.verify_token(&good)?.into_identity(), base_identity());
     let parts: Vec<_> = good.split('.').collect();
     let payload = serde_json::to_string(&base_identity())?;
     let mut bad = vec![
@@ -353,7 +362,7 @@ fn c2_01_issuer_allowlist() -> TestResult {
     )?;
     let mut id = base_identity();
     id.iss = "authstub-sso".into();
-    assert_eq!(v.verify_token(&sign_hs(&id)?)?, id);
+    assert_eq!(v.verify_token(&sign_hs(&id)?)?.into_identity(), id);
     rejected(&v, &sign_hs(&base_identity())?);
     Ok(())
 }
@@ -367,7 +376,8 @@ fn c2_01_cancelled_context() -> TestResult {
         Err(AuthStubError::Unauthenticated)
     );
     assert_eq!(
-        v.verify_with_cancellation(&token, &AtomicBool::new(false))?,
+        v.verify_with_cancellation(&token, &AtomicBool::new(false))?
+            .into_identity(),
         base_identity()
     );
     Ok(())
@@ -393,7 +403,13 @@ fn c2_01_signer_validation() -> TestResult {
     }
     // Uppercase key IDs match Go `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
     sign_ed(&base_identity(), &key, Some("K1"))?;
-    sign_hs256(&base_identity(), SECRET, SignOptions { kid: Some("Upper_1") })?;
+    sign_hs256(
+        &base_identity(),
+        SECRET,
+        SignOptions {
+            kid: Some("Upper_1"),
+        },
+    )?;
     let mut bad = base_identity();
     bad.sub = "Bad Subject".into();
     assert_eq!(
@@ -427,9 +443,9 @@ fn c2_default_and_explicit_issuer_allowlists() -> TestResult {
         None,
         &["custom-sso".into(), "second-sso".into()],
     )?;
-    assert_eq!(v.verify_token(&token)?, id);
+    assert_eq!(v.verify_token(&token)?.into_identity(), id);
     id.iss = "second-sso".into();
-    assert_eq!(v.verify_token(&sign_hs(&id)?)?, id);
+    assert_eq!(v.verify_token(&sign_hs(&id)?)?.into_identity(), id);
     Ok(())
 }
 
@@ -513,7 +529,7 @@ fn c2_02_key_rotation() -> TestResult {
         &[],
     )?;
     for token in [&old_token, &new_token] {
-        assert_eq!(both.verify_token(token)?, base_identity());
+        assert_eq!(both.verify_token(token)?.into_identity(), base_identity());
     }
     let retired = verifier(
         None,
@@ -522,7 +538,10 @@ fn c2_02_key_rotation() -> TestResult {
         &[],
     )?;
     rejected(&retired, &old_token);
-    assert_eq!(retired.verify_token(&new_token)?, base_identity());
+    assert_eq!(
+        retired.verify_token(&new_token)?.into_identity(),
+        base_identity()
+    );
     rejected(&retired, &sign_ed(&base_identity(), &old, Some("2026-11"))?);
     Ok(())
 }
@@ -545,7 +564,7 @@ fn c2_02_verifier_copies_keys() -> TestResult {
         sign_ed(&base_identity(), &key, Some("k"))?,
         sign_ed(&base_identity(), &key, None)?,
     ] {
-        assert_eq!(v.verify_token(&token)?, base_identity());
+        assert_eq!(v.verify_token(&token)?.into_identity(), base_identity());
     }
     Ok(())
 }
@@ -594,6 +613,7 @@ fn c2_02_constructor_rejects() -> TestResult {
     Ok(())
 }
 
+#[cfg(not(miri))]
 #[test]
 fn c2_02_pem_round_trip() -> TestResult {
     let dir = tempdir()?;
@@ -620,17 +640,19 @@ fn c2_02_pem_round_trip() -> TestResult {
         format!("K1={}", public_path.display()),
         equal_path.display().to_string(),
     ];
-    let mut keys = load_ed25519_public_key_map(&entries)?;
-    let default = keys.remove("").ok_or("missing default key")?;
-    assert_eq!(keys.len(), 1);
-    let v = verifier(None, &keys, Some(&default), &[])?;
+    let keys = load_ed25519_public_key_map(&entries)?;
+    assert_eq!(keys.default, Some(public));
+    assert_eq!(keys.named.len(), 1);
+    assert_eq!(keys.named.get("K1"), Some(&public));
+    let v = verifier(None, &keys.named, keys.default.as_ref(), &[])?;
     for kid in [Some("K1"), None] {
         assert_eq!(
             v.verify_token(&sign_ed(
                 &base_identity(),
                 &load_ed25519_private_key_pem(&private_path)?,
                 kid
-            )?)?,
+            )?)?
+            .into_identity(),
             base_identity()
         );
     }
@@ -688,6 +710,7 @@ fn c2_02_pem_round_trip() -> TestResult {
     Ok(())
 }
 
+#[cfg(not(miri))]
 #[test]
 fn c2_02_hmac_secret_file() -> TestResult {
     // Verify non-canonicalized tempdir (e.g. /var -> /private/var on macOS) works directly.
@@ -710,7 +733,8 @@ fn c2_02_hmac_secret_file() -> TestResult {
     assert_eq!(secret.as_slice(), SECRET);
     assert_eq!(
         verifier(Some(&secret), &BTreeMap::new(), None, &[])?
-            .verify_token(&sign_hs(&base_identity())?)?,
+            .verify_token(&sign_hs(&base_identity())?)?
+            .into_identity(),
         base_identity()
     );
     for bytes in [
@@ -842,19 +866,22 @@ fn c2_02_errors_do_not_leak_secrets_or_tokens() -> TestResult {
             .err()
             .ok_or("signer accepted short secret")?,
     );
-    let dir = tempdir()?;
-    let path = dir.path().join("LEAKPATH");
-    fs::write(&path, short)?;
-    errors.push(
-        load_hmac_secret_file(&path)
-            .err()
-            .ok_or("loader accepted short secret")?,
-    );
-    errors.push(
-        load_ed25519_private_key_pem(&path)
-            .err()
-            .ok_or("loader accepted garbage")?,
-    );
+    #[cfg(not(miri))]
+    {
+        let dir = tempdir()?;
+        let path = dir.path().join("LEAKPATH");
+        fs::write(&path, short)?;
+        errors.push(
+            load_hmac_secret_file(&path)
+                .err()
+                .ok_or("loader accepted short secret")?,
+        );
+        errors.push(
+            load_ed25519_private_key_pem(&path)
+                .err()
+                .ok_or("loader accepted garbage")?,
+        );
+    }
     let forbidden = [
         std::str::from_utf8(secret)?,
         std::str::from_utf8(short)?,
@@ -889,6 +916,7 @@ fn c2_02_errors_do_not_leak_secrets_or_tokens() -> TestResult {
     Ok(())
 }
 
+#[cfg(not(miri))]
 #[test]
 fn key_io_refuses_symlinks_and_non_files() -> TestResult {
     let dir = tempdir()?;
@@ -897,6 +925,12 @@ fn key_io_refuses_symlinks_and_non_files() -> TestResult {
     let q = dir.path().join("public.pem");
     write_ed25519_keypair_pem(&p, &q, &private)?;
     let before = fs::read(&p)?;
+    let alias = dir.path().join("hard-link");
+    fs::hard_link(&p, &alias)?;
+    assert!(load_ed25519_private_key_pem(&p).is_err());
+    assert!(load_ed25519_private_key_pem(&alias).is_err());
+    fs::remove_file(&alias)?;
+    assert!(load_ed25519_private_key_pem(&p).is_ok());
     let link = dir.path().join("link");
     symlink(&p, &link)?;
     assert!(matches!(
@@ -964,7 +998,7 @@ fn strict_ed25519_rejects_high_order_tampering_and_small_order_points() -> TestR
     let public = key.verifying_key();
     let v = verifier(None, &BTreeMap::new(), Some(&public), &[])?;
     let good = sign_ed(&base_identity(), &key, None)?;
-    assert_eq!(v.verify_token(&good)?, base_identity());
+    assert_eq!(v.verify_token(&good)?.into_identity(), base_identity());
     let parts: Vec<_> = good.split('.').collect();
     let signature = B64.decode(parts[2])?;
     let token_with = |bytes: &[u8]| format!("{}.{}.{}", parts[0], parts[1], B64.encode(bytes));
@@ -1881,16 +1915,29 @@ fn verifier_is_concurrent_and_honors_shared_authorization_guards() -> TestResult
     Ok(())
 }
 
+#[cfg(not(miri))]
 #[test]
 fn c2_07_go_rust_bidirectional_interop() -> TestResult {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest_dir =
+        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let repo_root = std::path::Path::new(&manifest_dir)
         .parent()
         .and_then(|p| p.parent())
         .ok_or("missing repo root")?;
-    let go_bin = match std::process::Command::new("go").arg("version").output() {
-        Ok(out) if out.status.success() => "go",
-        _ => return Err("go toolchain unavailable for bidirectional interop test".into()),
-    };
+    let go_bin = [
+        "go",
+        "/opt/homebrew/bin/go",
+        "/usr/local/go/bin/go",
+        "/usr/local/bin/go",
+    ]
+    .into_iter()
+    .find(|path| {
+        std::process::Command::new(path)
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+    .ok_or("go toolchain unavailable for bidirectional interop test")?;
     let dir = tempfile::tempdir()?;
     let go_cli = dir.path().join("haligward-lease-go");
     let build = std::process::Command::new(go_bin)
@@ -1959,7 +2006,10 @@ fn c2_07_go_rust_bidirectional_interop() -> TestResult {
             cmd.args(["--kid", k]);
         }
         let out = cmd.output()?;
-        assert!(out.status.success(), "go token issue failed for kid={kid:?}");
+        assert!(
+            out.status.success(),
+            "go token issue failed for kid={kid:?}"
+        );
         let resp: Value = serde_json::from_slice(&out.stdout)?;
         let tok = resp["data"]["token"]
             .as_str()
@@ -1990,7 +2040,9 @@ fn c2_07_go_rust_bidirectional_interop() -> TestResult {
         .output()?;
     assert!(go_hs.status.success(), "go hs256 issue failed");
     let go_hs_resp: Value = serde_json::from_slice(&go_hs.stdout)?;
-    let go_hs_tok = go_hs_resp["data"]["token"].as_str().ok_or("missing hs token")?;
+    let go_hs_tok = go_hs_resp["data"]["token"]
+        .as_str()
+        .ok_or("missing hs token")?;
     assert_eq!(rust_v.verify_token(go_hs_tok)?.sub, "alice");
 
     // 3. Rust signs Ed25519 (kidless, k1, K1) + HS256 -> Go verifies with exact Identity parity.
@@ -2016,7 +2068,15 @@ fn c2_07_go_rust_bidirectional_interop() -> TestResult {
     ] {
         let tok = sign_ed25519(&rust_id, &rust_priv, SignOptions { kid })?;
         let out = std::process::Command::new(&go_cli)
-            .args(["token", "verify", "--json", "--token", &tok, "--ed25519-pub", &pub_arg])
+            .args([
+                "token",
+                "verify",
+                "--json",
+                "--token",
+                &tok,
+                "--ed25519-pub",
+                &pub_arg,
+            ])
             .output()?;
         assert!(
             out.status.success(),
@@ -2031,7 +2091,14 @@ fn c2_07_go_rust_bidirectional_interop() -> TestResult {
 
     let rust_hs_tok = sign_hs256(&rust_id, SECRET, SignOptions::default())?;
     let out = std::process::Command::new(&go_cli)
-        .args(["token", "verify", "--json", "--token", &rust_hs_tok, "--hmac-secret-file"])
+        .args([
+            "token",
+            "verify",
+            "--json",
+            "--token",
+            &rust_hs_tok,
+            "--hmac-secret-file",
+        ])
         .arg(&hmac_path)
         .output()?;
     assert!(out.status.success(), "go verify failed for rust hs256");

@@ -25,6 +25,35 @@ type result struct {
 	Data      map[string]any `json:"data"`
 }
 
+func TestResourceAddIdentifierByteLimit(t *testing.T) {
+	maxID := strings.Repeat("a", 128)
+	for _, tc := range []struct {
+		name string
+		tag  string
+		id   string
+		code string
+	}{
+		{name: "at limit", tag: maxID, id: maxID},
+		{name: "tag over limit", tag: maxID + "a", id: maxID, code: "invalid_tag"},
+		{name: "resource ID over limit", tag: maxID, id: maxID + "a", code: "invalid_resource_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := buildRequest([]string{
+				"resource", "add", "--tag", tc.tag, "--id", tc.id, "--mode", "manual",
+				"--requester-id", "test-caller", "--json",
+			})
+			if tc.code == "" {
+				data, ok := req.Data.(map[string]any)
+				if err != nil || !ok || data["tag"] != tc.tag || data["resource_id"] != tc.id {
+					t.Fatalf("request = %#v, error = %#v", req, err)
+				}
+			} else if err == nil || err.code != tc.code {
+				t.Fatalf("error = %#v, want %q", err, tc.code)
+			}
+		})
+	}
+}
+
 func startFixture(t *testing.T) (*lease.Server, string) {
 	t.Helper()
 	createdRoot, err := os.MkdirTemp("", "sl-")

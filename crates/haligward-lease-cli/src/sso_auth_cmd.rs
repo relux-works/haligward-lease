@@ -35,6 +35,7 @@ impl SsoHttpClient {
         if !valid_http_base_url(base) {
             return Err("invalid URL");
         }
+        haligward_lease_server::tls::ensure_crypto_provider();
         let client = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())

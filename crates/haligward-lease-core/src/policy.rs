@@ -1,4 +1,7 @@
-use crate::types::{CoreError, MAX_INT64, PoolMode, WaitMode};
+use crate::types::{
+    CoreError, MAX_INT64, MaxActiveCap, NonNegativeI64, PoolMode, PositiveI64, WaitMode, WaitSpec,
+    parse_max_active_cap, parse_wait_spec,
+};
 
 /// Pure pool policy bounds validated by `pool.configure` (SPEC-001 HL-CORE-003).
 #[derive(Clone, Copy)]
@@ -13,11 +16,8 @@ pub struct PoolPolicyBounds {
 }
 
 pub fn check_policy_max_lease(max_lease_ns: i64) -> Result<(), CoreError> {
-    if max_lease_ns <= 0 {
-        Err(CoreError::InvalidRequest)
-    } else {
-        Ok(())
-    }
+    PositiveI64::parse(max_lease_ns)?;
+    Ok(())
 }
 
 pub fn check_policy_max_total(max_lease_ns: i64, max_total_lease_ns: i64) -> Result<(), CoreError> {
@@ -29,27 +29,18 @@ pub fn check_policy_max_total(max_lease_ns: i64, max_total_lease_ns: i64) -> Res
 }
 
 pub fn check_policy_max_wait(max_wait_ns: i64) -> Result<(), CoreError> {
-    if max_wait_ns <= 0 {
-        Err(CoreError::InvalidRequest)
-    } else {
-        Ok(())
-    }
+    PositiveI64::parse(max_wait_ns)?;
+    Ok(())
 }
 
 pub fn check_policy_priority(priority: i64) -> Result<(), CoreError> {
-    if priority < 0 {
-        Err(CoreError::InvalidRequest)
-    } else {
-        Ok(())
-    }
+    NonNegativeI64::parse(priority)?;
+    Ok(())
 }
 
 pub fn check_policy_max_active(has_max_active: bool, max_active: i64) -> Result<(), CoreError> {
-    if has_max_active && max_active < 1 {
-        Err(CoreError::InvalidRequest)
-    } else {
-        Ok(())
-    }
+    parse_max_active_cap(has_max_active, max_active)?;
+    Ok(())
 }
 
 /// Validates dynamic pool policy bounds atomically before persisting `pool_policies`.
@@ -74,7 +65,13 @@ pub struct AcquirePolicyInput {
     pub effective_max_lease_ns: i64,
     pub effective_max_wait_ns: i64,
     pub all_resources_disabled: bool,
-    pub can_grant_now: bool,
+    pub has_available_resource: bool,
+    pub pool_active_count: i64,
+    pub pool_max_active: MaxActiveCap,
+    pub class_active_count: i64,
+    pub class_max_active: MaxActiveCap,
+    pub same_class_waiting: bool,
+    pub higher_class_waiting: bool,
     pub tag_next_queue_seq: i64,
     pub has_class: bool,
     pub class_next_queue_seq: i64,
@@ -103,18 +100,10 @@ pub fn check_acquire_wait_strict(
     wait_timeout_ns: i64,
     max_wait_ns: i64,
 ) -> Result<(), CoreError> {
-    match wait_mode {
-        WaitMode::NoWait => {
-            if has_wait_timeout || wait_timeout_ns != 0 {
-                Err(CoreError::InvalidWaitTimeout)
-            } else {
-                Ok(())
-            }
-        }
-        WaitMode::Wait => {
-            if !has_wait_timeout || wait_timeout_ns <= 0 {
-                Err(CoreError::InvalidWaitTimeout)
-            } else if wait_timeout_ns > max_wait_ns {
+    match parse_wait_spec(wait_mode, has_wait_timeout, wait_timeout_ns)? {
+        WaitSpec::NoWait => Ok(()),
+        WaitSpec::Wait(timeout) => {
+            if timeout.value() > max_wait_ns {
                 Err(CoreError::WaitExceedsMax)
             } else {
                 Ok(())
@@ -123,29 +112,59 @@ pub fn check_acquire_wait_strict(
     }
 }
 
+/// Recheck a normalized request after the wire presence check.
 pub fn check_acquire_wait(
     wait_mode: WaitMode,
     wait_timeout_ns: i64,
     max_wait_ns: i64,
 ) -> Result<(), CoreError> {
-    match wait_mode {
-        WaitMode::NoWait => {
-            if wait_timeout_ns != 0 {
-                Err(CoreError::InvalidWaitTimeout)
-            } else {
-                Ok(())
-            }
-        }
-        WaitMode::Wait => {
-            if wait_timeout_ns <= 0 {
-                Err(CoreError::InvalidWaitTimeout)
-            } else if wait_timeout_ns > max_wait_ns {
-                Err(CoreError::WaitExceedsMax)
-            } else {
-                Ok(())
-            }
-        }
+    let has_timeout = matches!(wait_mode, WaitMode::Wait);
+    check_acquire_wait_strict(wait_mode, has_timeout, wait_timeout_ns, max_wait_ns)
+}
+
+fn has_capacity(active_count: i64, cap: MaxActiveCap) -> bool {
+    let count = match NonNegativeI64::parse(active_count) {
+        Ok(value) => value.value(),
+        Err(_) => return false,
+    };
+    match cap {
+        MaxActiveCap::Unlimited => true,
+        MaxActiveCap::Bounded(limit) => count < limit.value(),
     }
+}
+
+/// An older same-class waiter retains its place even if its own tag has no free resource.
+pub fn can_grant_direct_acquire(
+    has_available_resource: bool,
+    pool_active_count: i64,
+    pool_max_active: MaxActiveCap,
+    has_class: bool,
+    class_active_count: i64,
+    class_max_active: MaxActiveCap,
+    same_class_waiting: bool,
+    higher_class_waiting: bool,
+) -> bool {
+    has_available_resource
+        && has_capacity(pool_active_count, pool_max_active)
+        && (!has_class || has_capacity(class_active_count, class_max_active))
+        && !same_class_waiting
+        && !higher_class_waiting
+}
+
+pub fn can_promote_class_head(
+    is_class_head: bool,
+    has_available_resource: bool,
+    pool_active_count: i64,
+    pool_max_active: MaxActiveCap,
+    class_active_count: i64,
+    class_max_active: MaxActiveCap,
+    higher_class_waiting: bool,
+) -> bool {
+    is_class_head
+        && has_available_resource
+        && has_capacity(pool_active_count, pool_max_active)
+        && has_capacity(class_active_count, class_max_active)
+        && !higher_class_waiting
 }
 
 pub fn check_tag_exists(tag_exists: bool) -> Result<(), CoreError> {
@@ -190,11 +209,24 @@ pub fn check_queue_capacity(
 /// `PoolDisabled` > `GrantNow` | `NoWaitBusy` | `QueueSequenceExhausted` | `Enqueue`.
 pub fn evaluate_acquire_policy(inp: AcquirePolicyInput) -> Result<AcquireVerdict, CoreError> {
     check_acquire_duration(inp.duration_ns, inp.effective_max_lease_ns)?;
-    check_acquire_wait(inp.wait_mode, inp.wait_timeout_ns, inp.effective_max_wait_ns)?;
+    check_acquire_wait(
+        inp.wait_mode,
+        inp.wait_timeout_ns,
+        inp.effective_max_wait_ns,
+    )?;
     check_tag_exists(inp.tag_exists)?;
     check_pool_mode_admissible(inp.pool_mode)?;
     check_pool_not_disabled(inp.all_resources_disabled)?;
-    if inp.can_grant_now {
+    if can_grant_direct_acquire(
+        inp.has_available_resource,
+        inp.pool_active_count,
+        inp.pool_max_active,
+        inp.has_class,
+        inp.class_active_count,
+        inp.class_max_active,
+        inp.same_class_waiting,
+        inp.higher_class_waiting,
+    ) {
         return Ok(AcquireVerdict::GrantNow);
     }
     match inp.wait_mode {

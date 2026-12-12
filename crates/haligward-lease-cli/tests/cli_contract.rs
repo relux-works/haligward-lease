@@ -1,3 +1,4 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 mod common;
 use common::{TestResult, args};

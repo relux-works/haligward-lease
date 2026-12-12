@@ -1,24 +1,10 @@
-use haligward_lease_core::{CoreError, LeaseClass};
+use haligward_lease_core::{CoreError, LeaseClass, scope};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use url::Url;
 
 /// Canonical tag or resource ID: `^[a-z0-9]+([._-][a-z0-9]+)*$` (matches Go `tagIDPattern`).
 pub fn valid_tag_or_resource_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let mut prev_sep = true;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b.is_ascii_lowercase() || b.is_ascii_digit() {
-            prev_sep = false;
-        } else if (b == b'.' || b == b'_' || b == b'-') && !prev_sep && i + 1 < bytes.len() {
-            prev_sep = true;
-        } else {
-            return false;
-        }
-    }
-    !prev_sep
+    scope::valid_tag_bytes(value.as_bytes())
 }
 
 /// Canonical request ID: `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, 1..=128 ASCII bytes.
@@ -30,9 +16,9 @@ pub fn valid_request_id(value: &str) -> bool {
     if !bytes[0].is_ascii_alphanumeric() {
         return false;
     }
-    bytes.iter().all(|&b| {
-        b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b':' || b == b'-'
-    })
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b':' || b == b'-')
 }
 
 /// Canonical lease ID: exactly 32 lowercase hexadecimal ASCII characters.
@@ -150,16 +136,7 @@ pub fn valid_hook_name_or_clear(value: &str) -> bool {
 
 /// Short ASCII ID: 1..=64 bytes matching `^[a-z0-9][a-z0-9._-]{0,63}$`.
 pub fn valid_short_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-        return false;
-    }
-    bytes.iter().all(|&b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
-    })
+    scope::valid_short_id_bytes(value.as_bytes())
 }
 
 pub fn valid_lease_class(value: &str) -> bool {
@@ -237,7 +214,5 @@ pub fn format_utc_nanos(unix_secs: i64, subsec_nanos: u32) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     let nanos = subsec_nanos.min(999_999_999);
-    format!(
-        "{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z"
-    )
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
 }

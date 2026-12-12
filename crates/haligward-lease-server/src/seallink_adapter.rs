@@ -2,10 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
 use std::future::Future;
-use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -16,7 +13,6 @@ use base64::Engine;
 use haligward_lease_wire::validate_scope;
 use seallink_sdk::model::{ApproveInput, MintInviteInput, RevokeInput};
 use seallink_sdk::seallink_wire::schema::{ChallengeOptions, VerifyRequest};
-use seallink_sdk::seallink_wire::storage::{ensure_private_dir_0700, write_atomic_0600};
 use seallink_sdk::store::{KvStore, StoreState};
 use seallink_sdk::{
     AuthRecord, AuthSdk, CapabilityLevel, Catalog, IdentityResolver, Principal, RbacAdmin,
@@ -27,6 +23,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::{DEFAULT_SEALLINK_NETWORK, DEFAULT_SEALLINK_REGISTRY_URL};
+use crate::fs_safe;
 use crate::protocol::auth_provider;
 use crate::sso_api::{
     ExternalSsoRuntime, LEASE_CAPABILITIES, SsoCaller, SsoGlobalRole, SsoHttpError,
@@ -172,73 +169,25 @@ fn scope_alias(mut body: Value) -> SdkResult<Value> {
     Ok(body)
 }
 
-// Private-file storage helpers: zero-TOCTOU O_NOFOLLOW open + fstat verification,
-// parent directory ownership/0700 check, and Go-compatible rbac-admin-state.json KV.
 fn ensure_owned_private_dir_0700(dir: &Path) -> SdkResult<()> {
-    ensure_private_dir_0700(dir).map_err(|_| SdkError::storage("unsafe SSO directory"))?;
-    let meta = std::fs::symlink_metadata(dir)
-        .map_err(|_| SdkError::storage("unsafe SSO directory"))?;
-    if !meta.file_type().is_dir()
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-        || (meta.permissions().mode() & 0o077 != 0)
-    {
-        return Err(SdkError::storage("unsafe SSO directory"));
-    }
-    Ok(())
+    fs_safe::ensure_private_dir(dir, rustix::process::geteuid().as_raw())
+        .map(|_| ())
+        .map_err(|_| SdkError::storage("unsafe SSO directory"))
 }
 
-fn check_state_file(path: &Path) -> SdkResult<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata)
-            if metadata.file_type().is_file()
-                && metadata.permissions().mode() & 0o7777 == 0o600
-                && metadata.uid() == nix::unistd::geteuid().as_raw()
-                && metadata.nlink() == 1 =>
-        {
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+fn open_read_private_0600(path: &Path) -> SdkResult<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    let uid = rustix::process::geteuid().as_raw();
+    match fs_safe::read_private_file_bounded(path, MAX_SSO_STATE_BYTES, uid, true) {
+        Ok(file) if file.mode == 0o600 => Ok(Some(file.bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         _ => Err(SdkError::storage("unsafe SSO state file")),
     }
-}
-
-fn open_read_private_0600(path: &Path) -> SdkResult<Option<Vec<u8>>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(SdkError::storage("unsafe SSO state file")),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|_| SdkError::storage("unsafe SSO state file"))?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != nix::unistd::geteuid().as_raw()
-        || meta.permissions().mode() & 0o7777 != 0o600
-    {
-        return Err(SdkError::storage("unsafe SSO state file"));
-    }
-    let cap = usize::try_from(meta.len().min((MAX_SSO_STATE_BYTES + 1) as u64))
-        .unwrap_or(MAX_SSO_STATE_BYTES + 1);
-    let mut raw = Vec::with_capacity(cap);
-    file.take((MAX_SSO_STATE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| SdkError::storage("SSO state unreadable"))?;
-    if raw.len() > MAX_SSO_STATE_BYTES {
-        return Err(SdkError::storage("SSO state exceeds limit"));
-    }
-    Ok(Some(raw))
 }
 
 /// Go-compatible `<state-dir>/rbac-admin-state.json` KV store (`map[string]json.RawMessage`).
 struct GoCompatKvStore {
     path: PathBuf,
     data: tokio::sync::RwLock<BTreeMap<String, Value>>,
-    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl GoCompatKvStore {
@@ -257,7 +206,6 @@ impl GoCompatKvStore {
         Ok(Self {
             path,
             data: tokio::sync::RwLock::new(map),
-            write_lock: tokio::sync::Mutex::new(()),
         })
     }
 }
@@ -269,21 +217,13 @@ impl KvStore for GoCompatKvStore {
     }
 
     async fn put_system_state(&self, key: &str, value: Value) -> SdkResult<()> {
-        let _guard = self.write_lock.lock().await;
-        let mut next = self.data.read().await.clone();
+        let mut data = self.data.write().await;
+        let mut next = data.clone();
         next.insert(key.to_owned(), value);
         let raw = serde_json::to_vec(&next)
             .map_err(|_| SdkError::storage("RBAC admin state encoding failed"))?;
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        ensure_owned_private_dir_0700(parent)?;
-        check_state_file(&self.path)?;
-        write_atomic_0600(&self.path, &raw)
-            .map_err(|_| SdkError::storage("RBAC admin state commit failed"))?;
-        *self.data.write().await = next;
+        commit_state(&self.path, raw).await?;
+        *data = next;
         Ok(())
     }
 }
@@ -304,10 +244,9 @@ impl seallink_sdk::Clock for SdkClock {
 }
 
 /// SealLink authentication and RBAC runtime backed by a dedicated Tokio executor thread.
-/// Read-only calls run concurrently without disk writes or head-of-line blocking behind
-/// resolver I/O; mutating calls serialize only atomic `0600` persistence and fail closed
-/// on any commit error. Dropping closes a oneshot channel so the runtime is always
-/// dropped on its own OS thread.
+/// Readers share a snapshot only between fully committed writes. Lock order is
+/// state_lock -> AuthSdk store (or RBAC KV data) -> fs_safe::write_atomic_0600.
+/// The SDK never calls back into the outer lock. The executor owns its shutdown.
 pub struct SealLinkSdkRuntime {
     service_id: String,
     registry_url: String,
@@ -318,7 +257,7 @@ pub struct SealLinkSdkRuntime {
     clock: Option<Arc<dyn crate::Clock>>,
     state_file: PathBuf,
     handle: tokio::runtime::Handle,
-    persist_lock: Arc<tokio::sync::Mutex<()>>,
+    state_lock: Arc<tokio::sync::RwLock<()>>,
     failed: Arc<AtomicBool>,
     _shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -352,6 +291,13 @@ impl SealLinkSdkRuntime {
             .seallink_state_file
             .clone()
             .unwrap_or_else(|| state_dir.join("seallink-auth.json"));
+        let state_file = if state_file.is_absolute() {
+            state_file
+        } else {
+            std::env::current_dir()
+                .map_err(|_| StoreError::InvalidRequest)?
+                .join(state_file)
+        };
         let kv_path = state_dir.join("rbac-admin-state.json");
         let path = state_file.clone();
         let clock_opt = config.clock.clone();
@@ -371,7 +317,9 @@ impl SealLinkSdkRuntime {
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
                     ensure_owned_private_dir_0700(parent)?;
-                    let state: StoreState = match open_read_private_0600(&path)? {
+                    let initial = open_read_private_0600(&path)?;
+                    let was_missing = initial.is_none();
+                    let state: StoreState = match initial {
                         Some(raw) => decode(
                             serde_json::from_slice(&raw)
                                 .map_err(|_| SdkError::storage("invalid SSO state"))?,
@@ -395,7 +343,7 @@ impl SealLinkSdkRuntime {
                             .with_role_registry(roles.clone()),
                     );
                     let admin = Arc::new(RbacAdmin::new(sdk.clone(), roles));
-                    if !path.exists() {
+                    if was_missing {
                         runtime.block_on(persist(&sdk, &path))?;
                     }
                     let handle = runtime.handle().clone();
@@ -430,7 +378,7 @@ impl SealLinkSdkRuntime {
             clock: clock_opt,
             state_file,
             handle,
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_lock: Arc::new(tokio::sync::RwLock::new(())),
             failed: Arc::new(AtomicBool::new(false)),
             _shutdown: Some(shutdown_tx),
         })
@@ -461,9 +409,17 @@ impl SealLinkSdkRuntime {
         self.ensure_healthy()?;
         let sdk = self.sdk.clone();
         let admin = self.admin.clone();
+        let state_lock = self.state_lock.clone();
+        let failed = self.failed.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         self.handle.spawn(async move {
-            let _ = tx.send(operation(sdk, admin).await);
+            let _guard = state_lock.read().await;
+            let result = if failed.load(Ordering::SeqCst) {
+                Err(SdkError::storage("SSO persistence unavailable"))
+            } else {
+                operation(sdk, admin).await
+            };
+            let _ = tx.send(result);
         });
         rx.recv()
             .map_err(|_| http_error(SdkError::storage("SSO executor unavailable")))?
@@ -480,23 +436,25 @@ impl SealLinkSdkRuntime {
         let sdk = self.sdk.clone();
         let admin = self.admin.clone();
         let path = self.state_file.clone();
-        let persist_lock = self.persist_lock.clone();
+        let state_lock = self.state_lock.clone();
         let failed = self.failed.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         self.handle.spawn(async move {
+            let _guard = state_lock.write().await;
             let result = if failed.load(Ordering::SeqCst) {
                 Err(SdkError::storage("SSO persistence unavailable"))
             } else {
-                let op_result = operation(sdk.clone(), admin).await;
-                let _guard = persist_lock.lock().await;
-                if failed.load(Ordering::SeqCst) {
-                    Err(SdkError::storage("SSO persistence unavailable"))
-                } else if let Err(error) = persist(&sdk, &path).await {
-                    failed.store(true, Ordering::SeqCst);
-                    Err(error)
-                } else {
-                    op_result
+                // Even a refused operation can consume a challenge or replay marker.
+                let result = operation(sdk.clone(), admin).await;
+                // A KV commit may have failed independently of the auth snapshot.
+                let result = persist(&sdk, &path).await.and(result);
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.code_str() == "STORAGE_ERROR")
+                {
+                    failed.store(true, Ordering::Release);
                 }
+                result
             };
             let _ = tx.send(result);
         });
@@ -555,18 +513,20 @@ impl SealLinkSdkRuntime {
 }
 
 async fn persist(sdk: &AuthSdk, path: &Path) -> SdkResult<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    ensure_owned_private_dir_0700(parent)?;
-    check_state_file(path)?;
     let raw = sdk
         .store()
         .read(serde_json::to_vec)
         .await
         .map_err(|_| SdkError::storage("SSO state encoding failed"))?;
-    write_atomic_0600(path, &raw).map_err(|_| SdkError::storage("SSO state commit failed"))
+    commit_state(path, raw).await
+}
+
+async fn commit_state(path: &Path, raw: Vec<u8>) -> SdkResult<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || fs_safe::write_atomic_0600(&path, &raw))
+        .await
+        .map_err(|_| SdkError::storage("SSO state commit worker failed"))?
+        .map_err(|_| SdkError::storage("SSO state commit failed"))
 }
 
 fn registry_url(config: &ServerConfig) -> Result<&str, StoreError> {
@@ -652,10 +612,7 @@ fn normalize_seallink_scope(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let scope = if trimmed == "*"
-        || trimmed.starts_with("tag:")
-        || trimmed.starts_with("prefix:")
-    {
+    let scope = if trimmed == "*" || trimmed.starts_with("tag:") || trimmed.starts_with("prefix:") {
         trimmed.to_owned()
     } else {
         format!("tag:{trimmed}")
@@ -701,6 +658,8 @@ fn caller(
     }
     Ok(SsoCaller {
         identity,
+        record: encode(&rec)?,
+        card_digest: rec.card_digest,
         sub: rec.sub,
         name: rec.name,
         global_role: role,
@@ -708,7 +667,7 @@ fn caller(
         scopes,
         capabilities: principal.capabilities,
         session_id: session.session_id,
-        expires_at: haligward_lease_wire::format_utc_nanos(session.expires_at, 0),
+        expires_at: session.expires_at,
     })
 }
 
@@ -756,7 +715,33 @@ impl ExternalSsoRuntime for SealLinkSdkRuntime {
     fn authenticate_session(&self, raw_token: &str) -> Result<SsoCaller, SsoHttpError> {
         let token = raw_token.to_owned();
         let network = self.network.clone();
-        self.run_read(move |sdk, admin| async move {
+        let session = self.run_read(move |sdk, admin| async move {
+            // The pinned SDK propagates a closed seal to its key during authentication.
+            // Re-run that exceptional path exclusively, never upgrade a held read lock.
+            let store = sdk.store();
+            if seallink_sdk::model::is_session_token_shape(&token)
+                && let Some(session) = store.lookup_session_by_token(&token).await
+                && let Some(seal) = store
+                    .key_seal(&session.auth_alg, &session.auth_pubkey)
+                    .await
+                && store.seal_closed(&seal.txid, seal.vout).await.is_some()
+                && store
+                    .key_closed(&session.auth_alg, &session.auth_pubkey)
+                    .await
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            let (rec, session) = sdk.authenticate_bearer(&token).await?;
+            let p = admin.principal_for(&rec);
+            caller(&network, rec, p, session).map(Some)
+        })?;
+        if let Some(caller) = session {
+            return Ok(caller);
+        }
+        let token = raw_token.to_owned();
+        let network = self.network.clone();
+        self.run_write(move |sdk, admin| async move {
             let (rec, session) = sdk.authenticate_bearer(&token).await?;
             let p = admin.principal_for(&rec);
             caller(&network, rec, p, session)
@@ -810,9 +795,14 @@ impl ExternalSsoRuntime for SealLinkSdkRuntime {
             encode(admin.status(&p).await?)
         })
     }
-    fn list_identities(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
+    fn list_identities(
+        &self,
+        caller: &SsoCaller,
+        role_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError> {
+        let filter = role_filter.unwrap_or_default().to_owned();
         self.run_for(caller, false, move |_, admin, p| async move {
-            Ok(json!({"identities":admin.list_identities(&p, "").await?}))
+            Ok(json!({"identities":admin.list_identities(&p, &filter).await?}))
         })
     }
     fn list_guests(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
@@ -834,9 +824,14 @@ impl ExternalSsoRuntime for SealLinkSdkRuntime {
             encode(admin.revoke_identity(&p, req).await?)
         })
     }
-    fn list_invites(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
+    fn list_invites(
+        &self,
+        caller: &SsoCaller,
+        project_id_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError> {
+        let filter = project_id_filter.unwrap_or_default().to_owned();
         self.run_for(caller, false, move |_, admin, p| async move {
-            Ok(json!({"invites":admin.list_invites(&p, "").await?}))
+            Ok(json!({"invites":admin.list_invites(&p, &filter).await?}))
         })
     }
     fn mint_invite(&self, caller: &SsoCaller, body: Value) -> Result<Value, SsoHttpError> {
@@ -875,5 +870,84 @@ impl ExternalSsoRuntime for SealLinkSdkRuntime {
             admin.delete_role(&p, &slug).await?;
             Ok(json!({"status":"deleted","slug":slug}))
         })
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn readers_wait_for_durable_state_even_when_operation_returns_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for fail_commit in [false, true] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path().canonicalize()?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            let runtime = Arc::new(SealLinkSdkRuntime::open(
+                &ServerConfig {
+                    seallink_service_id: Some("test-service".into()),
+                    ..ServerConfig::default()
+                },
+                &dir,
+            )?);
+            let path = dir.join("seallink-auth.json");
+            let (mutated, ready) = mpsc::channel();
+            let (resume, paused) = tokio::sync::oneshot::channel();
+            let writer = runtime.clone();
+            let write = std::thread::spawn(move || {
+                writer.run_write(move |sdk, _| async move {
+                    sdk.store()
+                        .mutate(|s| {
+                            s.system_state.insert("consumed".into(), json!(true));
+                            Ok(())
+                        })
+                        .await?;
+                    let _ = mutated.send(());
+                    let _ = paused.await;
+                    Err::<(), _>(SdkError::bad_request("refused after consumption"))
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(3))?;
+            let previous: StoreState = serde_json::from_slice(&fs::read(&path)?)?;
+            assert!(!previous.system_state.contains_key("consumed"));
+            if fail_commit {
+                fs::remove_file(&path)?;
+                fs::create_dir(&path)?;
+            }
+            let (sent, result) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let _ = sent.send(runtime.run_read(|sdk, _| async move {
+                    Ok(sdk
+                        .store()
+                        .read(|s| s.system_state.contains_key("consumed"))
+                        .await)
+                }));
+            });
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            resume.send(()).map_err(|_| "writer stopped")?;
+            let error = write
+                .join()
+                .map_err(|_| "writer failed")?
+                .err()
+                .ok_or("operation accepted")?;
+            let read = result.recv_timeout(Duration::from_secs(3))?;
+            reader.join().map_err(|_| "reader failed")?;
+            if fail_commit {
+                assert_eq!(error.status, 503);
+                assert_eq!(read.err().ok_or("uncommitted state published")?.status, 503);
+            } else {
+                assert_eq!(error.status, 400);
+                assert!(matches!(read, Ok(true)));
+                let committed: StoreState = serde_json::from_slice(&fs::read(path)?)?;
+                assert_eq!(committed.system_state.get("consumed"), Some(&json!(true)));
+            }
+        }
+        Ok(())
     }
 }

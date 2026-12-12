@@ -1,37 +1,64 @@
-.PHONY: spec-sync fmt verify-lean verify-proof-tree vet go-test test conformance build
+RUST_TEST ?= rust-test
+REMOTE ?=
+WORKER_MANIFEST ?=
+WORKER_SHA ?=
+REV ?=
+RUST_TEST_TIMEOUT ?= 600
+PROOF_TREE_FLAGS ?= --strict-fspec --strict-shell-seam
+
+.PHONY: spec-sync fmt lint test prop security miri proof proof-tree verify-proof-tree \
+	verify-lean verify-all proof-attest proof-compare vet go-test build conformance
 
 spec-sync:
 	axiloom spec sync --commit
 
 fmt:
-	gofmt -w cmd internal
-	cargo fmt --all
+	gofmt -w cmd internal && cargo fmt --all
 
-verify-lean:
-	./scripts/verify-lean.sh
+# Quote paths and values that are passed as single shell arguments.
+shell-quote = '$(subst ','"'"',$(1))'
+worker-pin = $(if $(strip $(WORKER_MANIFEST)),--worker-manifest $(call shell-quote,$(WORKER_MANIFEST)),--worker-sha256 $(if $(strip $(WORKER_SHA)),$(call shell-quote,$(WORKER_SHA)),"$$worker_sha"))
 
-PROOF_TREE_REMOTE ?=
-VERIFY_PROOF_TREE_FLAGS ?= --strict-fspec --strict-shell-seam
+define check-rev
+rev=$(call shell-quote,$(REV)); \
+	case "$$rev" in *[!0123456789abcdefABCDEF]*) exit 1 ;; esac; \
+	case "$${#rev}" in 40|64) printf yes ;; esac
+endef
 
-verify-proof-tree:
-	./scripts/verify-proof-tree.sh $(if $(PROOF_TREE_REMOTE),--remote $(PROOF_TREE_REMOTE)) $(VERIFY_PROOF_TREE_FLAGS)
+define run-rust-test
+$(if $(strip $(REMOTE)),,$(error REMOTE is required for $@. Set REMOTE to an SSH build host))
+$(if $(or $(strip $(REV)),$(filter proof-attest proof-compare,$@)),$(if $(shell $(check-rev)),,$(error REV must be a full 40- or 64-hex commit OID for $@)))
+$(if $(strip $(WORKER_MANIFEST)$(WORKER_SHA)),,worker_sha=$$($(call shell-quote,$(RUST_TEST)) proof-tree --print-verifier-sha256) || exit $$?;) \
+	$(call shell-quote,$(RUST_TEST)) --project . --remote $(call shell-quote,$(REMOTE)) \
+	$(worker-pin)$(if $(strip $(REV)), --rev $(call shell-quote,$(REV))) \
+	--timeout $(call shell-quote,$(RUST_TEST_TIMEOUT)) --format compact $(1)
+endef
 
-vet:
+lint test prop security miri proof:
+	$(call run-rust-test,$@)
+
+proof-tree:
+	$(call run-rust-test,proof-tree $(PROOF_TREE_FLAGS))
+
+verify-lean: proof
+
+verify-proof-tree: proof-tree
+
+verify-all: lint security prop miri test proof verify-proof-tree
+
+proof-attest:
+	$(call run-rust-test,proof-tree $(PROOF_TREE_FLAGS) --write-attestation lean/proof-attestation.json)
+
+proof-compare:
+	$(call run-rust-test,proof-tree $(PROOF_TREE_FLAGS) --compare-attestation lean/proof-attestation.json)
+
+vet: lint
 	go vet ./...
-	cargo clippy --workspace --all-targets -- -D warnings
 
 go-test:
-	go vet ./...
-	CGO_ENABLED=1 go test -race -count=1 ./...
+	go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...
 
-test: go-test
-	cargo test --workspace --all-targets --no-fail-fast
-	cargo test --workspace --doc
-
-conformance:
-	cargo build --bins
-	cargo test -p haligward-lease-conformance --all-targets -- --nocapture
+conformance: test
 
 build:
-	go build ./...
-	cargo build --release --bins
+	go build ./... && cargo build --release --bins

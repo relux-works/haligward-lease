@@ -1,15 +1,19 @@
-use nix::{fcntl::OFlag, unistd::Uid};
+use crate::local_fs::{atomic_write_at, check_private_dir, open_parent, open_read_at};
+use rustix::fs::Mode;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 pub const SCHEMA: &str = "haligward-lease-sessions/v1";
+const MAX_SESSION_CACHE_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CachedSession {
     #[serde(default)]
@@ -72,39 +76,51 @@ pub fn session_cache_path(explicit: &str) -> PathBuf {
 pub fn session_cache_key(url: &str) -> String {
     format!("url:{}", url.trim().trim_end_matches('/').to_lowercase())
 }
-fn bad_cache() -> std::io::Error {
-    std::io::Error::other("session cache must be an owned, non-symlink 0600 regular file")
-}
-fn check_metadata(meta: &fs::Metadata) -> std::io::Result<()> {
-    if !meta.is_file()
-        || meta.permissions().mode() & 0o7777 != 0o600
-        || meta.uid() != Uid::effective().as_raw()
-    {
-        return Err(bad_cache());
-    }
-    Ok(())
-}
-pub fn check_session_file(path: &Path) -> std::io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            check_metadata(&meta)?;
-            Ok(true)
+fn open_session_file_at(dir: &File, leaf: &OsStr) -> io::Result<Option<File>> {
+    match open_read_at(dir, leaf) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.mode() & 0o7777 != 0o600
+                || meta.uid() != rustix::process::geteuid().as_raw()
+            {
+                return Err(io::Error::other(
+                    "session cache must be an owned 0600 regular file with one link",
+                ));
+            }
+            Ok(Some(file))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
-pub fn load_session_cache(path: &Path) -> std::io::Result<SessionCache> {
-    if !check_session_file(path)? {
-        return Ok(SessionCache::default());
+fn open_session_file(path: &Path) -> io::Result<Option<File>> {
+    match open_parent(path, None) {
+        Ok((dir, leaf)) => {
+            let Some(file) = open_session_file_at(&dir, leaf)? else {
+                return Ok(None);
+            };
+            check_private_dir(&dir)?;
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-    check_metadata(&file.metadata()?)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
+}
+pub fn check_session_file(path: &Path) -> std::io::Result<bool> {
+    Ok(open_session_file(path)?.is_some())
+}
+pub fn load_session_cache(path: &Path) -> std::io::Result<SessionCache> {
+    let Some(file) = open_session_file(path)? else {
+        return Ok(SessionCache::default());
+    };
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take((MAX_SESSION_CACHE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_SESSION_CACHE_BYTES {
+        return Err(io::Error::other("session cache exceeds 1 MiB"));
+    }
     if raw.iter().all(u8::is_ascii_whitespace) {
         return Ok(SessionCache::default());
     }
@@ -117,42 +133,19 @@ pub fn load_session_cache(path: &Path) -> std::io::Result<SessionCache> {
     Ok(cache)
 }
 pub fn save_session_cache(path: &Path, cache: &SessionCache) -> std::io::Result<()> {
-    check_session_file(path)?;
     let mut cache = cache.clone();
     cache.schema = SCHEMA.into();
-    let mut raw = serde_json::to_vec_pretty(&cache)
-        .map_err(|_| std::io::Error::other("invalid session cache"))?;
+    let mut raw = Zeroizing::new(
+        serde_json::to_vec_pretty(&cache).map_err(|_| io::Error::other("invalid session cache"))?,
+    );
     raw.push(b'\n');
-    atomic_write(path, &raw, 0o600, 0o700)
-}
-pub(crate) fn atomic_write(
-    path: &Path,
-    raw: &[u8],
-    mode: u32,
-    dir_mode: u32,
-) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(dir_mode)
-        .create(dir)?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.is_file()
-    {
-        return Err(std::io::Error::other("refusing non-regular destination"));
+    if raw.len() > MAX_SESSION_CACHE_BYTES {
+        return Err(io::Error::other("session cache exceeds 1 MiB"));
     }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".haligward-lease-")
-        .tempfile_in(dir)?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    tmp.write_all(raw)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    File::open(dir)?.sync_all()
+    let (dir, leaf) = open_parent(path, Some(Mode::RWXU))?;
+    check_private_dir(&dir)?;
+    open_session_file_at(&dir, leaf)?;
+    atomic_write_at(&dir, leaf, &raw, Mode::RUSR | Mode::WUSR)
 }
 pub fn load_cached_session(
     explicit: &str,
@@ -227,5 +220,53 @@ pub fn warn(s: &CachedSession, out: &mut dyn Write) {
     let warning = format_superadmin_warning(s, now_unix());
     if !warning.is_empty() {
         let _ = writeln!(out, "{warning}");
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    #[test]
+    fn cache_read_is_bounded() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+        let path = temp.path().join("sessions.json");
+        save_session_cache(&path, &SessionCache::default())?;
+        fs::write(&path, vec![b' '; MAX_SESSION_CACHE_BYTES])?;
+        assert!(load_session_cache(&path)?.sessions.is_empty());
+        fs::write(&path, vec![b' '; MAX_SESSION_CACHE_BYTES + 1])?;
+        assert!(load_session_cache(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cache_refuses_hardlinks_symlinked_ancestors_and_open_parents() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let real = temp.path().join("real");
+        let file = real.join("private/sessions.json");
+        let cache = SessionCache::default();
+        save_session_cache(&file, &cache)?;
+
+        let hardlink = real.join("hardlink");
+        fs::hard_link(&file, &hardlink)?;
+        assert!(load_session_cache(&file).is_err());
+        assert!(save_session_cache(&file, &cache).is_err());
+        fs::remove_file(hardlink)?;
+
+        let alias = temp.path().join("alias");
+        symlink(&real, &alias)?;
+        let through_alias = alias.join("private/sessions.json");
+        assert!(load_session_cache(&through_alias).is_err());
+        assert!(save_session_cache(&through_alias, &cache).is_err());
+
+        fs::set_permissions(real.join("private"), fs::Permissions::from_mode(0o755))?;
+        assert!(load_session_cache(&file).is_err());
+        assert!(save_session_cache(&file, &cache).is_err());
+        Ok(())
     }
 }

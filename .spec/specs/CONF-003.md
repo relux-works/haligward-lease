@@ -1,8 +1,8 @@
 # CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX & Aqua LaunchAgent)
 
-<!-- axiloom-spec-sync: key=CONF-003 type=conformance state=accepted rev_no=3 rev_id=rev_c6p2ljjwqyqnnib72oictrjmsy -->
+<!-- axiloom-spec-sync: key=CONF-003 type=conformance state=accepted rev_no=6 rev_id=rev_clgwvjwsgjznmqniaonkoeh23q -->
 
-> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_c6p2ljjwqyqnnib72oictrjmsy`)
+> **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_clgwvjwsgjznmqniaonkoeh23q`)
 > **Grounded On:** [SPEC-003](./SPEC-003.md)
 
 ## 1. Purpose & Runner Binding

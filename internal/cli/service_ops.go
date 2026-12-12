@@ -22,6 +22,8 @@ type leaseServiceDeps struct {
 	userHome    func() (string, error)
 	isTempPath  func(string) bool
 	runLaunchct func(ctx context.Context, args ...string) ([]byte, error)
+	syncPlist   func(*os.File) error
+	renamePlist func(string, string) error
 	httpClient  *http.Client
 	probeWait   time.Duration
 	probeStep   time.Duration
@@ -35,12 +37,44 @@ func defaultLeaseServiceDeps() leaseServiceDeps {
 		isTempPath: isTempPath,
 		runLaunchct: func(ctx context.Context, args ...string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, "/bin/launchctl", args...)
+			cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 			return cmd.CombinedOutput()
 		},
 		httpClient: &http.Client{Timeout: 2 * time.Second},
 		probeWait:  5 * time.Second,
 		probeStep:  200 * time.Millisecond,
 	}
+}
+
+type bootoutOutcome uint8
+
+const (
+	bootoutIndeterminate bootoutOutcome = iota
+	bootoutUnloaded
+	bootoutNotLoaded
+)
+
+func launchctlBootout(ctx context.Context, deps leaseServiceDeps, target string) (bootoutOutcome, error) {
+	output, err := deps.runLaunchct(ctx, "bootout", target)
+	if err == nil {
+		return bootoutUnloaded, nil
+	}
+	var exit interface{ ExitCode() int }
+	if errors.As(err, &exit) {
+		var absent string
+		switch exit.ExitCode() {
+		case 3:
+			absent = "Boot-out failed: 3: No such process"
+		case 113:
+			absent = "Boot-out failed: 113: Could not find specified service"
+		}
+		for _, line := range strings.Split(string(output), "\n") {
+			if absent != "" && strings.TrimSpace(line) == absent {
+				return bootoutNotLoaded, nil
+			}
+		}
+	}
+	return bootoutIndeterminate, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 }
 
 func renderLeaseLaunchAgentPlist(spec leaseServiceSpec) (string, error) {
@@ -131,48 +165,100 @@ func renderLeaseLaunchAgentPlist(spec leaseServiceSpec) (string, error) {
 	return b.String(), nil
 }
 
-func writePlistAtomic(plistPath string, content []byte) error {
-	dir := filepath.Dir(plistPath)
+type stagedPlist struct {
+	dir      *os.File
+	path     string
+	temp     string
+	backup   string
+	original os.FileInfo
+}
+
+func (p *stagedPlist) cleanup() {
+	if p.temp != "" {
+		_ = os.Remove(p.temp)
+	}
+	if p.backup != "" {
+		_ = os.Remove(p.backup)
+	}
+	_ = p.dir.Close()
+}
+
+func (p *stagedPlist) originalInPlace() bool {
+	if p.original == nil {
+		return false
+	}
+	current, err := os.Lstat(p.path)
+	return err == nil && os.SameFile(p.original, current)
+}
+
+func stagePlist(path string, content []byte, syncFile func(*os.File) error) (*stagedPlist, error) {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create LaunchAgents directory %s: %w", dir, err)
+		return nil, fmt.Errorf("create LaunchAgents directory %s: %w", dir, err)
 	}
-	if st, err := os.Lstat(plistPath); err == nil {
-		if !st.Mode().IsRegular() {
-			return fmt.Errorf("refusing non-regular plist path %s", plistPath)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	original, err := os.Lstat(path)
+	if err == nil && !original.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular plist path %s", path)
 	}
-	tmp, err := os.CreateTemp(dir, ".haligward-lease-*.plist.tmp")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	parent, err := os.Open(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	tmpName := tmp.Name()
-	ok := false
+	p := &stagedPlist{dir: parent, path: path, original: original}
+	ready := false
 	defer func() {
-		if !ok {
-			_ = os.Remove(tmpName)
+		if !ready {
+			p.cleanup()
 		}
 	}()
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
+	tmp, err := os.CreateTemp(dir, ".haligward-lease-*.plist.tmp")
+	if err != nil {
+		return nil, err
+	}
+	p.temp = tmp.Name()
+	if _, err = tmp.Write(content); err == nil {
+		err = tmp.Chmod(0o644)
+	}
+	if err == nil {
+		err = syncFile(tmp)
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return nil, err
+	}
+	// Retain the original inode until the directory sync commits the rename.
+	if original != nil {
+		backup := p.temp + ".previous"
+		if err := os.Link(path, backup); err != nil {
+			return nil, err
+		}
+		p.backup = backup
+	}
+	ready = true
+	return p, nil
+}
+
+func (p *stagedPlist) publish(deps leaseServiceDeps) error {
+	if err := deps.renamePlist(p.temp, p.path); err != nil {
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
+	p.temp = ""
+	if err := deps.syncPlist(p.dir); err != nil {
+		var restoreErr error
+		if p.backup != "" {
+			restoreErr = os.Rename(p.backup, p.path)
+			p.backup = "" // Retain the backup for recovery if the restore failed.
+		} else {
+			restoreErr = os.Remove(p.path)
+		}
+		if restoreErr != nil {
+			return fmt.Errorf("%w; restore plist failed: %w", err, restoreErr)
+		}
+		_ = p.dir.Sync()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, plistPath); err != nil {
-		return err
-	}
-	ok = true
 	return nil
 }
 
@@ -485,18 +571,46 @@ func runServiceInstall(ctx context.Context, args []string, stdout, stderr io.Wri
 		_, _ = fmt.Fprintf(stderr, "service install: create state dir: %v\n", err)
 		return 1
 	}
-	if err := writePlistAtomic(spec.PlistPath, []byte(plistXML)); err != nil {
-		_, _ = fmt.Fprintf(stderr, "service install: write plist: %v\n", err)
+	if deps.syncPlist == nil {
+		deps.syncPlist = (*os.File).Sync
+	}
+	if deps.renamePlist == nil {
+		deps.renamePlist = os.Rename
+	}
+	staged, err := stagePlist(spec.PlistPath, []byte(plistXML), deps.syncPlist)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "service install: stage plist: %v\n", err)
 		return 1
 	}
 	domain := fmt.Sprintf("gui/%d", deps.uid)
 	target := domain + "/" + spec.Label
-	_, bootoutErr := deps.runLaunchct(ctx, "bootout", target)
-	out, err := deps.runLaunchct(ctx, "bootstrap", domain, spec.PlistPath)
-	if err != nil && bootoutErr == nil {
-		time.Sleep(150 * time.Millisecond)
-		out, err = deps.runLaunchct(ctx, "bootstrap", domain, spec.PlistPath)
+	bootout, bootoutErr := launchctlBootout(ctx, deps, target)
+	if bootout == bootoutIndeterminate {
+		staged.cleanup()
+		_, _ = fmt.Fprintf(stderr, "service install: launchctl bootout %s failed: %v\n", target, bootoutErr)
+		return 1
 	}
+	// launchd can take a moment to release the label after a successful bootout.
+	bootstrap := func() ([]byte, error) {
+		out, err := deps.runLaunchct(ctx, "bootstrap", domain, spec.PlistPath)
+		if err != nil && bootout == bootoutUnloaded {
+			time.Sleep(150 * time.Millisecond)
+			return deps.runLaunchct(ctx, "bootstrap", domain, spec.PlistPath)
+		}
+		return out, err
+	}
+	err = staged.publish(deps)
+	staged.cleanup()
+	if err != nil {
+		if bootout == bootoutUnloaded && staged.originalInPlace() {
+			if _, rollbackErr := bootstrap(); rollbackErr != nil {
+				err = fmt.Errorf("%w. Rollback bootstrap failed: %w", err, rollbackErr)
+			}
+		}
+		_, _ = fmt.Fprintf(stderr, "service install: publish plist: %v\n", err)
+		return 1
+	}
+	out, err := bootstrap()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "service install: launchctl bootstrap %s %s failed (%v: %s)\n", domain, spec.PlistPath, err, strings.TrimSpace(string(out)))
 		return 1
@@ -554,8 +668,12 @@ func runServiceUninstall(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	plistPath, _ = filepath.Abs(plistPath)
 	target := fmt.Sprintf("gui/%d/%s", deps.uid, launchAgentLabel)
-	_, bootoutErr := deps.runLaunchct(ctx, "bootout", target)
-	unloaded := bootoutErr == nil
+	bootout, bootoutErr := launchctlBootout(ctx, deps, target)
+	if bootout == bootoutIndeterminate {
+		_, _ = fmt.Fprintf(stderr, "service uninstall: launchctl bootout %s failed: %v\n", target, bootoutErr)
+		return 1
+	}
+	unloaded := bootout == bootoutUnloaded
 	removed := false
 	if st, serr := os.Lstat(plistPath); serr == nil {
 		if !st.Mode().IsRegular() {

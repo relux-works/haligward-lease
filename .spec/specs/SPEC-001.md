@@ -1,10 +1,10 @@
 # SPEC-001: Haligward Lease v4 Core Pool/Lease FSM, SQLite v4 Store, Dual HTTP/Unix Transport & Active Expiry Eviction Hooks
 
-<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=7 rev_id=rev_xai3wffkm3tutdcefnnpqpz7ki -->
+<!-- axiloom-spec-sync: key=SPEC-001 type=spec state=accepted rev_no=11 rev_id=rev_pfwo7wg4hopqj4xbu6aezsptrm -->
 
-> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r7` (`rev_xai3wffkm3tutdcefnnpqpz7ki`)
+> **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r11` (`rev_pfwo7wg4hopqj4xbu6aezsptrm`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md), [FSPEC-001](./FSPEC-001.md)
-> **Supports:** [CONF-001](./CONF-001.md), [SPEC-002](./SPEC-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
+> **Supports:** [CONF-001](./CONF-001.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
 
 ## 1. Abstract, Scope & Non-Goals
 
@@ -192,7 +192,11 @@ SQLite MUST run with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAG
 | `daemon_unavailable`, `clock_unavailable`, `result_unknown`, `storage_unavailable`, `state_corrupt`, `state_incompatible`, `permissions_invalid`, `unsafe_state_path`, `socket_path_too_long`, `instance_running`, `socket_stale_uncertain` | `503` | `69` | Valid ID if known | `{}` | Preserves durable DB/WAL; rollback confirmed for `storage_unavailable`, uncertain for `result_unknown`. |
 | `client_interrupted` (CLI only) | n/a | `130` | Valid/generated key | `{"attempt_state":"not_sent"|"unknown"}` | Zero implicit cancel/release/retry. |
 
-**Fixed Refusal Precedence**: (1) OS peer/path/permission checks -> (2) Frame UTF-8/size/unique-keys -> (3) Auth & RBAC gate -> (4) Envelope version/op/field grammar/types -> (5) Clock sample + due-work pass -> (6) Existing `request_id` idempotency check (`request_id_conflict`) -> (7) New acquire policy order: `duration_exceeds_max` > `wait_exceeds_max` > `unknown_tag` > `adapter_required` > `pool_disabled` > `no_wait_busy` / `queue_sequence_exhausted`.
+**Transport-Specific Refusal Precedence**:
+- **HTTP RPC/REST (`POST /v1/rpc`, `/v1/*`)**: (1) TLS 1.3 + HTTP/2 connection/header/body-size limits (`413`) -> (2) `Authorization: Bearer` authentication (`401`/`403`) BEFORE reading/parsing protected POST bodies -> (3) Strict JSON UTF-8/depth/unique-keys + envelope version/op/field grammar (`400`) -> (4) RBAC authorization (`403`) -> (5) Clock sample + due-work pass (`503`) -> (6) Existing `request_id` idempotency check (`request_id_conflict`) -> (7) Core `lease.acquire` policy order.
+- **Unix Socket (`service.sock`)**: (1) OS peer UID/path/permission checks -> (2) Line frame UTF-8/size (`frame_too_large`)/strict JSON unique-keys (`invalid_json`) -> (3) Optional `auth_token` or `--rbac-enforce` authentication (`unauthenticated`/`forbidden`) -> (4) Envelope version/op/field grammar -> (5) RBAC authorization (`forbidden`) -> (6) Clock sample + due-work pass -> (7) Existing `request_id` idempotency check -> (8) Core `lease.acquire` policy order.
+- **HTTP SSO/Auth Routes (`/auth/*`, `/v1/sso/*`)**: Governed by `SPEC-003` (protected routes authenticate Bearer session before reading POST bodies; public challenge/verify endpoints enforce strict JSON size/depth bounds before SDK dispatch).
+- **Core `lease.acquire` Policy Order (Identical Across Transports, Proven in `FSPEC-001`)**: `duration_exceeds_max` > `wait_exceeds_max` > `unknown_tag` > `adapter_required` > `pool_disabled` > `GrantNow` | `no_wait_busy` | `queue_sequence_exhausted` | `Enqueue`.
 
 ### 4.6 Legacy Migration Compatibility Aliases (`HL-COMPAT-001..004`)
 - **Env Precedence**: `HALIGWARD_LEASE_URL` > `ARCHON_LEASE_URL` > `SWARMA_LEASE_URL`; `HALIGWARD_LEASE_TOKEN` > `ARCHON_LEASE_TOKEN` > `SWARMA_LEASE_TOKEN`; `HALIGWARD_LEASE_BOOTSTRAP_ADMIN` > `ARCHON_LEASE_BOOTSTRAP_ADMIN` > `SWARMA_LEASE_BOOTSTRAP_ADMIN`.

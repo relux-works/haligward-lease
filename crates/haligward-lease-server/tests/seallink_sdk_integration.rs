@@ -1,3 +1,5 @@
+#![cfg(not(miri))]
+
 //! Real pinned-SDK signatures, Merkle proofs, and daemon HTTP on ephemeral ports.
 #![forbid(unsafe_code)]
 use haligward_lease_server::{
@@ -25,7 +27,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::{
     Arc,
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
 };
 use std::time::{Duration, UNIX_EPOCH};
 const NOW: i64 = 1_800_000_000;
@@ -36,9 +38,17 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn wire<T>(r: Result<T, RefusalCode>) -> SdkResult<T> {
     r.map_err(SdkError::from)
 }
-struct TestClock(AtomicI64);
+struct TestClock(AtomicI64, AtomicBool);
+impl TestClock {
+    fn set_fail(&self, fail: bool) {
+        self.1.store(fail, Ordering::SeqCst);
+    }
+}
 impl Clock for TestClock {
     fn sample(&self) -> Result<ClockSample, ClockError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(ClockError);
+        }
         let now = self.0.load(Ordering::SeqCst);
         Ok(ClockSample {
             wall: UNIX_EPOCH + Duration::from_secs(u64::try_from(now).map_err(|_| ClockError)?),
@@ -57,9 +67,9 @@ impl Fixture {
     fn new() -> TestResult<Self> {
         let dir = tempfile::Builder::new()
             .prefix("hl-sdk-")
-            .tempdir_in("/tmp")?;
+            .tempdir_in(std::fs::canonicalize("/tmp")?)?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        let clock = Arc::new(TestClock(AtomicI64::new(NOW)));
+        let clock = Arc::new(TestClock(AtomicI64::new(NOW), AtomicBool::new(false)));
         let config = ServerConfig {
             state_dir: Some(dir.path().canonicalize()?),
             socket_path: Some(dir.path().canonicalize()?.join("s.sock")),
@@ -518,7 +528,7 @@ async fn real_sdk_daemon_auth_rbac_invites_audit_and_restart() -> TestResult {
         200,
     )
     .await?;
-    let (user, _) = login(
+    let (user, user_response) = login(
         &client,
         &base,
         "id/worker",
@@ -550,13 +560,36 @@ async fn real_sdk_daemon_auth_rbac_invites_audit_and_restart() -> TestResult {
     )
     .await?;
     assert_eq!(me["actor_id"], actor);
-    assert_eq!(me["scopes"]["tag:build.sdk"], "write");
-    assert!(
+    assert_eq!(me["card_digest"], user_id.card_sha256);
+    assert_eq!(me["record"], user_response["record"]);
+    assert_eq!(me["record"]["sub"], user_id.sub);
+    assert_eq!(me["record"]["role"], "user");
+    let identities = request(
+        &client,
+        &base,
+        Method::GET,
+        "/v1/sso/identities?role=%75ser",
+        &admin,
+        Value::Null,
+        200,
+    )
+    .await?;
+    let filtered = identities["identities"]
+        .as_array()
+        .ok_or("identities missing")?;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0]["sub"], user_id.sub);
+    assert_eq!(me["expires_at"], NOW + 28800);
+    assert_eq!(me["session_expires_at"], NOW + 28800);
+    assert_eq!(me["scopes"], me["record"]["scopes"]);
+    assert_eq!(me["scopes"][0]["project_id"], "tag:build.sdk");
+    assert_eq!(me["scopes"][0]["level"], "write");
+    assert_eq!(
         runtime
             .authenticate_session(&user)
             .map_err(|_| "session failed")?
-            .expires_at
-            .ends_with('Z')
+            .expires_at,
+        NOW + 28800
     );
     let denied = rpc(
         &client,
@@ -815,6 +848,15 @@ async fn real_sdk_daemon_auth_rbac_invites_audit_and_restart() -> TestResult {
     )
     .await?;
     assert!(draft["cli_command"].as_str().is_some_and(|s| !s.is_empty()));
+    for (project, count) in [("tag%3Abuild.sdk", 1), ("tag%3Aother", 0)] {
+        let path = format!("/v1/sso/invites?project_id={project}");
+        let result = request(&client, &base, Method::GET, &path, &admin, Value::Null, 200).await?;
+        let invites = result["invites"].as_array().ok_or("invites missing")?;
+        assert_eq!(invites.len(), count);
+        if let Some(invite) = invites.first() {
+            assert_eq!(invite["jti"], draft["jti"]);
+        }
+    }
     request(
         &client,
         &base,
@@ -1234,8 +1276,14 @@ async fn go_state_cutover_scope_parity_and_readonly_no_rewrite() -> TestResult {
         .authenticate_session(session_token)
         .map_err(|e| format!("{e:?}"))?;
     assert_eq!(caller.identity.iss, "seallink:regtest");
-    assert_eq!(caller.scopes.get("tag:gpu-a").map(String::as_str), Some("write"));
-    assert_eq!(caller.scopes.get("tag:gpu-b").map(String::as_str), Some("read"));
+    assert_eq!(
+        caller.scopes.get("tag:gpu-a").map(String::as_str),
+        Some("write")
+    );
+    assert_eq!(
+        caller.scopes.get("tag:gpu-b").map(String::as_str),
+        Some("read")
+    );
 
     let mut cfg = f.config.clone();
     cfg.seallink_runtime = Some(runtime);
@@ -1251,6 +1299,23 @@ async fn go_state_cutover_scope_parity_and_readonly_no_rewrite() -> TestResult {
         .json()
         .await?;
     assert_eq!(methods["genesis"], GENESIS);
+
+    let me = request(
+        &client,
+        &base,
+        Method::GET,
+        "/v1/auth/me",
+        session_token,
+        Value::Null,
+        200,
+    )
+    .await?;
+    assert_eq!(me["expires_at"], NOW + 3600);
+    assert_eq!(me["session_expires_at"], NOW + 3600);
+    assert_eq!(
+        me["scopes"],
+        go_auth_state["records"][&user_id.sub]["scopes"]
+    );
 
     // Seed gpu-a and gpu-b resources as bootstrap superadmin via Unix/admin login.
     let (root_tok, _) = login(&client, &base, "id/root", &root_key, None, 1).await?;
@@ -1341,25 +1406,218 @@ async fn go_state_cutover_scope_parity_and_readonly_no_rewrite() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn failed_persistence_returns_unavailable_and_keeps_runtime_closed() -> TestResult {
+#[tokio::test]
+async fn failed_persistence_returns_unavailable_and_keeps_runtime_closed() -> TestResult {
+    check_failed_persistence(STATE_FILE).await
+}
+
+#[tokio::test]
+async fn failed_role_commit_keeps_runtime_closed_even_when_auth_snapshot_succeeds() -> TestResult {
+    check_failed_persistence("rbac-admin-state.json").await
+}
+
+async fn check_failed_persistence(state_file: &str) -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
     let f = Fixture::new()?;
+    let key = wire(SigningKey::generate(SigAlg::Ed25519))?;
+    f.register("id/root", &key)?;
     let runtime = f.runtime()?;
-    let path = f.dir.path().join(STATE_FILE);
-    std::fs::remove_file(&path)?;
+    let mut server = Server::start_daemon(ServerConfig {
+        seallink_runtime: Some(runtime.clone()),
+        ..f.config.clone()
+    })
+    .await?;
+    let base = format!("http://{}", server.http_addr().ok_or("HTTP disabled")?);
+    let client = Client::new();
+    let (token, _) = login(&client, &base, "id/root", &key, None, 1).await?;
+    let path = f.dir.path().join(state_file);
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
     std::fs::create_dir(&path)?;
-    let error = runtime
-        .create_challenge(json!({}))
-        .err()
-        .ok_or("unsafe state accepted")?;
+    let result = if state_file == STATE_FILE {
+        runtime.create_challenge(json!({}))
+    } else {
+        let caller = runtime
+            .authenticate_session(&token)
+            .map_err(|_| "session failed")?;
+        runtime.save_role(
+            &caller,
+            json!({"slug":"observer","scope":"project","capabilities":["leases.read"]}),
+        )
+    };
+    let error = result.err().ok_or("unsafe state accepted")?;
     assert_eq!(error.status, 503);
     assert_eq!(error.code, "STORAGE_ERROR");
     assert_eq!(error.error, "SealLink SSO unavailable");
     std::fs::remove_dir(&path)?;
+    let response = rpc(
+        &client,
+        &base,
+        &token,
+        "service.status",
+        None,
+        json!({}),
+        503,
+    )
+    .await?;
+    assert_eq!(response["code"], "storage_unavailable");
+    let response = request(
+        &client,
+        &base,
+        Method::GET,
+        "/v1/status",
+        &token,
+        Value::Null,
+        503,
+    )
+    .await?;
+    assert_eq!(response["code"], "storage_unavailable");
+
+    let mut socket = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+    let frame = json!({
+        "version":1, "type":"request", "op":"service.status", "data":{}, "auth_token":token
+    });
+    socket
+        .get_mut()
+        .write_all(format!("{frame}\n").as_bytes())
+        .await?;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), socket.read_line(&mut line)).await??;
+    assert_eq!(
+        serde_json::from_str::<Value>(&line)?["code"],
+        "storage_unavailable"
+    );
+    server.close().await?;
+
+    let read_error = runtime
+        .authenticate_session("invalid")
+        .err()
+        .ok_or("failed runtime accepted a read")?;
+    assert_eq!(read_error.status, 503);
     let error = runtime
         .create_challenge(json!({}))
         .err()
         .ok_or("failed runtime reopened")?;
     assert_eq!(error.status, 503);
+    Ok(())
+}
+
+#[test]
+fn sdk_state_rejects_linked_files_and_symlinked_parents() -> TestResult {
+    let f = Fixture::new()?;
+    let dir = f.dir.path();
+    drop(f.runtime()?);
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(dir, &alias)?;
+    let cfg = ServerConfig {
+        seallink_state_file: Some(alias.join(STATE_FILE)),
+        ..f.config.clone()
+    };
+    assert!(SealLinkSdkRuntime::new_with_resolver(&cfg, dir, f.resolver.clone()).is_err());
+    let kv_path = dir.join("rbac-admin-state.json");
+    std::fs::write(&kv_path, b"{}")?;
+    std::fs::set_permissions(&kv_path, std::fs::Permissions::from_mode(0o600))?;
+    for path in [dir.join(STATE_FILE), kv_path] {
+        let linked = dir.join("extra-link");
+        std::fs::hard_link(&path, &linked)?;
+        assert!(f.runtime().is_err());
+        std::fs::remove_file(linked)?;
+    }
+    let runtime = f.runtime()?;
+    let auth = dir.join(STATE_FILE);
+    let original = std::fs::read(&auth)?;
+    std::fs::hard_link(&auth, dir.join("extra-link"))?;
+    assert_eq!(
+        runtime
+            .create_challenge(json!({}))
+            .err()
+            .ok_or("linked state replaced")?
+            .status,
+        503
+    );
+    assert_eq!(std::fs::read(auth)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn clock_failure_surfaces_clock_unavailable_across_rpc_rest_and_unix() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let f = Fixture::new()?;
+    let key = wire(SigningKey::generate(SigAlg::Ed25519))?;
+    f.register("id/root", &key)?;
+    let runtime = f.runtime()?;
+    let mut server = Server::start_daemon(ServerConfig {
+        seallink_runtime: Some(runtime.clone()),
+        ..f.config.clone()
+    })
+    .await?;
+    let base = format!("http://{}", server.http_addr().ok_or("HTTP disabled")?);
+    let client = Client::new();
+    let (token, _) = login(&client, &base, "id/root", &key, None, 1).await?;
+
+    f.clock.set_fail(true);
+
+    let auth_me = request(
+        &client,
+        &base,
+        Method::GET,
+        "/auth/me",
+        &token,
+        Value::Null,
+        503,
+    )
+    .await?;
+    assert_eq!(auth_me["code"], "CLOCK_UNAVAILABLE");
+
+    let rpc_resp = rpc(
+        &client,
+        &base,
+        &token,
+        "service.status",
+        None,
+        json!({}),
+        503,
+    )
+    .await?;
+    assert_eq!(rpc_resp["code"], "clock_unavailable");
+
+    let rest_resp = request(
+        &client,
+        &base,
+        Method::GET,
+        "/v1/status",
+        &token,
+        Value::Null,
+        503,
+    )
+    .await?;
+    assert_eq!(rest_resp["code"], "clock_unavailable");
+
+    let mut socket = BufReader::new(UnixStream::connect(server.socket_path()).await?);
+    let frame = json!({
+        "version": 1,
+        "type": "request",
+        "op": "service.status",
+        "data": {},
+        "auth_token": token
+    });
+    socket
+        .get_mut()
+        .write_all(format!("{frame}\n").as_bytes())
+        .await?;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), socket.read_line(&mut line)).await??;
+    assert_eq!(
+        serde_json::from_str::<Value>(&line)?["code"],
+        "clock_unavailable"
+    );
+
+    f.clock.set_fail(false);
+    server.close().await?;
     Ok(())
 }

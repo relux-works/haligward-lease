@@ -1,8 +1,8 @@
 # Haligward Lease — Unified Compiled Specification
 
 - **Project ID:** `proj_vhn5gb3gn26pdyucfb4bwyilxm`
-- **Board Sequence (`board_seq`):** `336`
-- **Published Nodes:** `11` (`20` support edges)
+- **Board Sequence (`board_seq`):** `556`
+- **Published Nodes:** `11` (`19` support edges)
 
 ## Table of Contents
 
@@ -20,7 +20,7 @@
   - [`CONF-004` — CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)](./specs/CONF-004.md) (`accepted`)
 - **8. Additional Published Knowledge**
   - [`FSPEC-001` — FSPEC-001: Pure Zero-I/O Lease State Machine, Fencing, Policy & Scoped RBAC Formal Core](./specs/FSPEC-001.md) (`accepted`)
-  - [`PROOF-001` — PROOF-001: Lean 4 Formal Proof Suite for FSPEC-001 (17 Theorems, 0 Sorry, Strict Shell Seam)](./specs/PROOF-001.md) (`accepted`)
+  - [`PROOF-001` — PROOF-001: Lean 4 Formal Proof Suite for FSPEC-001 (38 Gated Theorems, SpecModel+Refinement, 0 Sorry, Strict Shell Seam)](./specs/PROOF-001.md) (`accepted`)
 
 ---
 
@@ -60,9 +60,9 @@ Haligward Lease defines strict abstract boundary interfaces for external or sibl
 
 ### SPEC-001: Haligward Lease v4 Core Pool/Lease FSM, SQLite v4 Store, Dual HTTP/Unix Transport & Active Expiry Eviction Hooks
 
-- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r7` (`rev_xai3wffkm3tutdcefnnpqpz7ki`)
+- **Key:** `SPEC-001` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r11` (`rev_pfwo7wg4hopqj4xbu6aezsptrm`)
 - **Grounded On:** `AXIOM-001`, `FSPEC-001`
-- **Supports:** `CONF-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`
+- **Supports:** `CONF-001`, `SPEC-003`, `SPEC-004`
 
 ## 1. Abstract, Scope & Non-Goals
 
@@ -250,7 +250,11 @@ SQLite MUST run with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAG
 | `daemon_unavailable`, `clock_unavailable`, `result_unknown`, `storage_unavailable`, `state_corrupt`, `state_incompatible`, `permissions_invalid`, `unsafe_state_path`, `socket_path_too_long`, `instance_running`, `socket_stale_uncertain` | `503` | `69` | Valid ID if known | `{}` | Preserves durable DB/WAL; rollback confirmed for `storage_unavailable`, uncertain for `result_unknown`. |
 | `client_interrupted` (CLI only) | n/a | `130` | Valid/generated key | `{"attempt_state":"not_sent"|"unknown"}` | Zero implicit cancel/release/retry. |
 
-**Fixed Refusal Precedence**: (1) OS peer/path/permission checks -> (2) Frame UTF-8/size/unique-keys -> (3) Auth & RBAC gate -> (4) Envelope version/op/field grammar/types -> (5) Clock sample + due-work pass -> (6) Existing `request_id` idempotency check (`request_id_conflict`) -> (7) New acquire policy order: `duration_exceeds_max` > `wait_exceeds_max` > `unknown_tag` > `adapter_required` > `pool_disabled` > `no_wait_busy` / `queue_sequence_exhausted`.
+**Transport-Specific Refusal Precedence**:
+- **HTTP RPC/REST (`POST /v1/rpc`, `/v1/*`)**: (1) TLS 1.3 + HTTP/2 connection/header/body-size limits (`413`) -> (2) `Authorization: Bearer` authentication (`401`/`403`) BEFORE reading/parsing protected POST bodies -> (3) Strict JSON UTF-8/depth/unique-keys + envelope version/op/field grammar (`400`) -> (4) RBAC authorization (`403`) -> (5) Clock sample + due-work pass (`503`) -> (6) Existing `request_id` idempotency check (`request_id_conflict`) -> (7) Core `lease.acquire` policy order.
+- **Unix Socket (`service.sock`)**: (1) OS peer UID/path/permission checks -> (2) Line frame UTF-8/size (`frame_too_large`)/strict JSON unique-keys (`invalid_json`) -> (3) Optional `auth_token` or `--rbac-enforce` authentication (`unauthenticated`/`forbidden`) -> (4) Envelope version/op/field grammar -> (5) RBAC authorization (`forbidden`) -> (6) Clock sample + due-work pass -> (7) Existing `request_id` idempotency check -> (8) Core `lease.acquire` policy order.
+- **HTTP SSO/Auth Routes (`/auth/*`, `/v1/sso/*`)**: Governed by `SPEC-003` (protected routes authenticate Bearer session before reading POST bodies; public challenge/verify endpoints enforce strict JSON size/depth bounds before SDK dispatch).
+- **Core `lease.acquire` Policy Order (Identical Across Transports, Proven in `FSPEC-001`)**: `duration_exceeds_max` > `wait_exceeds_max` > `unknown_tag` > `adapter_required` > `pool_disabled` > `GrantNow` | `no_wait_busy` | `queue_sequence_exhausted` | `Enqueue`.
 
 ### 4.6 Legacy Migration Compatibility Aliases (`HL-COMPAT-001..004`)
 - **Env Precedence**: `HALIGWARD_LEASE_URL` > `ARCHON_LEASE_URL` > `SWARMA_LEASE_URL`; `HALIGWARD_LEASE_TOKEN` > `ARCHON_LEASE_TOKEN` > `SWARMA_LEASE_TOKEN`; `HALIGWARD_LEASE_BOOTSTRAP_ADMIN` > `ARCHON_LEASE_BOOTSTRAP_ADMIN` > `SWARMA_LEASE_BOOTSTRAP_ADMIN`.
@@ -278,8 +282,8 @@ SQLite MUST run with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAG
 
 ### SPEC-002: Pluggable Identity Verifier Contract, Opt-In Local JWS Auth Stub & Scoped Pool RBAC (admin, consumer, watcher)
 
-- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_2y6ck3j5yq75wb3l4oe7psnzka`)
-- **Grounded On:** `AXIOM-001`, `FSPEC-001`, `SPEC-001`
+- **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r9` (`rev_6jynwalngmoqa3jcqegx5z6ikq`)
+- **Grounded On:** `AXIOM-001`, `FSPEC-001`
 - **Supports:** `CONF-002`, `SPEC-003`, `SPEC-004`
 
 ## 1. Abstract, Scope & Non-Goals
@@ -357,11 +361,13 @@ type IdentityVerifier interface {
 | Operation(s) | Target Scope | Minimum Role | Additional Ownership / Special Guard |
 | --- | --- | --- | --- |
 | `rbac.grant`, `rbac.revoke`, `rbac.list` | Global (`*`) | `admin` | `rbac.revoke` refuses deleting the final `(role='admin', scope='*')` row (`invalid_transition`). |
-| `resource.add`, `resource.disable`, `resource.enable`, `resource.recover`, `pool.configure`, `lease.evict` | Target pool `tag` | `admin` | If target object not found, caller must hold global `admin` to reach `unknown_*` / syntax refusal (anti-enumeration). |
-| `lease.acquire`, `lease.wait` | Target pool `tag` | `consumer` (`admin` also allowed) | Missing `requester_id` auto-binds to `identity.sub`; mismatched `requester_id` fails `forbidden`; missing `notify_sanctuary_holder`/`supervisor` auto-populates from `identity.execution`/`supervisor`. |
-| `lease.renew`, `lease.cancel`, `lease.release` | Target pool `tag` | `consumer` or `admin` | `admin` allowed across holders; `consumer` allowed iff `ownerSub != "" && identity.sub == ownerSub`. |
+| `resource.add`, `resource.disable`, `resource.enable`, `resource.recover`, `pool.configure`, `lease.evict` | Target pool `tag` | `admin` | Found targets require `scoped_role == admin`. On missing target (`target_found == false`), caller MUST hold `global_role == admin` to reach `unknown_*` / syntax refusal; `watcher`/`consumer`/`none` receive `403 forbidden` (anti-enumeration). |
+| `lease.acquire`, `lease.wait` | Target pool `tag` | `consumer` (`admin` also allowed) | Missing `requester_id` auto-binds to `identity.sub`; mismatched `requester_id` fails `forbidden`; missing `notify_sanctuary_holder`/`supervisor` auto-populates from `identity.execution`/`supervisor`. On missing `lease.wait` target, requires `global_role in {admin, consumer}`. |
+| `lease.renew`, `lease.cancel`, `lease.release` | Target pool `tag` | `consumer` or `admin` | Found targets allow `admin` across holders or `consumer` iff `ownerSub != "" && identity.sub == ownerSub`. On missing target (`target_found == false`), requires `global_role in {admin, consumer}`; `watcher` or zero-global-role callers receive `403 forbidden`. |
 | `service.status`, `audit.list` | Global (`*`) | `watcher` | Any valid global role (`watcher`, `consumer`, `admin`) allowed. |
-| `queue.status`, `lease.status`, `eviction.list` | Target `tag` (if tag-scoped) or Global (`*`) | `watcher` | Class/unfiltered queries require global role; tag/lease/request lookups allow global OR tag-scoped role. |
+| `queue.status`, `lease.status`, `eviction.list` | Target `tag` (if tag-scoped) or Global (`*`) | `watcher` | Class/unfiltered queries require global role; found tag/lease/request lookups allow global OR tag-scoped role; missing `lease.status`/`eviction.list` target requires any non-`none` `global_role` (`admin`/`consumer`/`watcher`), else `403 forbidden`. |
+
+Pure scope/subject matching (`HL-RBAC-002`: `scope_matches_bytes`, `subject_matches_bytes`, `effective_role_step`) and role-tier missing-target authorization (`evaluate_rbac`) are implemented in `crates/haligward-lease-core` and formally proven in `FSPEC-001` / `PROOF-001`.
 
 ## 4. Closed Wire, CLI & Config Contract and Deterministic Refusal Codes
 
@@ -415,7 +421,7 @@ type IdentityVerifier interface {
 
 ### SPEC-003: External Cryptographic SSO & Canonical RBAC Administration Boundary, CLI Auth UX & macOS Aqua LaunchAgent Lifecycle
 
-- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r3` (`rev_dnn6qhaaqaysrycviwtadynb5q`)
+- **Key:** `SPEC-003` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r6` (`rev_x4bgsynnpsxpkx4ldoh4zpolri`)
 - **Grounded On:** `AXIOM-001`, `FSPEC-001`, `SPEC-001`, `SPEC-002`
 - **Supports:** `CONF-003`, `SPEC-004`
 
@@ -564,7 +570,7 @@ All routes in this section MUST emit `Content-Type: application/json` and `Cache
 
 ### SPEC-004: Verified Rust Workspace Architecture, Thin-Shell Integration & Dual-Implementation Parity
 
-- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r4` (`rev_3hsm2nxc5wmrlkw7puze5lzkru`)
+- **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r10` (`rev_ggrcr3qpn6dsxnie34qxdovuoq`)
 - **Grounded On:** `AXIOM-001`, `FSPEC-001`, `SPEC-001`, `SPEC-002`, `SPEC-003`
 - **Supports:** `CONF-004`
 
@@ -576,13 +582,13 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 
 ### 1.1 In Scope
 - Workspace crate layout (`haligward-lease-core`, `haligward-lease-core-tests`, `haligward-lease-wire`, `haligward-lease-authstub`, `haligward-lease-server`, `haligward-lease-cli`, `haligward-lease-conformance`) under Rust Edition 2024 with committed `Cargo.lock`, `[workspace.lints.rust] unsafe_code = "forbid"`, and `[workspace.lints.clippy] unwrap_used = "deny", expect_used = "deny", panic = "deny"`.
-- Formal Charon -> Aeneas -> Lean 4 extraction pipeline (`scripts/verify-lean.sh` and `scripts/verify-proof-tree.sh` backed by `TOOL-002`), zero-drift extraction hygiene, and strict shell-seam binding to all 17 Lean 4 safety theorems in `PROOF-001` (`0 sorry`, `{propext, Classical.choice, Quot.sound}` only).
-- Shared HTTP/Unix DTO pinning in `haligward-lease-wire`, panic-free Axum 0.8 + Tokio + SQLite v4 WAL shell, core-to-shell seam equivalence tests for `model_only` core specs, and Rust-vs-Go cross-implementation oracle and SQLite interop conformance (`CONF-004`).
+- Formal Charon -> Aeneas -> Lean 4 extraction and verification pipeline driven exclusively by pure-Rust `rust-test 0.2.3` (`TOOL-002`, `make verify-lean` / `make verify-proof-tree` / `make verify-all`, retiring legacy shell verifier scripts), zero-drift extraction hygiene, zero waivers, and strict shell-seam binding to all 38 gated Lean 4 safety theorems in `PROOF-001` (`HL-FCORE-001..055`, `0 sorry`, `{propext, Classical.choice, Quot.sound}` only).
+- Shared HTTP/Unix DTO pinning, exhaustive refusal-code/HTTP/CLI tables, and refined boundary types (`Tag`, `ResourceId`, `LeaseId`, `RequestId`, `RequesterId`, `WebhookUrl`, `HookName`, `ShortId`, `ScopePattern`, `SubjectPattern`, `VerifiedIdentity`) in `haligward-lease-wire`; panic-free Axum 0.8 + Tokio + SQLite v4 WAL shell with bounded blocking permits and HTTP/2 resource limits; core-to-shell seam equivalence tests for `model_only` core specs; and Rust-vs-Go cross-implementation oracle and SQLite interop conformance (`CONF-004`).
 
 ### 1.2 Non-Goals & Out-of-Scope Sibling Subsystems
-- **Pure Zero-I/O Formal Core Invariants**: Normatively governed by `FSPEC-001` (`HL-FCORE-001..024`) and proven in `PROOF-001` so edits to middleware/CLI/parity rules in `SPEC-004` never falsely invalidate Lean 4 proofs.
+- **Pure Zero-I/O Formal Core Invariants**: Normatively governed by `FSPEC-001` (`HL-FCORE-001..055`) and proven in `PROOF-001` so edits to middleware/CLI/parity rules in `SPEC-004` never falsely invalidate Lean 4 proofs.
 - **External Cryptographic SSO & RBAC SDK** (out of scope; non-normative reference: `crates/seallink-sdk` from `relux-works/seallink-sso`, pinned strictly by immutable Git revision — NEVER a local path dependency in committed `Cargo.toml`): Haligward Lease delegates all external SSO challenge/verify/session/invite/role-preset verification through the pinned SDK boundary rather than re-implementing cryptographic SSO internals.
-- **Charon, Aeneas, and Lean 4 Toolchain Binaries** (out of scope): Verification runs against pinned toolchain bundles on the build host (`nightly-2026-11-25`, Aeneas commit `b434e6e8...`, Lean `v4.36.0`).
+- **Charon, Aeneas, and Lean 4 Toolchain Binaries** (out of scope): Verification runs against pinned toolchain bundles on the configured build host (`nightly-2026-11-25`, Aeneas commit `b434e6e8...`, Lean `v4.36.0`).
 - **Live Host Daemon Cutover**: Building and verifying Rust binaries MUST NOT disrupt running host daemons or operator Keychain custody without explicit operator cutover sign-off.
 
 ## 2. Terminology & Numbered Rule Inventory
@@ -597,49 +603,50 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `S
 | Rule ID | Status | Normative Summary |
 | --- | --- | --- |
 | `HL-RUST-001` | `decided` | Root workspace MUST target Rust Edition 2024 with committed `Cargo.lock`, `[workspace.lints.rust] unsafe_code = "forbid"`, and `[workspace.lints.clippy] unwrap_used = "deny", expect_used = "deny", panic = "deny"` inherited by every crate. |
-| `HL-RUST-002` | `decided` | `haligward-lease-core` MUST be `#![no_std]`, `#![forbid(unsafe_code)]`, zero external crate dependencies, gate `Debug`/`PartialEq`/`Eq` behind `#[cfg_attr(feature = "debug", derive(...))]` (default `["debug"]`), avoid `1 << k` shifts in `pub const` (use precomputed hex literals), and factor multi-stage checks into small `Result<(), CoreError>` helpers composed with `?`. |
+| `HL-RUST-002` | `decided` | `haligward-lease-core` MUST be `#![no_std]`, `#![forbid(unsafe_code)]`, zero external crate dependencies, gate ONLY `Debug`/`PartialEq`/`Eq` derives behind `#[cfg_attr(feature = "debug", derive(...))]` (default `["debug"]`, zero `feature = "debug"` methods), avoid `1 << k` shifts in `pub const` (use precomputed hex literals), and factor multi-stage checks into small `Result<(), CoreError>` helpers composed with `?`. |
 | `HL-RUST-003` | `decided` | Charon extraction MUST run with `--preset=aeneas -- --no-default-features`; generated Lean (`lean/HaligwardLeaseCore/HaligwardLeaseCore.lean`) MUST have zero byte drift and contain zero `axiom`, `noncomputable`, `opaque`, `unsafe`, `extern`, `implemented_by`, `sorry`, or `admit` declarations. |
-| `HL-RUST-004` | `decided` | `lean/HaligwardLeaseCore/Proofs.lean` MUST prove all 17 safety theorems governed by `FSPEC-001` / `PROOF-001` (`HL-FCORE-001..024`) with `0 sorry`, `0 admit`, `0 bv_decide`, explicitly unfolding Aeneas `@[global_simps, irreducible]` constants where needed. |
+| `HL-RUST-004` | `decided` | `lean/HaligwardLeaseCore/Proofs.lean` (backed by modular subordinate modules `Proofs/{Common,SpecModel,Resource,Policy,LeaseFsm,Rbac,Scope}.lean`, each `<= 500` LOC) MUST declare and prove all 38 gated safety theorems governed by `FSPEC-001` / `PROOF-001` (`HL-FCORE-001..055` + `HL-RBAC-002`) with `0 sorry`, `0 admit`, `0 bv_decide`, explicitly unfolding Aeneas `@[global_simps, irreducible]` constants where needed. |
 | `HL-RUST-005` | `decided` | `lean/HaligwardLeaseCore/CheckAxioms.lean` MUST audit every required theorem via Lean's `collectAxioms` and fail compilation if any axiom outside `{propext, Classical.choice, Quot.sound}` is referenced. |
-| `HL-RUST-006` | `decided` | Every shared Unix-socket and HTTP/JSON DTO, identifier/duration grammar validator, strict JSON checker (`<= 65,536` bytes, unique keys, strict ints), and refusal-code <-> HTTP-status <-> CLI-exit mapping MUST live in `haligward-lease-wire` before server/CLI fan-out. |
-| `HL-RUST-007` | `decided` | `haligward-lease-server` MUST delegate every resource, request, lease, policy, renewal, eviction, cancellation, RBAC, and self-lockout decision to `haligward-lease-core` inside SQLite `BEGIN IMMEDIATE` transactions (`WAL`, `synchronous=FULL`, `foreign_keys=ON`), offloading blocking DB/crypto work via `spawn_blocking` and never holding `std::sync::Mutex` across `.await`. |
-| `HL-RUST-008` | `decided` | `haligward-lease-server` MUST consume external SSO/RBAC verification (`SPEC-003`) strictly via `crates/seallink-sdk` pinned to an exact Git `rev` in `Cargo.toml` (zero local `path` dependencies committed to `main`), preserving opt-in `haligward-lease-authstub` (`EdDSA` strict `verify_strict` + constant-time `HS256` + `zeroize`) for `stub`/`dual` modes. |
-| `HL-RUST-009` | `decided` | `haligward-lease-cli` MUST expose `haligward-lease` (plus legacy compatibility binaries `archon-lease` and `swarma-lease`) preserving 100% of `SPEC-001..003` flags, env precedence (`HALIGWARD_LEASE_*` > `ARCHON_LEASE_*` > `SWARMA_LEASE_*`), state-dir migration, JSON output, stderr break-glass banner, and macOS `Aqua` LaunchAgent validation. |
+| `HL-RUST-006` | `decided` | Every shared Unix-socket and HTTP/JSON DTO, refined identifier/pattern type, `VerifiedIdentity` token, strict JSON checker (`<= 65,536` bytes, unique keys, strict ints), and exhaustive 48-variant `CoreError` <-> wire code <-> HTTP status <-> CLI exit mapping MUST live in `haligward-lease-wire`. |
+| `HL-RUST-007` | `decided` | `haligward-lease-server` MUST delegate every resource, request, lease, policy, renewal, eviction, cancellation, RBAC, and self-lockout decision to `haligward-lease-core` inside SQLite `BEGIN IMMEDIATE` transactions (`WAL`, `synchronous=FULL`, `foreign_keys=ON`), holding bounded `OwnedSemaphorePermit`s inside `spawn_blocking` across cancellation and never holding `std::sync::Mutex` across `.await`. |
+| `HL-RUST-008` | `decided` | `haligward-lease-server` MUST consume external SSO/RBAC verification (`SPEC-003`) strictly via `crates/seallink-sdk` pinned to an exact Git `rev` in `Cargo.toml` (zero local `path` dependencies committed to `main`), synchronizing SDK persistence with a single `RwLock` publication barrier, and preserving opt-in `haligward-lease-authstub` (`EdDSA` strict `verify_strict` + constant-time `HS256` + `zeroize`) for `stub`/`dual` modes. |
+| `HL-RUST-009` | `decided` | `haligward-lease-cli` MUST expose `haligward-lease` (plus legacy compatibility binaries `archon-lease` and `swarma-lease`) preserving 100% of `SPEC-001..003` flags, env precedence (`HALIGWARD_LEASE_*` > `ARCHON_LEASE_*` > `SWARMA_LEASE_*`), state-dir migration, dirfd-anchored private session cache, JSON output, stderr break-glass banner, and macOS `Aqua` LaunchAgent validation with typed `BootoutOutcome`. |
 | `HL-RUST-010` | `decided` | `haligward-lease-conformance` MUST verify 100% of `CONF-001`, `CONF-002`, `CONF-003`, and `CONF-004`, including core-to-shell seam-equivalence tests for all `model_only` core specs, live Rust-vs-Go protocol/HTTP/CLI oracle comparisons, and cross-implementation SQLite v1/v2/v3->v4 database interoperability, before Go binaries are retired. |
 
 ## 3. Verified Core Interface & Formal Proof Separation
 
 ### 3.1 Verified Core Modules (`crates/haligward-lease-core/src/`, Governed by `FSPEC-001`)
-- `types.rs`: Closed `CoreError` enum (all deterministic refusal codes), `PoolMode` (`Manual`, `Command`), `LeaseClass` (`None`, `GoTest`, `JvmBuild`), `ResourceState` (`Available`, `Leased`, `Disabled`, `CleanupPending`, `Quarantined`), `RequestState` (`Queued`, `Leased`, `Released`, `Expired`, `Evicted`, `Cancelled`, `TimedOut`, `Refused`), `LeaseState` (`Active`, `Released`, `Expired`, `Evicted`), `WaitMode` (`Wait`, `NoWait`), `EffectiveRole` (`None`, `Watcher`, `Consumer`, `Admin`), `LeaseAction`, and `MAX_INT64 = 0x7FFF_FFFF_FFFF_FFFF` (`i64::MAX`).
+- `types.rs`: Closed 48-variant `CoreError` enum, `PoolMode` (`Manual`, `Command`), `LeaseClass` (`Unclassified`, `GoTest`, `JvmBuild`), `ResourceState` (`Available`, `Leased`, `Disabled`, `CleanupPending`, `Quarantined`), `RequestState` (`Queued`, `Leased`, `Released`, `Expired`, `Evicted`, `Cancelled`, `TimedOut`, `Refused`), `LeaseState` (`Active`, `Released`, `Expired`, `Evicted`), `WaitMode` (`Wait`, `NoWait`), `EffectiveRole` (`None`, `Watcher`, `Consumer`, `Admin`), `LeaseAction`, refined types (`NonNegativeI64`, `PositiveI64`, `FencingToken`, `LeaseFencingToken`, `StopConfirmation`, `BootEpochMatch`, `WaitSpec`, `MaxActiveCap`, `MaxActivePatch`, `parse_wait_spec`, `parse_max_active_cap`, `parse_max_active_patch`), and `MAX_INT64 = 0x7FFF_FFFF_FFFF_FFFF` (`i64::MAX`).
 - `resource.rs`: Pure transitions `grant_resource`, `end_resource_lease`, `disable_resource`, `enable_resource`, `recover_resource`, and `disable_if_saturated`.
-- `policy.rs`: Pure `validate_pool_policy`, `check_acquire_duration`, `check_acquire_wait_strict`, `evaluate_acquire_policy`, `check_queue_capacity`, and `waiter_outranks`.
-- `lease_fsm.rs`: Pure `is_deadline_reached`, `can_promote_waiter`, `check_renew_duration_positive`, `evaluate_renew`, `evaluate_cancel_with_outcome`, `evaluate_release`, `evaluate_evict`, `step_lease`, `step_request`, and terminal state predicates (`is_request_terminal`, `is_lease_terminal`).
+- `policy.rs`: Pure `validate_pool_policy`, `check_acquire_duration`, `check_acquire_wait_strict`, `can_grant_direct_acquire`, `can_promote_class_head`, `evaluate_acquire_policy`, `check_queue_capacity`, and `waiter_outranks`.
+- `lease_fsm.rs`: Pure `is_deadline_reached`, `is_deadline_or_boot_reached`, `can_promote_waiter`, `check_renew_duration_positive`, `evaluate_renew`, `evaluate_cancel_with_outcome`, `evaluate_release`, `evaluate_evict`, `step_lease`, `step_request`, and terminal state predicates (`is_request_terminal`, `is_lease_terminal`).
 - `rbac.rs`: Pure `evaluate_rbac` and `evaluate_rbac_revoke_checked`.
+- `scope.rs`: Pure UTF-8 byte-slice grammar validators, separator-bounded `scope_matches_bytes`, `subject_matches_bytes`, `role_max`, `effective_role_step`, `translate_seallink_level_code`, and `check_claim_times`.
 
 ### 3.2 Authoritative Formal Safety Theorems (`FSPEC-001` -> `PROOF-001`)
-All 17 machine-checked Lean 4 safety theorems (`HL-FCORE-001..024`, `0 sorry`, standard axioms `{propext, Classical.choice, Quot.sound}` only, strict shell-seam audit with `unproven_called_core_fns == []`) are authoritatively specified in `FSPEC-001` and tracked in `PROOF-001` (`lean/proof-manifest.json`, `schema_version: 2`).
+All 38 gated machine-checked Lean 4 safety theorems (`HL-FCORE-001..055` + `HL-RBAC-002`, `0 sorry`, standard axioms `{propext, Classical.choice, Quot.sound}` only, strict shell-seam audit with `unproven_called_core_fns == []`, `0` unresolved seam calls, `0` waivers) are authoritatively specified in `FSPEC-001` and tracked in `PROOF-001` (`lean/proof-manifest.json`, `schema_version: 2`, `schema_version: 3` attestation).
 
 ## 4. Closed Build, Verification & Packaging Contract
 
 - **Workspace Configuration**: Root `Cargo.toml` defines all 7 crates, `edition = "2024"`, `license = "Apache-2.0"`, committed `Cargo.lock`, `unsafe_code = "forbid"`, and Clippy `unwrap_used`/`expect_used`/`panic = "deny"`.
-- **Lean Gate Config**: `rust-testing.toml` sets `proof_dir = "lean"`, `proof_source = "lean/HaligwardLeaseCore"`, `proof_modules = ["HaligwardLeaseCore.Proofs", "HaligwardLeaseCore.CheckAxioms"]`.
-- **Makefile Targets**: Uniform root `Makefile` exposes `spec-sync`, `verify-lean`, `verify-proof-tree` (`--strict-fspec --strict-shell-seam`), `vet` (`go vet` + `cargo clippy --workspace --all-targets -- -D warnings`), `go-test`, `test`, `conformance`, and `build`.
-- **Staged Binaries**: `cargo build --release --bins` builds standalone `haligward-lease`, `archon-lease`, and `swarma-lease` binaries without modifying live running host daemons until explicit operator cutover.
+- **Unified Pure-Rust Verifier Config**: `rust-testing.toml` binds `proof_dir = "lean"`, `proof_source = "lean/HaligwardLeaseCore"`, `proof_modules = ["HaligwardLeaseCore.Proofs", "HaligwardLeaseCore.CheckAxioms"]`, and `timeout_seconds = 600` for pure-Rust `rust-test 0.2.3` (`TOOL-002`). Legacy shell verifier scripts (`scripts/verify-lean.sh`, `scripts/verify-proof-tree.sh`, `scripts/test-verify-proof-tree.sh`) are retired.
+- **Makefile Targets**: Uniform root `Makefile` exposes `spec-sync`, `verify-lean`, `verify-proof-tree` (`rust-test proof-tree --strict-fspec --strict-shell-seam`), `verify-all` (`lint`, `security`, `prop`, `miri`, `test`, `proof`, `proof-tree`), `vet`, `go-test`, `test`, `conformance`, and `build`.
+- **Staged Binaries**: `make build` builds Go packages and standalone Rust release binaries (`haligward-lease`, `archon-lease`, `swarma-lease`) without modifying live running host daemons until explicit operator cutover.
 
 ## 5. Honest Threat Model & Security Invariants
 
-- **TCB Minimization**: All security-critical FSM, monotonicity, fencing, deadline, policy, and RBAC invariants are machine-checked in Lean 4 directly over Aeneas-extracted Rust MIR (`0` opaque extraction axioms, `0 sorry`, standard axioms only).
+- **TCB Minimization**: All security-critical FSM, monotonicity, fencing, deadline, boot-epoch, policy, scope-matching, and RBAC invariants are machine-checked in Lean 4 directly over Aeneas-extracted Rust MIR (`0` opaque extraction axioms, `0 sorry`, standard axioms only).
 - **Zero `unsafe` & Zero Panics**: `#![forbid(unsafe_code)]` eliminates memory-safety UB across all crates; `unwrap_used`/`expect_used`/`panic = "deny"` prevents DoS panics on malformed wire frames, SQLite errors, or hostile HTTP inputs.
-- **Cryptographic Strictness**: Local `authstub` uses `ed25519-dalek` `verify_strict` (cofactorless, rejecting malleable/small-order keys), constant-time HMAC (`subtle`), `zeroize` on secret buffers, and strict `0600`/`0700` file permissions. TLS 1.3 uses post-quantum-capable `aws-lc-rs` crypto provider (`rustls 0.23.48+`). External SSO delegates exclusively to the pinned `seallink-sdk` Git revision.
+- **Cryptographic & Filesystem Strictness**: Local `authstub` uses `ed25519-dalek` `verify_strict` (cofactorless, rejecting malleable/small-order keys), constant-time HMAC (`subtle`), `zeroize` on secret buffers, and dirfd-anchored `O_NOFOLLOW` `0600`/`0700` file operations with `nlink == 1` verification. TLS 1.3 uses post-quantum-capable `aws-lc-rs` crypto provider (`rustls 0.23.48+`) installed explicitly before TLS/SDK use. External SSO delegates exclusively to the pinned `seallink-sdk` Git revision.
 - **No Silent Drift**: Pinning DTOs in `haligward-lease-wire`, running core-to-shell seam equivalence tests for `model_only` core specs, and running Rust-vs-Go oracle tests eliminates silent JSON, exit-code, or SQLite schema regressions.
 
 ## 6. Conformance Matrix & Verification Gates
 
 | Gate | Artifact / Tool | Verification Command | Required Verdict |
 | --- | --- | --- | --- |
-| Formal Proof & Shell-Seam Gate | `PROOF-001` / `TOOL-002` | `./scripts/verify-proof-tree.sh --strict-fspec --strict-shell-seam` on build host | 17/17 theorems, `aeneas_drift=0`, `unproven_called_core_fns=[]`, `0 sorry`, 3 axioms |
-| Lint & Static Gate | `TOOL-002` | `cargo clippy --workspace --all-targets -- -D warnings` | EXIT `0` (`unsafe_code=forbid`, `unwrap/expect/panic=deny`) |
-| Workspace, Seam & Oracle Conformance | `CONF-001..004` (`C4-03..C4-06`) | `cargo test --workspace --all-targets && cargo test --workspace --doc && CGO_ENABLED=1 go test -race -count=1 ./...` | 100% PASS |
+| Formal Proof & Shell-Seam Gate | `PROOF-001` / `TOOL-002` | `rust-test --project . --remote <build-host> --rev <oid> --worker-sha256 <sha256> proof-tree --strict-fspec --strict-shell-seam` | 38/38 gated theorems, `aeneas_drift=0`, `unproven_called_core_fns=[]`, `0` waivers, `0 sorry`, 3 axioms |
+| Lint, Security, Prop & Miri Gates | `TOOL-002` | `rust-test` lanes `lint`, `security`, `prop`, `miri`, `proof` on build host | EXIT `0` (`unsafe_code=forbid`, `unwrap/expect/panic=deny`, `0` Miri UB) |
+| Workspace, Seam & Oracle Conformance | `CONF-001..004` (`C4-03..C4-06`) | `rust-test` lane `test` + `CGO_ENABLED=1 go test -race -count=1 ./...` on build host | 100% PASS |
 | Epistemic Graph Gate | Board Validation | `axiloom validate --strict` | `0 error(s), 0 warning(s)` |
 
 ---
@@ -648,7 +655,7 @@ All 17 machine-checked Lean 4 safety theorems (`HL-FCORE-001..024`, `0 sorry`, s
 
 ### CONF-001: Executable Conformance Vector Suite for SPEC-001 (Pool/Lease FSM, Schema v4 Migration, Dual Transport & Eviction Hooks)
 
-- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r5` (`rev_vkwarhlnpgzt4g4ka3paahz4wq`)
+- **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r8` (`rev_evndb6ns5fwi2g5qgm73n75cm4`)
 - **Grounded On:** `SPEC-001`
 
 ## 1. Purpose & Runner Binding
@@ -687,7 +694,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub & Scoped Pool RBAC: admin, consumer, watcher)
 
-- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r5` (`rev_r2anqhe7s4ras2cahk2cug4kku`)
+- **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `3` · **Revision:** `r8` (`rev_2ttapoiuo7mzz6tnbdjk4k25vq`)
 - **Grounded On:** `SPEC-002`
 
 ## 1. Purpose & Runner Binding
@@ -717,7 +724,7 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-003: Executable Conformance Vector Suite for SPEC-003 (External SSO Boundary, Capability Catalog, CLI Auth UX & Aqua LaunchAgent)
 
-- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r3` (`rev_c6p2ljjwqyqnnib72oictrjmsy`)
+- **Key:** `CONF-003` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `4` · **Revision:** `r6` (`rev_clgwvjwsgjznmqniaonkoeh23q`)
 - **Grounded On:** `SPEC-003`
 
 ## 1. Purpose & Runner Binding
@@ -747,34 +754,36 @@ Executable conformance vector suite verifying every normative requirement of `SP
 
 ### CONF-004: Executable Conformance & Formal Proof Gate for SPEC-004 (Lean 4 Theorems, Axiom Audit & Rust-vs-Go Oracle Interop)
 
-- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `6` · **Revision:** `r3` (`rev_avgoseb2k3b62cn57adsj3c53i`)
+- **Key:** `CONF-004` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Depth:** `5` · **Revision:** `r8` (`rev_dlrql6mtvfwwrqm7qo64murtee`)
 - **Grounded On:** `SPEC-004`
 
 ## 1. Purpose & Runner Binding
 
-Executable conformance and formal verification suite verifying every normative requirement of `SPEC-004` (`HL-RUST-001..010`, referencing `FSPEC-001` / `PROOF-001` `HL-FCORE-001..024`) alongside full regression and Rust-vs-Go oracle parity for `SPEC-001..003`.
+Executable conformance and formal verification suite verifying every normative requirement of `SPEC-004` (`HL-RUST-001..010`, referencing `FSPEC-001` / `PROOF-001` `HL-FCORE-001..055` and `SPEC-002` `HL-RBAC-002`) alongside full regression and Rust-vs-Go oracle parity for `SPEC-001..003`.
 
 - **Governing Specification:** `SPEC-004`
-- **Runner Tool:** `TOOL-002`
+- **Runner Tool:** `TOOL-002` (`rust-test 0.2.3`)
 - **Vector Paths:**
   - `lean/HaligwardLeaseCore/Proofs.lean`
+  - `lean/HaligwardLeaseCore/Proofs/{Common,SpecModel,Resource,Policy,LeaseFsm,Rbac,Scope}.lean`
   - `lean/HaligwardLeaseCore/CheckAxioms.lean`
   - `crates/haligward-lease-core-tests/src/lib.rs`
   - `crates/haligward-lease-conformance/tests/conformance_spec001.rs`
   - `crates/haligward-lease-conformance/tests/conformance_spec002.rs`
   - `crates/haligward-lease-conformance/tests/conformance_spec003.rs`
+  - `crates/haligward-lease-conformance/tests/conformance_spec004.rs`
   - `crates/haligward-lease-conformance/tests/oracle_go_interop.rs`
 
 ## 2. Positive & Negative Conformance Vector Matrix
 
 | Vector ID | Rule / Theorem IDs | Positive Vector | Negative / Refusal Vector |
 | --- | --- | --- | --- |
-| `C4-01` | `HL-RUST-002`, `HL-RUST-003` | `charon cargo --preset=aeneas -- --no-default-features` + `aeneas -backend lean` extracts `crates/haligward-lease-core` cleanly to `lean/HaligwardLeaseCore/HaligwardLeaseCore.lean`. | Generated Lean grep for `^\s*(noncomputable|axiom)\b` or `\b(sorry|admit|bv_decide)\b` MUST find 0 matches; `const .*=.*<<` in core MUST find 0 matches. |
-| `C4-02` | `HL-RUST-004`, `HL-RUST-005` | `lake build`, `rust-test proof`, and `verify-proof-tree.sh --strict-fspec --strict-shell-seam` verify all 17 formal safety theorems (`PROOF-001`) in `HaligwardLeaseCore.Proofs` and pass `HaligwardLeaseCore.CheckAxioms` (`{propext, Classical.choice, Quot.sound}` only). | Introducing any custom axiom, `sorry`, `admit`, or `bv_decide` causes `scripts/verify-lean.sh` / `rust-test proof` to fail non-zero. |
-| `C4-03` | `HL-RUST-001`, `HL-RUST-006` | `cargo clippy --workspace --all-targets -- -D warnings` and `haligward-lease-core-tests` (`proptest` + boundary tests) pass with `#![forbid(unsafe_code)]` and `unwrap_used`/`expect_used`/`panic` denied; `haligward-lease-wire` matches all 19 ops, grammars, HTTP statuses, and exit codes. | Any `unsafe` block, `.unwrap()`, `.expect()`, `panic!()`, duplicate JSON key, >65,536B frame, float-for-integer, or malformed identifier fails compilation or fails closed with exact refusal code. |
-| `C4-04` | `HL-RUST-007`, `HL-RUST-008` | `haligward-lease-server` passes all `CONF-001`, `CONF-002`, and `CONF-003` vectors over live loopback HTTP/TLS and local Unix socket, including SQLite v1/v2/v3->v4 migration, eviction hooks, opt-in `authstub`, and pinned Git-rev `seallink-sdk` SSO/RBAC (`20m` break-glass vs `8h` daily, `SUPERADMIN_REQUIRED`, `PRIVILEGE_ESCALATION_DENIED`). | `Cargo.toml` grep for local `path = .*seallink-sso` MUST return 0; non-allowlisted `authstub` token in `seallink` mode fails `401`; `guest`/disabled caller fails `403`; symlink/bad-mode state paths fail closed; `Server::close` drains eviction tasks cleanly. |
-| `C4-05` | `HL-RUST-009` | `haligward-lease-cli` binaries (`haligward-lease`, `archon-lease`, `swarma-lease`) pass env precedence, Unix + HTTP transport, `token keygen|issue|verify`, `auth login-sso|status|logout`, `sso *`, `WARNING [BREAK-GLASS SUPERADMIN]` on stderr, and `service install --dry-run` Aqua LaunchAgent tests. | Non-loopback `--listen`, symlinked/git-repo/temp/writable binaries, and non-`0600` session caches fail closed without leaking secrets to stdout/stderr. |
-| `C4-06` | `HL-RUST-010` | Core-to-shell seam equivalence tests (`waiter_outranks`, `step_lease`, `step_request`) and Rust-vs-Go oracle tests execute identical command/RPC/REST sequences against both Rust and Go daemons and verify byte-compatible JSON schemas, HTTP statuses, CLI exit codes, and bidirectional SQLite v1/v2/v3->v4 database interoperability (Go DB opened by Rust and Rust DB opened by Go). | Any schema mismatch, divergent refusal code/exit code, missing 17-field audit column, or leaked internal monotonic/boot-session metadata fails the oracle suite. |
+| `C4-01` | `HL-RUST-002`, `HL-RUST-003` | `charon cargo --preset=aeneas -- --no-default-features` + `aeneas -backend lean` extracts `crates/haligward-lease-core` cleanly to `lean/HaligwardLeaseCore/HaligwardLeaseCore.lean` with 0 bytes drift. | Generated Lean grep for `^\s*(noncomputable|axiom)\b` or `\b(sorry|admit|bv_decide)\b` MUST find 0 matches; `const .*=.*<<` in core MUST find 0 matches. |
+| `C4-02` | `HL-RUST-004`, `HL-RUST-005` | `rust-test proof` and `rust-test proof-tree --strict-fspec --strict-shell-seam` verify all 38 gated formal safety theorems (`PROOF-001`, `HL-FCORE-001..055` + `HL-RBAC-002`) declared directly in `HaligwardLeaseCore.Proofs` and audited by `HaligwardLeaseCore.CheckAxioms` (`{propext, Classical.choice, Quot.sound}` only, 0 waivers, 0 seam gaps). | Introducing any custom axiom, `sorry`, `admit`, `bv_decide`, unproven core caller, or stale spec rev causes `rust-test proof` / `proof-tree` to fail closed non-zero. |
+| `C4-03` | `HL-RUST-001`, `HL-RUST-006` | `rust-test` lanes `lint`, `security`, `prop`, and `miri` pass with `#![forbid(unsafe_code)]` and `unwrap_used`/`expect_used`/`panic` denied; `haligward-lease-wire` matches all 19 ops, grammars, 48 error codes, HTTP statuses, and exit codes. | Any `unsafe` block, `.unwrap()`, `.expect()`, `panic!()`, duplicate JSON key, >65,536B frame, float-for-integer, or malformed identifier fails compilation or fails closed with exact refusal code. |
+| `C4-04` | `HL-RUST-007`, `HL-RUST-008` | `haligward-lease-server` passes all `CONF-001`, `CONF-002`, and `CONF-003` vectors over live loopback HTTP/TLS and local Unix socket, including SQLite v1/v2/v3->v4 migration, eviction hooks, bounded `OwnedSemaphorePermit` blocking isolation, HTTP/2 limits, opt-in `authstub`, and pinned Git-rev `seallink-sdk` SSO/RBAC (`20m` break-glass vs `8h` daily, `SUPERADMIN_REQUIRED`, `PRIVILEGE_ESCALATION_DENIED`). | `Cargo.toml` grep for local `path = .*seallink-sso` MUST return 0; non-allowlisted `authstub` token in `seallink` mode fails `401`; `guest`/disabled caller fails `403`; symlink/bad-mode state paths fail closed; `Server::close` drains eviction tasks cleanly. |
+| `C4-05` | `HL-RUST-009` | `haligward-lease-cli` binaries (`haligward-lease`, `archon-lease`, `swarma-lease`) pass env precedence, Unix + HTTP transport, `token keygen|issue|verify`, `auth login-sso|status|logout`, `sso *`, `WARNING [BREAK-GLASS SUPERADMIN]` on stderr, and `service install --dry-run` Aqua LaunchAgent tests with typed `BootoutOutcome`. | Non-loopback `--listen`, symlinked/git-repo/temp/writable binaries, hardlinked/non-`0600` session caches, and non-`0700` cache directories fail closed without leaking secrets to stdout/stderr. |
+| `C4-06` | `HL-RUST-010` | Core-to-shell seam equivalence tests (`waiter_outranks`, `step_lease`, `step_request`, `same_class_waiting`, missing-target RBAC tiers) and Rust-vs-Go oracle tests execute identical command/RPC/REST sequences against both Rust and Go daemons and verify byte-compatible JSON schemas, HTTP statuses, CLI exit codes, and bidirectional SQLite v1/v2/v3->v4 database interoperability. | Any schema mismatch, divergent refusal code/exit code, missing 17-field audit column, or leaked internal monotonic/boot-session metadata fails the oracle suite. |
 
 ---
 
@@ -782,76 +791,110 @@ Executable conformance and formal verification suite verifying every normative r
 
 ### FSPEC-001: Pure Zero-I/O Lease State Machine, Fencing, Policy & Scoped RBAC Formal Core
 
-- **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r1` (`rev_ihalsnpvkplu5tvy7vuky76y7m`)
+- **Key:** `FSPEC-001` · **Type:** `fspec` · **State:** `accepted` · **Support:** `supported` · **Depth:** `1` · **Revision:** `r6` (`rev_xuhiknsnnghwvb5uo2i7xc35o4`)
 - **Grounded On:** `AXIOM-001`
 - **Supports:** `PROOF-001`, `SPEC-001`, `SPEC-002`, `SPEC-003`, `SPEC-004`
 
 ## 1. Abstract, Scope & Non-Goals
 
-This Formal Core Specification (`FSPEC-001`) normatively defines the **pure, zero-I/O, `#![no_std]`, `#![forbid(unsafe_code)]` protocol kernel** of Haligward Lease (`crates/haligward-lease-core`), extracted via Charon + Aeneas into Lean 4 (`v4.36.0`) and 100% formally proven in `PROOF-001` (`0 sorry`, standard axioms `{propext, Classical.choice, Quot.sound}` only). Every normative rule in `FSPEC-001` (`HL-FCORE-001..024`) MUST be machine-checked by a Lean 4 theorem; zero `conformance_only` or `gap` loopholes are permitted under `FSPEC-001`.
+This Formal Core Specification (`FSPEC-001`) normatively defines the **pure, zero-I/O, `#![no_std]`, `#![forbid(unsafe_code)]` protocol kernel** of Haligward Lease (`crates/haligward-lease-core`), extracted via Charon + Aeneas into Lean 4 (`v4.36.0`) and 100% formally proven in `PROOF-001` (`0 sorry`, standard axioms `{propext, Classical.choice, Quot.sound}` only). Every normative rule in `FSPEC-001` (`HL-FCORE-001..055`) MUST be machine-checked by a Lean 4 theorem; zero `conformance_only` or `gap` loopholes are permitted under `FSPEC-001`.
 
 The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOULD`, `SHOULD NOT`, `RECOMMENDED`, `NOT RECOMMENDED`, `MAY`, and `OPTIONAL` in this document are to be interpreted as described in BCP 14 [RFC 2119] [RFC 8174] when, and only when, they appear in all capitals, as shown here.
 
 ### 1.1 In Scope (Zero-I/O Formal Core)
-- Closed algebraic domain types (`CoreError`, `PoolMode`, `LeaseClass`, `ResourceState`, `RequestState`, `LeaseState`, `WaitMode`, `EffectiveRole`, `LeaseAction`) and integer bounds (`MAX_INT64 = 0x7FFF_FFFF_FFFF_FFFF`).
+- Closed algebraic domain types (`CoreError` 48 variants, `PoolMode`, `LeaseClass`, `ResourceState`, `RequestState`, `LeaseState`, `WaitMode`, `EffectiveRole`, `LeaseAction`), refined smart constructors (`NonNegativeI64`, `PositiveI64`, `FencingToken`, `LeaseFencingToken`, `StopConfirmation`, `BootEpochMatch`, `WaitSpec`, `MaxActiveCap`, `MaxActivePatch`, `parse_wait_spec`, `parse_max_active_cap`, `parse_max_active_patch`), and integer bounds (`MAX_INT64 = 0x7FFF_FFFF_FFFF_FFFF`).
 - Pure resource FSM transitions and monotonic fencing-token saturation (`resource::grant_resource`, `end_resource_lease`, `disable_resource`, `enable_resource`, `recover_resource`, `disable_if_saturated`).
-- Pure pool policy validation, acquire input/policy admission, queue sequence exhaustion, and waiter priority/FIFO total ordering (`policy::validate_pool_policy`, `check_acquire_duration`, `check_acquire_wait_strict`, `evaluate_acquire_policy`, `check_queue_capacity`, `waiter_outranks`).
-- Pure monotonic deadline checks, lease renewal cap bounds, cancellation mutual exclusion, release/evict transitions, and terminal state absorption (`lease_fsm::is_deadline_reached`, `can_promote_waiter`, `check_renew_duration_positive`, `evaluate_renew`, `evaluate_cancel_with_outcome`, `evaluate_release`, `evaluate_evict`, `step_lease`, `step_request`).
-- Pure default-deny scoped RBAC authorization and final global admin self-lockout protection (`rbac::evaluate_rbac`, `evaluate_rbac_revoke_checked`).
+- Pure pool policy validation, acquire input/policy admission, class/pool concurrency capacity gating (`can_grant_direct_acquire`, `can_promote_class_head`), queue sequence exhaustion, and waiter priority/FIFO total ordering (`policy::validate_pool_policy`, `check_acquire_duration`, `check_acquire_wait_strict`, `evaluate_acquire_policy`, `check_queue_capacity`, `waiter_outranks`).
+- Pure monotonic and boot-epoch deadline checks (`lease_fsm::is_deadline_reached`, `is_deadline_or_boot_reached`, `can_promote_waiter`), lease renewal cap bounds (`check_renew_duration_positive`, `evaluate_renew`), cancellation mutual exclusion (`evaluate_cancel_with_outcome`), release/evict transitions (`evaluate_release`, `evaluate_evict`), and terminal state absorption (`step_lease`, `step_request`).
+- Pure default-deny scoped RBAC authorization with role-tier missing-target anti-enumeration and final global admin self-lockout protection (`rbac::evaluate_rbac`, `evaluate_rbac_revoke_checked`).
+- Pure UTF-8 byte-slice identifier/scope/subject grammar validation, separator-bounded prefix/scope/subject matching, grant-role lattice aggregation, SealLink level translation, and overflow-safe claim-time skew checks (`scope::valid_tag_bytes`, `valid_scope_prefix_bytes`, `valid_short_id_bytes`, `valid_subject_bytes`, `validate_scope_bytes`, `validate_subject_pattern_bytes`, `scope_matches_bytes`, `subject_matches_bytes`, `role_max`, `effective_role_step`, `translate_seallink_level_code`, `check_claim_times`).
 
 ### 1.2 Out of Scope (Middleware Track `SPEC-001..004` + `CONF-001..004`)
 - SQLite WAL transactions, migrations, and `ORDER BY` query execution (governed by `SPEC-001` + `CONF-001`, including core-to-shell seam equivalence tests for `model_only` core specs).
-- Unix domain sockets, HTTP/TLS 1.3 transport, strict JSON byte parsing, webhook/callback eviction delivery, and CLI/LaunchAgent UX (governed by `SPEC-001..004` + `CONF-001..004`).
-- External cryptographic SSO/identity verifiers and UTF-8 scope-prefix string matching (governed by `SPEC-002` and `SPEC-003` as abstract out-of-scope boundary interfaces).
+- Unix domain sockets, HTTP/TLS 1.3 transport, strict JSON byte parsing, wire refusal code strings/HTTP statuses/CLI exit mappings (`haligward-lease-wire::errors`), webhook/callback eviction delivery, and CLI/LaunchAgent UX (governed by `SPEC-001..004` + `CONF-001..004`).
+- External cryptographic SSO/identity signature verification (`SPEC-002` and `SPEC-003` as abstract out-of-scope boundary interfaces).
 
 ## 2. Terminology & Numbered Rule Inventory
 
 ### 2.1 Core Terms
-- **Fencing Token**: Non-negative 64-bit signed integer (`0 <= token <= MAX_INT64`) incremented strictly by `1` on every accepted manual resource grant.
-- **Saturated Resource**: A resource whose `fencing_token == MAX_INT64`; no further grant is mathematically representable without signed wrap.
+- **Fencing Token (`FencingToken` / `LeaseFencingToken`)**: Non-negative (`>= 0`) resource token and positive (`>= 1`) active-lease token bounded by `MAX_INT64`, incremented strictly by `1` on every accepted manual resource grant.
+- **Boot Epoch (`BootEpochMatch`)**: Closed two-variant lineage tag (`SameBoot | BootChanged`); any `BootChanged` mismatch invalidates prior-boot monotonic deadlines regardless of numeric clock comparison.
 - **Effective Role (`EffectiveRole`)**: Four-variant ordered authorization tier `None < Watcher < Consumer < Admin`.
-- **Direct Call vs Model-Only Binding**: A `direct_call` rule binds a pure core function invoked directly by production shell crates; a `model_only` rule proves a pure specification model (`step_lease`, `step_request`, `waiter_outranks`) whose runtime enforcement across SQLite/handler boundaries MUST be paired with an executable `CONF-*` seam-equivalence test.
+- **Direct Call vs Model-Only Binding**: A `direct_call` rule binds a pure core function invoked directly by production shell crates; a `model_only` rule proves a pure specification model (`step_lease`, `step_request`) whose runtime enforcement across SQLite/handler boundaries MUST be paired with an executable `CONF-*` seam-equivalence test.
 
-### 2.2 Numbered Normative Rule Inventory (`HL-FCORE-001..024`)
+### 2.2 Numbered Normative Rule Inventory (`HL-FCORE-001..055`)
 
 | Rule ID | Status | Rust Symbol | Binding | Normative Invariant & Required Theorem |
 | --- | --- | --- | --- | --- |
 | `HL-FCORE-001` | `decided` | `resource::grant_resource` | `direct_call` | Every accepted `grant_resource` MUST require `Manual` mode, `Available` state, and `0 <= fencing_token < MAX_INT64`, transition to `Leased`, and strictly increment `fencing_token` by `1` (`fencing_strictly_monotonic`). |
-| `HL-FCORE-002` | `decided` | `resource::end_resource_lease` | `direct_call` | Ending a `Leased` `Manual` resource at `fencing_token == MAX_INT64` MUST transition to `Disabled` (never `Available`) (`fencing_saturation_disables`). |
-| `HL-FCORE-003` | `decided` | `resource::enable_resource` | `direct_call` | `enable_resource` at `fencing_token == MAX_INT64` MUST unconditionally refuse `CoreError::InvalidTransition` (`fencing_saturation_disables`). |
+| `HL-FCORE-002` | `decided` | `resource::end_resource_lease` | `direct_call` | Ending a `Leased` `Manual` resource requires `LeaseFencingToken >= 1` and at `fencing_token == MAX_INT64` MUST transition to `Disabled` (never `Available`) (`fencing_saturation_disables`). |
+| `HL-FCORE-003` | `decided` | `resource::enable_resource` | `direct_call` | `enable_resource` at `fencing_token == MAX_INT64` or negative token MUST unconditionally refuse `CoreError::InvalidTransition` (`fencing_saturation_disables`). |
 | `HL-FCORE-004` | `decided` | `resource::disable_if_saturated` | `direct_call` | `disable_if_saturated` MUST transition any `Available` resource at `MAX_INT64` to `Disabled` and leave every non-`Available` or non-saturated resource unchanged (`disable_if_saturated_sound`). |
 | `HL-FCORE-005` | `decided` | `resource::disable_resource` | `direct_call` | Any `Leased` manual resource MUST be refused `CoreError::InvalidTransition` by both `grant_resource` and `disable_resource`; consecutive grants on the resulting snapshot MUST fail (`manual_single_active_lease_exclusion`). |
 | `HL-FCORE-006` | `decided` | `policy::evaluate_acquire_policy` | `direct_call` | `evaluate_acquire_policy` on a `Command`-mode pool MUST NEVER return `Ok` and MUST refuse exact `CoreError::AdapterRequired` once duration, wait, and tag checks pass; `grant_resource` on `Command` MUST refuse `CoreError::AdapterRequired` (`command_pool_fail_closed`). |
-| `HL-FCORE-007` | `decided` | `resource::recover_resource` | `direct_call` | `recover_resource` MUST succeed ONLY when `confirm_stopped == true`, `mode == Command`, and `state == Quarantined`, transitioning to `Disabled` when `fencing_token == MAX_INT64` (`command_pool_fail_closed`). |
+| `HL-FCORE-007` | `decided` | `resource::recover_resource` | `direct_call` | `recover_resource` MUST succeed ONLY when `confirm_stopped == StopConfirmation::Confirmed`, `mode == Command`, `state == Quarantined`, and `fencing_token >= 0`, transitioning to `Disabled` when `fencing_token == MAX_INT64` and `Available` otherwise (`command_pool_fail_closed`). |
 | `HL-FCORE-008` | `decided` | `lease_fsm::step_lease` | `model_only` | Once a `LeaseState` is terminal (`Released`, `Expired`, `Evicted`), no arbitrary sequence of `step_lease` operations MAY ever leave that state (`terminal_states_irreversible`). |
 | `HL-FCORE-009` | `decided` | `lease_fsm::step_request` | `model_only` | Once a `RequestState` is terminal (`Released`, `Expired`, `Evicted`, `Cancelled`, `TimedOut`, `Refused`), no arbitrary sequence of `step_request` operations MAY ever leave that state (`terminal_states_irreversible`). |
-| `HL-FCORE-010` | `decided` | `lease_fsm::is_deadline_reached` | `direct_call` | Monotonic deadline comparison MUST be inclusive: whenever `monotonic_now >= deadline`, `is_deadline_reached` MUST return `true` and `evaluate_renew` on an overdue active lease MUST refuse `CoreError::LeaseExpired` (`monotonic_deadline_inclusive_expiry`). |
-| `HL-FCORE-011` | `decided` | `lease_fsm::can_promote_waiter` | `direct_call` | Whenever `monotonic_now >= wait_deadline_monotonic_ns`, `can_promote_waiter` MUST return `false` for every request state (`monotonic_deadline_inclusive_expiry`). |
-| `HL-FCORE-012` | `decided` | `lease_fsm::evaluate_renew` | `direct_call` | Every accepted `evaluate_renew` MUST guarantee `0 < duration_ns <= max_lease_ns`, `Active` non-overdue lease, `new_hard_end >= current_hard_end`, and `new_duration_ns = new_hard_end - granted_monotonic_ns <= max_total_lease_ns` (`renewal_bounded_by_caps`). |
-| `HL-FCORE-013` | `decided` | `lease_fsm::evaluate_cancel_with_outcome` | `direct_call` | Cancellation MUST succeed ONLY on non-overdue `Queued` requests -> `Cancelled` (unpromotable), MUST refuse `Leased`/`Released`/`Expired`/`Evicted` with `CoreError::RequestNotCancellable`, and MUST replay the exact stored error for `Refused` requests (`cancel_vs_grant_mutual_exclusion`). |
+| `HL-FCORE-010` | `decided` | `lease_fsm::is_deadline_reached` | `direct_call` | Monotonic deadline comparison MUST be inclusive: whenever `monotonic_now >= deadline`, `is_deadline_reached` MUST return `true`; in `evaluate_renew`, overlapping faults resolve strictly in order `duration_ns <= 0 -> InvalidRequest`, negative clocks -> `ClockUnavailable`, non-active lease -> terminal error, then overdue/boot-changed active lease -> `LeaseExpired` (`monotonic_deadline_inclusive_expiry`). |
+| `HL-FCORE-011` | `decided` | `lease_fsm::can_promote_waiter` | `direct_call` | Whenever `epoch == BootChanged` or `monotonic_now >= wait_deadline_monotonic_ns`, `can_promote_waiter` MUST return `false` for every request state (`monotonic_deadline_inclusive_expiry`). |
+| `HL-FCORE-012` | `decided` | `lease_fsm::evaluate_renew` | `direct_call` | Every accepted `evaluate_renew` MUST guarantee `0 < duration_ns <= max_lease_ns`, `Active` same-boot non-overdue lease, `new_hard_end = max(current_hard_end, now + duration_ns)`, `new_duration_ns = new_hard_end - granted_monotonic_ns <= max_total_lease_ns`, and multi-step Prefix Stability (`renewal_bounded_by_caps`). |
+| `HL-FCORE-013` | `decided` | `lease_fsm::evaluate_cancel_with_outcome` | `direct_call` | Cancellation MUST succeed ONLY on same-boot non-overdue `Queued` requests -> `Cancelled` (unpromotable), MUST refuse `Leased`/`Released`/`Expired`/`Evicted` with `CoreError::RequestNotCancellable`, and MUST replay the exact stored error for `Refused` requests (`cancel_vs_grant_mutual_exclusion`). |
 | `HL-FCORE-014` | `decided` | `policy::validate_pool_policy` | `direct_call` | Every accepted `validate_pool_policy` MUST satisfy `0 < max_lease_ns <= max_total_lease_ns`, `0 < max_wait_ns`, `0 <= priority`, and `has_max_active => 1 <= max_active` (`pool_policy_bounds_sound`). |
-| `HL-FCORE-015` | `decided` | `policy::check_acquire_wait_strict` | `direct_call` | `check_acquire_wait_strict` MUST refuse `NoWait` with any supplied/non-zero timeout (`InvalidWaitTimeout`), refuse `Wait` with missing or `<= 0` timeout (`InvalidWaitTimeout`), and refuse `Wait` exceeding `max_wait_ns` (`WaitExceedsMax`) (`acquire_wait_strict_bounds_sound`). |
-| `HL-FCORE-016` | `decided` | `policy::waiter_outranks` | `model_only` | `waiter_outranks` MUST define an irreflexive, asymmetric, transitive strict total order by priority descending then FIFO queue sequence ascending (`waiter_outranks_strict_order`). |
-| `HL-FCORE-017` | `decided` | `policy::evaluate_acquire_policy` | `direct_call` | Saturation of tag or class `next_queue_sequence == MAX_INT64` MUST refuse `CoreError::QueueSequenceExhausted` in `check_queue_capacity` and MUST prevent `evaluate_acquire_policy` from returning `Ok(AcquireVerdict::Enqueue)` (`queue_sequence_exhaustion_fail_closed`). |
-| `HL-FCORE-018` | `decided` | `rbac::evaluate_rbac` | `direct_call` | `evaluate_rbac` MUST default-deny (`CoreError::Forbidden`) any guest/disabled caller, requester mismatch, zero-role caller, `Watcher` on any mutation, non-owner `Consumer` on `LeaseRenew`/`LeaseCancel`/`LeaseRelease`, and zero-global-role caller on missing targets (`rbac_default_deny_and_ownership_isolation`). |
-| `HL-FCORE-019` | `decided` | `rbac::evaluate_rbac` | `direct_call` | `evaluate_rbac` MUST refuse `CoreError::Forbidden` to any caller without `scoped_role == Admin` on pool/resource/evict administration mutations and without `global_role == Admin` on `RbacGrant`/`RbacRevoke`/`RbacList` (`rbac_admin_tier_isolation`). |
-| `HL-FCORE-020` | `decided` | `rbac::evaluate_rbac_revoke_checked` | `direct_call` | Revoking an existing global `Admin` grant when `remaining_global_admins <= 1` MUST refuse `CoreError::InvalidTransition`, while revoking a nonexistent grant MUST return idempotent `Ok(false)` (`last_global_admin_self_lockout_guard`). |
+| `HL-FCORE-015` | `decided` | `policy::check_acquire_wait_strict` | `direct_call` | `check_acquire_wait_strict` MUST refuse `NoWait` with any supplied or non-zero timeout (`InvalidWaitTimeout`), refuse `Wait` with missing or `<= 0` timeout (`InvalidWaitTimeout`), and refuse `Wait` exceeding `max_wait_ns` (`WaitExceedsMax`) (`acquire_wait_strict_bounds_sound`). |
+| `HL-FCORE-016` | `decided` | `policy::waiter_outranks` | `direct_call` | `waiter_outranks` MUST define an irreflexive, asymmetric, transitive strict weak order by priority descending then FIFO queue sequence ascending (`waiter_outranks_strict_order`). |
+| `HL-FCORE-017` | `decided` | `policy::evaluate_acquire_policy` | `direct_call` | Saturation of tag or class `next_queue_sequence == MAX_INT64` MUST refuse `CoreError::QueueSequenceExhausted` in `check_queue_capacity` and MUST prevent `evaluate_acquire_policy` from returning `Ok(AcquireVerdict::Enqueue)` (`queue_sequence_exhaustion_fail_closed`, `evaluate_acquire_policy_refines_spec`, `acquire_policy_precedence_and_overlap_witnesses`). |
+| `HL-FCORE-018` | `decided` | `rbac::evaluate_rbac` | `direct_call` | `evaluate_rbac` MUST default-deny (`CoreError::Forbidden`) any guest/disabled caller, requester mismatch, zero-role caller, `Watcher` on any mutation, non-owner `Consumer` on `LeaseRenew`/`LeaseCancel`/`LeaseRelease`, and any caller lacking required role tier on missing targets (`rbac_default_deny_and_ownership_isolation`, `evaluate_rbac_refines_spec`). |
+| `HL-FCORE-019` | `decided` | `rbac::evaluate_rbac` | `direct_call` | `evaluate_rbac` MUST refuse `CoreError::Forbidden` to any caller without `scoped_role == Admin` on found admin targets, without `global_role == Admin` on missing admin targets, and without `global_role == Admin` on `RbacGrant`/`RbacRevoke`/`RbacList` (`rbac_admin_tier_isolation`). |
+| `HL-FCORE-020` | `decided` | `rbac::evaluate_rbac_revoke_checked` | `direct_call` | Revoking an existing global `Admin` grant when `remaining_global_admins <= 1` MUST refuse `CoreError::InvalidTransition` (preserving `global_admins >= 1` inductively), while revoking a nonexistent grant MUST return idempotent `Ok(false)` (`last_global_admin_self_lockout_guard`). |
 | `HL-FCORE-021` | `decided` | `policy::check_acquire_duration` | `direct_call` | `check_acquire_duration` MUST accept ONLY `0 < duration_ns <= max_lease_ns`, refusing `<= 0` with `CoreError::InvalidDuration` and `> max_lease_ns` with `CoreError::DurationExceedsMax` (`acquire_wait_strict_bounds_sound`). |
-| `HL-FCORE-022` | `decided` | `lease_fsm::evaluate_release` | `direct_call` | `evaluate_release` MUST preserve every terminal `LeaseState`, transition overdue `Active` leases (`now >= deadline`) to `Expired`, and transition non-overdue `Active` leases (`now < deadline`) to `Released` (`release_evict_and_renew_input_sound`). |
-| `HL-FCORE-023` | `decided` | `lease_fsm::evaluate_evict` | `direct_call` | `evaluate_evict` MUST preserve every terminal `LeaseState`, transition overdue `Active` leases (`now >= deadline`) to `Expired`, and transition non-overdue `Active` leases (`now < deadline`) to `Evicted` (`release_evict_and_renew_input_sound`). |
+| `HL-FCORE-022` | `decided` | `lease_fsm::evaluate_release` | `direct_call` | `evaluate_release` MUST preserve every terminal `LeaseState`, transition boot-changed or overdue `Active` leases (`BootChanged || now >= deadline`) to `Expired`, and transition same-boot non-overdue `Active` leases to `Released` (`release_evict_and_renew_input_sound`). |
+| `HL-FCORE-023` | `decided` | `lease_fsm::evaluate_evict` | `direct_call` | `evaluate_evict` MUST preserve every terminal `LeaseState`, transition boot-changed or overdue `Active` leases to `Expired`, and transition same-boot non-overdue `Active` leases to `Evicted` (`release_evict_and_renew_input_sound`, `eviction_prevents_renewal`). |
 | `HL-FCORE-024` | `decided` | `lease_fsm::check_renew_duration_positive` | `direct_call` | `check_renew_duration_positive` MUST accept ONLY `duration_ns > 0` and refuse `duration_ns <= 0` with `CoreError::InvalidRequest` (`release_evict_and_renew_input_sound`). |
+| `HL-FCORE-025` | `decided` | `types::parse_max_active_cap` | `direct_call` | `parse_max_active_cap` MUST return `Ok(Unlimited)` when `has_max == false`, `Ok(Bounded(PositiveI64))` iff `has_max && max_active >= 1`, and `Err(InvalidRequest)` otherwise (`parse_max_active_cap_iff`). |
+| `HL-FCORE-026` | `decided` | `types::parse_max_active_patch` | `direct_call` | `parse_max_active_patch` MUST refuse simultaneous `clear && has_value`, return `Clear` when `clear`, `Set(PositiveI64)` iff `has_value && value >= 1`, and `Unchanged` otherwise (`parse_max_active_patch_iff`). |
+| `HL-FCORE-027` | `decided` | `types::PositiveI64::value` | `direct_call` | `PositiveI64::parse` and `PositiveI64::value` MUST form a strict `>= 1` refined round-trip (`PositiveI64_parse_iff`). |
+| `HL-FCORE-028` | `decided` | `policy::can_grant_direct_acquire` | `direct_call` | `can_grant_direct_acquire` MUST return `true` iff a free resource exists, pool and class (when classified) active counts are non-negative and strictly below their `MaxActiveCap`, and neither `same_class_waiting` nor `higher_class_waiting` holds (`direct_acquire_and_class_promotion_sound`). |
+| `HL-FCORE-029` | `decided` | `policy::can_promote_class_head` | `direct_call` | `can_promote_class_head` MUST return `true` iff `is_class_head`, `has_available_resource`, pool and class active counts are non-negative and strictly below their `MaxActiveCap`, and `!higher_class_waiting` (`direct_acquire_and_class_promotion_sound`). |
+| `HL-FCORE-030` | `decided` | `lease_fsm::is_deadline_or_boot_reached` | `direct_call` | `is_deadline_or_boot_reached` MUST return `true` unconditionally on `BootEpochMatch::BootChanged` and equal `monotonic_now >= deadline_monotonic_ns` on `SameBoot` (`monotonic_deadline_inclusive_expiry`). |
+| `HL-FCORE-031` | `decided` | `scope::valid_tag_bytes` | `direct_call` | `valid_tag_bytes` MUST accept ONLY `1..=128` lowercase ASCII alphanumeric segments separated by single `.`, `_`, or `-` (`scope_validators_sound`). |
+| `HL-FCORE-032` | `decided` | `scope::valid_short_id_bytes` | `direct_call` | `valid_short_id_bytes` MUST accept ONLY `1..=64` ASCII bytes starting with `[a-z0-9]` followed by `[a-z0-9._-]*` (`scope_validators_sound`). |
+| `HL-FCORE-033` | `decided` | `scope::valid_subject_bytes` | `direct_call` | `valid_subject_bytes` MUST accept ONLY `1..=128` ASCII bytes starting with `[a-z0-9]`, containing only `[a-z0-9._:/-]`, with zero `/..` path-traversal segments (`scope_validators_sound`). |
+| `HL-FCORE-034` | `decided` | `scope::validate_scope_bytes` | `direct_call` | `validate_scope_bytes` MUST accept ONLY `*`, `tag:<valid_tag>`, or `prefix:<valid_scope_prefix>` (`scope_validators_sound`, `pattern_bounds`). |
+| `HL-FCORE-035` | `decided` | `scope::validate_subject_pattern_bytes` | `direct_call` | `validate_subject_pattern_bytes` MUST accept ONLY `role:<valid_short_id>` or `<valid_subject>` (`scope_validators_sound`, `pattern_bounds`). |
+| `HL-FCORE-036` | `decided` | `scope::scope_matches_bytes` | `direct_call` | `scope_matches_bytes` MUST reject invalid patterns or invalid non-empty tags, match empty target iff `*`, match `tag:<t>` by exact equality, and enforce separator-bounded `prefix:<p>` matching (`scope_matches_sound`, `prefix_boundary`). |
+| `HL-FCORE-037` | `decided` | `scope::subject_matches_bytes` | `direct_call` | `subject_matches_bytes` MUST reject invalid subjects/patterns, match `role:<r>` against `caller_role_profile` by exact equality, and match direct subjects against `caller_sub` by exact equality (`subject_matches_sound`). |
+| `HL-FCORE-038` | `decided` | `scope::effective_role_step` | `direct_call` | `effective_role_step` over `role_max` MUST form an associative, commutative, idempotent monotonic lattice join selecting the highest matching grant role (`role_aggregation_and_seallink_level_sound`). |
+| `HL-FCORE-039` | `decided` | `scope::translate_seallink_level_code` | `direct_call` | `translate_seallink_level_code` MUST map `1 -> Watcher`, `2 -> Consumer`, `3 -> Admin`, and every other `u8` fail-closed to `EffectiveRole::None` (`role_aggregation_and_seallink_level_sound`). |
+| `HL-FCORE-040` | `decided` | `scope::check_claim_times` | `direct_call` | `check_claim_times` MUST accept iff `iat > 0`, `exp > iat`, `max_skew_secs >= 0`, `now_unix >= iat - max_skew_secs`, and `(now_unix <= exp || now_unix - exp <= max_skew_secs)` without signed overflow, refusing `CoreError::Unauthenticated` otherwise (`claim_times_skew_sound`). |
+| `HL-FCORE-041` | `decided` | `types::NonNegativeI64::parse` | `direct_call` | `NonNegativeI64::parse` MUST accept iff `x >= 0` and refuse `x < 0` with `CoreError::InvalidRequest` (`NonNegativeI64_parse_iff`). |
+| `HL-FCORE-042` | `decided` | `types::FencingToken::parse` | `direct_call` | `FencingToken::parse` MUST accept iff `x >= 0` and refuse `x < 0` with `CoreError::InvalidTransition` (`FencingToken_parse_iff`). |
+| `HL-FCORE-043` | `decided` | `types::LeaseFencingToken::parse` | `direct_call` | `LeaseFencingToken::parse` MUST accept iff `x >= 1` and refuse `x < 1` with `CoreError::InvalidTransition` (`LeaseFencingToken_parse_iff`). |
+| `HL-FCORE-044` | `decided` | `types::parse_wait_spec` | `direct_call` | `parse_wait_spec` MUST reject any supplied/non-zero `NoWait` timeout (including `has_timeout=true, timeout=0`) and any missing or `<= 0` `Wait` timeout with `CoreError::InvalidWaitTimeout` (`parse_wait_spec_iff`). |
+| `HL-FCORE-045` | `decided` | `rbac::evaluate_rbac` | `direct_call` | Extracted `rbac::evaluate_rbac` MUST refine the pure `SpecModel.evalRbac` specification across every input (`evaluate_rbac_refines_spec`). |
+| `HL-FCORE-046` | `decided` | `policy::evaluate_acquire_policy` | `direct_call` | Extracted `policy::evaluate_acquire_policy` MUST refine the pure `SpecModel.evalAcquire` specification across every input (`evaluate_acquire_policy_refines_spec`). |
+| `HL-FCORE-047` | `decided` | `lease_fsm::step_lease` | `model_only` | Coupled `(ResourceSnapshot, LeaseState, lease_token, BootEpochMatch, RequestState)` transitions MUST preserve `CoupledValid` generation ownership and terminal immutability (`coupled_fsm_refines_spec`). |
+| `HL-FCORE-048` | `decided` | `policy::evaluate_acquire_policy` | `direct_call` | `evaluate_acquire_policy` MUST obey the strict §4.5 precedence chain with attainable positive-limit overlapping-fault witnesses (`acquire_policy_precedence_and_overlap_witnesses`). |
+| `HL-FCORE-049` | `decided` | `lease_fsm::evaluate_evict` | `direct_call` | Evicting an active lease MUST prevent any subsequent `evaluate_renew` from succeeding (`eviction_prevents_renewal`). |
+| `HL-FCORE-050` | `decided` | `rbac::evaluate_rbac` | `direct_call` | Callers whose maximum effective role is `Watcher` (global or scoped) MUST be refused `CoreError::Forbidden` on every mutating `LeaseAction` (`watcher_mutation_isolation`). |
+| `HL-FCORE-051` | `decided` | `scope::validate_scope_bytes` | `direct_call` | Valid scope and subject patterns MUST satisfy exact byte-length bounds (`<= 128` tag/prefix/subject, `<= 64` role profile) (`pattern_bounds`). |
+| `HL-FCORE-052` | `decided` | `scope::scope_matches_bytes` | `direct_call` | `prefix:<p>` scope matching MUST enforce strict separator-boundary isolation (`prefix:gpu` rejects `gpu2` and accepts `gpu.a`) (`prefix_boundary`). |
+| `HL-FCORE-053` | `decided` | `types::NonNegativeI64::value` | `direct_call` | `NonNegativeI64::value` MUST return the exact validated inner `i64` (`NonNegativeI64_parse_iff`). |
+| `HL-FCORE-054` | `decided` | `types::FencingToken::value` | `direct_call` | `FencingToken::value` MUST return the exact validated inner `i64` (`FencingToken_parse_iff`). |
+| `HL-FCORE-055` | `decided` | `types::PositiveI64::parse` | `direct_call` | `PositiveI64::parse` MUST accept iff `x >= 1` and refuse `x < 1` with `CoreError::InvalidRequest` (`PositiveI64_parse_iff`). |
 
 ## 3. State Machine, Verdict Semantics & Data Model
 
 ### 3.1 Algebraic Types (`crates/haligward-lease-core/src/types.rs`)
-- `CoreError`: closed 22-variant deterministic refusal enum (`InvalidRequest`, `InvalidDuration`, `InvalidWaitMode`, `InvalidWaitTimeout`, `DurationExceedsMax`, `WaitExceedsMax`, `UnknownTag`, `AdapterRequired`, `PoolDisabled`, `NoWaitBusy`, `QueueSequenceExhausted`, `InvalidTransition`, `LeaseReleased`, `LeaseExpired`, `LeaseEvicted`, `RequestNotCancellable`, `RequestCancelled`, `RequestTimedOut`, `ClockUnavailable`, `Forbidden`, `Unauthorized`, `StorageUnavailable`).
+- `CoreError`: closed 48-variant deterministic refusal enum covering every `SPEC-001` §4.5 and `SPEC-002` §4.3 refusal code (`InvalidJson`, `FrameTooLarge`, `UnsupportedVersion`, `UnknownOperation`, `InvalidRequest`, `InvalidTag`, `InvalidResourceId`, `InvalidLeaseId`, `InvalidRequestId`, `InvalidRequesterId`, `InvalidDuration`, `InvalidWaitMode`, `InvalidWaitTimeout`, `InvalidPoolMode`, `UnknownTag`, `UnknownResource`, `UnknownLease`, `UnknownRequest`, `RequestTimedOut`, `RequestCancelled`, `LeaseReleased`, `LeaseExpired`, `LeaseEvicted`, `DurationExceedsMax`, `WaitExceedsMax`, `AdapterRequired`, `PoolDisabled`, `QueueSequenceExhausted`, `RequestIdConflict`, `DuplicateResourceId`, `PoolModeMismatch`, `InvalidTransition`, `RequestNotCancellable`, `NoWaitBusy`, `Unauthenticated`, `Forbidden`, `DaemonUnavailable`, `ClockUnavailable`, `ResultUnknown`, `StorageUnavailable`, `StateCorrupt`, `StateIncompatible`, `PermissionsInvalid`, `UnsafeStatePath`, `SocketPathTooLong`, `InstanceRunning`, `SocketStaleUncertain`, `ClientInterrupted`). Wire serialization strings, HTTP status codes, and CLI exit codes live exclusively in `haligward-lease-wire::errors` (zero `feature = "debug"` methods in core).
 - `PoolMode`: `Manual | Command`.
+- `LeaseClass`: `Unclassified | GoTest | JvmBuild`.
 - `ResourceState`: `Available | Leased | Disabled | CleanupPending | Quarantined`.
 - `RequestState`: `Queued | Leased | Released | Expired | Evicted | Cancelled | TimedOut | Refused`.
 - `LeaseState`: `Active | Released | Expired | Evicted`.
 - `WaitMode`: `Wait | NoWait`.
 - `EffectiveRole`: `None | Watcher | Consumer | Admin`.
 - `LeaseAction`: 19 closed authorization actions partitioned cleanly by `is_mutating_action`.
+- Refined types & boundary ADTs: `NonNegativeI64`, `PositiveI64`, `FencingToken`, `LeaseFencingToken`, `StopConfirmation` (`Confirmed | Unconfirmed`), `BootEpochMatch` (`SameBoot | BootChanged`), `WaitSpec` (`NoWait | Wait(PositiveI64)`), `MaxActiveCap` (`Unlimited | Bounded(PositiveI64)`), `MaxActivePatch` (`Unchanged | Clear | Set(PositiveI64)`).
 - `MAX_INT64 = 0x7FFF_FFFF_FFFF_FFFF` (`9_223_372_036_854_775_807`).
 
 ### 3.2 Pure Transition Semantics
@@ -859,66 +902,89 @@ All functions are total, panic-free, overflow-safe, and free of dynamic allocati
 
 ## 4. Closed Extraction & Purity Contract
 
-- `crates/haligward-lease-core` MUST declare `#![no_std]` and `#![forbid(unsafe_code)]`, inherit `[workspace.lints.clippy] unwrap_used = "deny", expect_used = "deny", panic = "deny"`, carry zero `[dependencies]`, gate `Debug`/`PartialEq`/`Eq` behind default-on `feature = "debug"`, and extract cleanly via `charon cargo --preset=aeneas --dest-file <tmp>/haligward_lease_core.llbc -- --no-default-features` + `aeneas -backend lean`.
+- `crates/haligward-lease-core` MUST declare `#![no_std]` and `#![forbid(unsafe_code)]`, inherit `[workspace.lints.clippy] unwrap_used = "deny", expect_used = "deny", panic = "deny"`, carry zero `[dependencies]`, gate ONLY `Debug`/`PartialEq`/`Eq` derives behind default-on `feature = "debug"`, and extract cleanly via `charon cargo --preset=aeneas --dest-file <tmp>/haligward_lease_core.llbc -- --no-default-features` + `aeneas -backend lean`.
 - Generated `lean/HaligwardLeaseCore/HaligwardLeaseCore.lean` MUST exhibit zero byte drift (`diff -u` empty) against fresh extraction and contain zero `sorry`, `admit`, `bv_decide`, `noncomputable`, `axiom`, `opaque`, `unsafe`, `extern`, or `implemented_by` declarations.
 
 ## 5. Honest Threat Model & TCB Boundary
 
 - **Proven TCB**: Lean 4 kernel (`v4.36.0`), Charon (`nightly-2026-11-25`), Aeneas (`b434e6e8`), `rustc`, and the Lean 4 standard axiom allowlist `{propext, Classical.choice, Quot.sound}`.
-- **Unproven Seam Boundaries**: SQLite query equivalence (`ORDER BY` vs `waiter_outranks`), SQLite transactional atomicity, monotonic OS clock sampling, HTTP/TLS transport, strict JSON parsing, and UTF-8 scope-prefix matching live outside `FSPEC-001` and MUST be continuously verified via `SPEC-001..004` + `CONF-001..004` + `--strict-shell-seam`.
+- **Unproven Seam Boundaries**: SQLite query equivalence (`ORDER BY` vs `waiter_outranks`), SQLite transactional atomicity, monotonic OS clock sampling, HTTP/TLS transport, strict JSON parsing (`HL-NET-005`), and cryptographic signature verification live outside `FSPEC-001` and MUST be continuously verified via `SPEC-001..004` + `CONF-001..004` + `rust-test proof-tree --strict-fspec --strict-shell-seam`.
 
 ## 6. Verification & Proof Pinning Gate
 
-- Governed proof suite: `PROOF-001` executed by `TOOL-002` (`verification_kind=proof_engine`).
-- Every rule `HL-FCORE-001..024` MUST map to a `proven` entry in `lean/proof-manifest.json` (`schema_version: 2`) verified under `--strict-fspec --strict-shell-seam` (`unproven_called_core_fns == []`, `aeneas_drift == 0`, `0 sorry`, 3 axioms only).
-- Non-cyclic verified digests (`proof_tree_sha256`) MUST be recorded exclusively on `taskboard` `PATT-*` attestations, NEVER inside `FSPEC-001`.
+- Governed proof suite: `PROOF-001` executed by `TOOL-002` (`verification_kind=proof_engine`, `rust-test 0.2.3`).
+- Every rule `HL-FCORE-001..055` MUST map to a `proven` entry in `lean/proof-manifest.json` (`schema_version: 2`) verified under `--strict-fspec --strict-shell-seam` (`unproven_called_core_fns == []`, `aeneas_drift == 0`, `0` waivers, `0 sorry`, 3 axioms only).
+- Non-cyclic verified digests (`proof_tree_sha256`, `schema_version: 3` attestation) MUST be recorded exclusively on `taskboard` `PATT-*` attestations, NEVER inside `FSPEC-001`.
 
 ---
 
-### PROOF-001: Lean 4 Formal Proof Suite for FSPEC-001 (17 Theorems, 0 Sorry, Strict Shell Seam)
+### PROOF-001: Lean 4 Formal Proof Suite for FSPEC-001 (38 Gated Theorems, SpecModel+Refinement, 0 Sorry, Strict Shell Seam)
 
-- **Key:** `PROOF-001` · **Type:** `proof` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r1` (`rev_7fy3ieoibrq7hu3qy3iirxpvb4`)
+- **Key:** `PROOF-001` · **Type:** `proof` · **State:** `accepted` · **Support:** `supported` · **Depth:** `2` · **Revision:** `r8` (`rev_gucwht36cayhwoffm7cz7nyjly`)
 - **Grounded On:** `FSPEC-001`
 
 ## 1. Purpose & Proof Engine Binding
 
-Formal Verification Proof Suite (`PROOF-001`) machine-checking 100% of `FSPEC-001` (`HL-FCORE-001..024`) directly over Charon + Aeneas-extracted Rust MIR from `crates/haligward-lease-core` in Lean 4 (`v4.36.0`).
+Formal Verification Proof Suite (`PROOF-001`) machine-checking 100% of `FSPEC-001` (`HL-FCORE-001..055`) and `SPEC-001..003` pure-core obligations (`HL-CORE-003..006`, `HL-CORE-010`, `HL-FSM-001..006`, `HL-RBAC-001..004`, `HL-RBAC-006`, `HL-SSO-005`) directly over Charon + Aeneas-extracted Rust MIR from `crates/haligward-lease-core` in Lean 4 (`v4.36.0`).
 
 - **Governing Formal Core Spec:** `FSPEC-001`
-- **Proof Engine Tool:** `TOOL-002` (`verification_kind=proof_engine`)
-- **Core Crate:** `crates/haligward-lease-core` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external deps)
+- **Verification Mode:** `spec_and_code` (`SpecModel` + Refinement in `HaligwardLeaseCore.Proofs.SpecModel` for multi-obligation RBAC, acquire policy, and coupled FSM decisions; direct Aeneas proofs for single-purpose functions and refined `parse_iff` constructors)
+- **Proof Engine Tool:** `TOOL-002` (`verification_kind=proof_engine`, pure-Rust `rust-test 0.2.3`)
+- **Core Crate:** `crates/haligward-lease-core` (`#![no_std]`, `#![forbid(unsafe_code)]`, zero external deps, zero `feature = "debug"` methods)
 - **Extraction Pipeline:** `charon cargo --preset=aeneas --dest-file <tmp>/haligward_lease_core.llbc -- --no-default-features` -> `aeneas -backend lean` (`0` bytes drift against committed `lean/HaligwardLeaseCore/HaligwardLeaseCore.lean`)
-- **Manifest:** `lean/proof-manifest.json` (`schema_version: 2`, `strict_fspec: true`, `strict_shell_seam: true`)
+- **Modular Proof Layout:** Subordinate modules `lean/HaligwardLeaseCore/Proofs/{Common,SpecModel,Resource,Policy,LeaseFsm,Rbac,Scope}.lean` (each `<= 500` LOC) with all 38 gated top-level theorems declared directly in `lean/HaligwardLeaseCore/Proofs.lean` naming their target `haligward_lease_core.*` definitions in their elaborated types.
+- **Manifest:** `lean/proof-manifest.json` (`schema_version: 2`, `strict_fspec: true`, `strict_shell_seam: true`, `0` wire boundary methods, `0` seam waivers)
 - **Axiom Allowlist:** `{propext, Classical.choice, Quot.sound}` only (`0 sorry`, `0 admit`, `0 bv_decide`, `0 noncomputable`, `0 axiom`, `0 opaque`, `0 unsafe`, `0 extern`, `0 implemented_by`)
 
-## 2. Theorem-to-Rule & Shell-Seam Matrix (17 Theorems, 24 `FSPEC-001` Rules)
+## 2. Gated Theorem-to-Rule & Shell-Seam Matrix (38 Gated Theorems, 55 `FSPEC-001` Rules, 72 Manifest Proven Bindings)
 
-| # | Lean 4 Theorem (`HaligwardLeaseCore.Proofs.*`) | `FSPEC-001` Rule(s) | Core Rust Symbol(s) | Binding Kind |
+| # | Lean 4 Theorem (`HaligwardLeaseCore.Proofs.*`) | `FSPEC-001` / `SPEC-*` Rule(s) | Core Rust Symbol(s) | Binding Kind |
 | --- | --- | --- | --- | --- |
 | 1 | `fencing_strictly_monotonic` | `HL-FCORE-001` | `resource::grant_resource` | `direct_call` |
 | 2 | `fencing_saturation_disables` | `HL-FCORE-002`, `HL-FCORE-003` | `resource::end_resource_lease`, `resource::enable_resource` | `direct_call` |
 | 3 | `disable_if_saturated_sound` | `HL-FCORE-004` | `resource::disable_if_saturated` | `direct_call` |
-| 4 | `manual_single_active_lease_exclusion` | `HL-FCORE-005` | `resource::disable_resource`, `resource::grant_resource` | `direct_call` |
-| 5 | `command_pool_fail_closed` | `HL-FCORE-006`, `HL-FCORE-007` | `policy::evaluate_acquire_policy`, `resource::recover_resource` | `direct_call` |
-| 6 | `terminal_states_irreversible` | `HL-FCORE-008`, `HL-FCORE-009` | `lease_fsm::step_lease`, `lease_fsm::step_request` | `model_only` (`CONF` seam-tested) |
-| 7 | `monotonic_deadline_inclusive_expiry` | `HL-FCORE-010`, `HL-FCORE-011` | `lease_fsm::is_deadline_reached`, `lease_fsm::can_promote_waiter` | `direct_call` |
-| 8 | `renewal_bounded_by_caps` | `HL-FCORE-012` | `lease_fsm::evaluate_renew` | `direct_call` |
-| 9 | `cancel_vs_grant_mutual_exclusion` | `HL-FCORE-013` | `lease_fsm::evaluate_cancel_with_outcome` | `direct_call` |
-| 10 | `pool_policy_bounds_sound` | `HL-FCORE-014` | `policy::validate_pool_policy` | `direct_call` |
+| 4 | `manual_single_active_lease_exclusion` | `HL-FCORE-005`, `HL-FSM-001` | `resource::disable_resource`, `resource::grant_resource` | `direct_call` |
+| 5 | `command_pool_fail_closed` | `HL-FCORE-006`, `HL-FCORE-007`, `HL-FSM-005`, `HL-FSM-006` | `policy::evaluate_acquire_policy`, `resource::recover_resource` | `direct_call` |
+| 6 | `terminal_states_irreversible` | `HL-FCORE-008`, `HL-FCORE-009`, `HL-FSM-002`, `HL-FSM-003` | `lease_fsm::step_lease`, `lease_fsm::step_request` | `model_only` (`seam_step_lease_matches_live_server_transitions`, `seam_step_request_matches_live_server_transitions`) |
+| 7 | `monotonic_deadline_inclusive_expiry` | `HL-FCORE-010`, `HL-FCORE-011`, `HL-FCORE-030`, `HL-CORE-006` | `lease_fsm::is_deadline_reached`, `lease_fsm::can_promote_waiter`, `lease_fsm::is_deadline_or_boot_reached` | `direct_call` |
+| 8 | `renewal_bounded_by_caps` | `HL-FCORE-012`, `HL-CORE-005` | `lease_fsm::evaluate_renew` | `direct_call` |
+| 9 | `cancel_vs_grant_mutual_exclusion` | `HL-FCORE-013`, `HL-FSM-004` | `lease_fsm::evaluate_cancel_with_outcome` | `direct_call` |
+| 10 | `pool_policy_bounds_sound` | `HL-FCORE-014`, `HL-CORE-003` | `policy::validate_pool_policy` | `direct_call` |
 | 11 | `acquire_wait_strict_bounds_sound` | `HL-FCORE-015`, `HL-FCORE-021` | `policy::check_acquire_wait_strict`, `policy::check_acquire_duration` | `direct_call` |
-| 12 | `waiter_outranks_strict_order` | `HL-FCORE-016` | `policy::waiter_outranks` | `model_only` (`CONF` seam-tested) |
-| 13 | `queue_sequence_exhaustion_fail_closed` | `HL-FCORE-017` | `policy::evaluate_acquire_policy`, `policy::check_queue_capacity` | `direct_call` |
-| 14 | `rbac_default_deny_and_ownership_isolation` | `HL-FCORE-018` | `rbac::evaluate_rbac` | `direct_call` |
-| 15 | `rbac_admin_tier_isolation` | `HL-FCORE-019` | `rbac::evaluate_rbac` | `direct_call` |
-| 16 | `last_global_admin_self_lockout_guard` | `HL-FCORE-020` | `rbac::evaluate_rbac_revoke_checked` | `direct_call` |
+| 12 | `waiter_outranks_strict_order` | `HL-FCORE-016`, `HL-CORE-004` | `policy::waiter_outranks` | `direct_call` |
+| 13 | `queue_sequence_exhaustion_fail_closed` | `HL-FCORE-017`, `HL-CORE-010` | `policy::evaluate_acquire_policy` | `direct_call` |
+| 14 | `rbac_default_deny_and_ownership_isolation` | `HL-FCORE-018`, `HL-RBAC-003`, `HL-RBAC-006`, `HL-SSO-005` | `rbac::evaluate_rbac` | `direct_call` |
+| 15 | `rbac_admin_tier_isolation` | `HL-FCORE-019`, `HL-RBAC-001` | `rbac::evaluate_rbac` | `direct_call` |
+| 16 | `last_global_admin_self_lockout_guard` | `HL-FCORE-020`, `HL-RBAC-004` | `rbac::evaluate_rbac_revoke_checked` | `direct_call` |
 | 17 | `release_evict_and_renew_input_sound` | `HL-FCORE-022`, `HL-FCORE-023`, `HL-FCORE-024` | `lease_fsm::evaluate_release`, `lease_fsm::evaluate_evict`, `lease_fsm::check_renew_duration_positive` | `direct_call` |
+| 18 | `parse_max_active_cap_iff` | `HL-FCORE-025` | `types::parse_max_active_cap` | `direct_call` |
+| 19 | `parse_max_active_patch_iff` | `HL-FCORE-026` | `types::parse_max_active_patch` | `direct_call` |
+| 20 | `PositiveI64_parse_iff` | `HL-FCORE-055`, `HL-FCORE-027` | `types::PositiveI64::parse`, `types::PositiveI64::value` | `direct_call` |
+| 21 | `direct_acquire_and_class_promotion_sound` | `HL-FCORE-028`, `HL-FCORE-029` | `policy::can_grant_direct_acquire`, `policy::can_promote_class_head` | `direct_call` |
+| 22 | `scope_validators_sound` | `HL-FCORE-031`, `HL-FCORE-032`, `HL-FCORE-033`, `HL-FCORE-034`, `HL-FCORE-035` | `scope::valid_tag_bytes`, `scope::valid_short_id_bytes`, `scope::valid_subject_bytes`, `scope::validate_scope_bytes`, `scope::validate_subject_pattern_bytes` | `direct_call` |
+| 23 | `scope_matches_sound` | `HL-FCORE-036` | `scope::scope_matches_bytes` | `direct_call` |
+| 24 | `subject_matches_sound` | `HL-FCORE-037` | `scope::subject_matches_bytes` | `direct_call` |
+| 25 | `role_aggregation_and_seallink_level_sound` | `HL-FCORE-038`, `HL-FCORE-039`, `HL-RBAC-002` | `scope::effective_role_step`, `scope::translate_seallink_level_code`, `scope::scope_matches_bytes` | `direct_call` |
+| 26 | `claim_times_skew_sound` | `HL-FCORE-040` | `scope::check_claim_times` | `direct_call` |
+| 27 | `NonNegativeI64_parse_iff` | `HL-FCORE-041`, `HL-FCORE-053` | `types::NonNegativeI64::parse`, `types::NonNegativeI64::value` | `direct_call` |
+| 28 | `FencingToken_parse_iff` | `HL-FCORE-042`, `HL-FCORE-054` | `types::FencingToken::parse`, `types::FencingToken::value` | `direct_call` |
+| 29 | `LeaseFencingToken_parse_iff` | `HL-FCORE-043` | `types::LeaseFencingToken::parse` | `direct_call` |
+| 30 | `parse_wait_spec_iff` | `HL-FCORE-044` | `types::parse_wait_spec` | `direct_call` |
+| 31 | `evaluate_rbac_refines_spec` | `HL-FCORE-045` | `rbac::evaluate_rbac` | `direct_call` |
+| 32 | `evaluate_acquire_policy_refines_spec` | `HL-FCORE-046` | `policy::evaluate_acquire_policy` | `direct_call` |
+| 33 | `coupled_fsm_refines_spec` | `HL-FCORE-047` | `lease_fsm::step_lease` | `model_only` (`seam_coupled_fsm_matches_live_server_transitions`) |
+| 34 | `acquire_policy_precedence_and_overlap_witnesses` | `HL-FCORE-048` | `policy::evaluate_acquire_policy` | `direct_call` |
+| 35 | `eviction_prevents_renewal` | `HL-FCORE-049` | `lease_fsm::evaluate_evict` | `direct_call` |
+| 36 | `watcher_mutation_isolation` | `HL-FCORE-050` | `rbac::evaluate_rbac` | `direct_call` |
+| 37 | `pattern_bounds` | `HL-FCORE-051` | `scope::validate_scope_bytes` | `direct_call` |
+| 38 | `prefix_boundary` | `HL-FCORE-052` | `scope::scope_matches_bytes` | `direct_call` |
 
-## 3. Automated Fail-Closed Verification Gates
+## 3. Automated Fail-Closed Verification Gates (`rust-test 0.2.3`)
 
 - **Spec Freshness (`SPEC_REV_DRIFT` / `MANIFEST_RULE_DRIFT`):** Validates live Axiloom `head_revision_id` and structured `props.rule_ids` for `FSPEC-001` and `SPEC-001..004`; refuses any `conformance_only` or `gap` loophole under `FSPEC-001` (`FSPEC_LOOPHOLE_REFUSED` / `FSPEC_GAP_REFUSED`).
 - **Zero Extraction Drift (`AENEAS_DRIFT`):** Fresh Charon + Aeneas extraction MUST match committed `lean/HaligwardLeaseCore/HaligwardLeaseCore.lean` byte-for-byte.
-- **Theorem, Hygiene & Kernel MetaM Gate (`PROOF_HYGIENE_FAILED`, `CHECK_AXIOMS_MISSING`, `THEOREM_DEF_UNREFERENCED`):** Every proven theorem MUST be listed in `CheckAxioms.lean`, pass `lake build` with 0 warnings/errors, reference its target `haligward_lease_core.<aeneas_def>` in elaborated `ConstantInfo.type`, and use only `{propext, Classical.choice, Quot.sound}`.
-- **Shell-Seam Gate (`MODEL_ONLY_UNMITIGATED`, `MODEL_ONLY_MISLABELED`, `UNPROVEN_CORE_CALLER`):** Every `direct_call` entry MUST have a non-test production caller in `shell_crates`; every `model_only` entry MUST pair with an executing seam-equivalence test; `unproven_called_core_fns` MUST be empty (`[]`).
+- **Theorem, Hygiene & Kernel MetaM Gate (`PROOF_HYGIENE_FAILED`, `CHECK_AXIOMS_MISSING`, `THEOREM_DEF_UNREFERENCED`):** Every proven theorem MUST be declared directly in `HaligwardLeaseCore.Proofs`, listed in `CheckAxioms.lean`, pass `lake build` with 0 warnings/errors, reference its target `haligward_lease_core.<aeneas_def>` in elaborated `ConstantInfo.type`, and use only `{propext, Classical.choice, Quot.sound}`.
+- **Shell-Seam Gate (`MODEL_ONLY_UNMITIGATED`, `MODEL_ONLY_MISLABELED`, `UNPROVEN_CORE_CALLER`, `UNRESOLVED_SEAM_CALL`):** Every `direct_call` entry MUST have a non-test production caller in `shell_crates`; every `model_only` entry MUST pair with an executing seam-equivalence test; `unproven_called_core_fns`, unresolved macro calls, and waivers MUST all be empty (`[]`).
 
 ---
 

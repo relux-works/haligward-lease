@@ -1,8 +1,14 @@
 //! Deadline processing and priority/FIFO scheduling in the writer transaction.
-use haligward_lease_core::*;
+use haligward_lease_core::{
+    AcquirePolicyInput, AcquireVerdict, BootEpochMatch, MaxActiveCap, PoolMode, PositiveI64,
+    RequestState, WaitMode, WaitSpec, can_grant_direct_acquire, can_promote_class_head,
+    can_promote_waiter, disable_if_saturated, evaluate_acquire_policy, grant_resource,
+    is_deadline_or_boot_reached, is_deadline_reached, parse_max_active_cap, waiter_outranks,
+};
 use haligward_lease_wire::{
-    valid_lease_class, valid_request_id, valid_requester_id, valid_short_id,
-    valid_tag_or_resource_id, valid_webhook_url,
+    core_error_code,
+    refined::{HookName, ShortId, WebhookUrl},
+    valid_lease_class, valid_requester_id,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -10,8 +16,19 @@ use serde_json::{Value, json};
 use crate::clock::ClockSample;
 use crate::notify::push_event;
 use crate::policy;
-use crate::store::*;
+use crate::store::{
+    Audit, Request, Result, Store, audit, decode, lease, new_id, number, ok, one, outcome, request,
+    request_result, resource, resource_snapshot, resource_state, rows, string,
+};
 use crate::store_api::{AcquireInput, StoreError, StoreOutcome, TerminalEvent};
+
+fn boot_epoch_match(stored: Option<&str>, current: &str) -> BootEpochMatch {
+    if stored == Some(current) {
+        BootEpochMatch::SameBoot
+    } else {
+        BootEpochMatch::BootChanged
+    }
+}
 
 pub(crate) fn schedule(
     db: &Connection,
@@ -25,8 +42,9 @@ pub(crate) fn schedule(
         [],
     )? {
         let item = lease(db, string(&row, "id")?)?.ok_or(StoreError::StorageUnavailable)?;
-        let boot_changed = item.boot_session_id != sample.boot_session_id;
-        if boot_changed || is_deadline_reached(sample.monotonic_ns, item.hard_end_monotonic_ns) {
+        let epoch = boot_epoch_match(Some(&item.boot_session_id), &sample.boot_session_id);
+        let boot_changed = matches!(epoch, BootEpochMatch::BootChanged);
+        if is_deadline_or_boot_reached(epoch, sample.monotonic_ns, item.hard_end_monotonic_ns) {
             crate::lifecycle::end_lease(
                 db,
                 sample,
@@ -49,14 +67,15 @@ pub(crate) fn schedule(
     )? {
         let id = string(&row, "request_id")?;
         let req = request(db, id)?.ok_or(StoreError::StorageUnavailable)?;
-        let boot_changed = req.queue_boot_session_id.as_deref() != Some(&sample.boot_session_id);
-        if boot_changed
-            || is_deadline_reached(
-                sample.monotonic_ns,
-                req.wait_deadline_monotonic_ns
-                    .ok_or(StoreError::StorageUnavailable)?,
-            )
-        {
+        let epoch = boot_epoch_match(
+            req.queue_boot_session_id.as_deref(),
+            &sample.boot_session_id,
+        );
+        let boot_changed = matches!(epoch, BootEpochMatch::BootChanged);
+        let deadline = req
+            .wait_deadline_monotonic_ns
+            .ok_or(StoreError::StorageUnavailable)?;
+        if is_deadline_or_boot_reached(epoch, sample.monotonic_ns, deadline) {
             db.execute("UPDATE requests SET state='timed_out',outcome_code='request_timed_out',updated_at=? WHERE request_id=?",params![sample.wall_timestamp()?,id])?;
             audit(
                 db,
@@ -131,16 +150,13 @@ fn class_active(db: &Connection, class: &str) -> Result<i64> {
 fn higher_priority_queue(db: &Connection, priority: i64) -> Result<bool> {
     Ok(!rows(db,"SELECT r.request_id FROM requests r JOIN lease_classes c ON c.class=r.class WHERE r.state='queued' AND c.priority>? LIMIT 1",[priority])?.is_empty())
 }
-fn class_can_grant(db: &Connection, class: &str) -> Result<bool> {
-    let p = policy::class_policy(db, class)?;
-    Ok(class_active(db, class)? < number(&p, "max_active")?
-        && rows(
-            db,
-            "SELECT request_id FROM requests WHERE class=? AND state='queued' LIMIT 1",
-            [class],
-        )?
-        .is_empty()
-        && !higher_priority_queue(db, number(&p, "priority")?)?)
+fn class_has_waiter(db: &Connection, class: &str) -> Result<bool> {
+    Ok(!rows(
+        db,
+        "SELECT request_id FROM requests WHERE class=? AND state='queued' LIMIT 1",
+        [class],
+    )?
+    .is_empty())
 }
 fn available(db: &Connection, tag: &str) -> Result<Option<String>> {
     rows(db,"SELECT id FROM resources WHERE tag=? AND state='available' ORDER BY id COLLATE BINARY LIMIT 1",[tag])?.first().map(|r| Ok(string(r,"id")?.to_owned())).transpose()
@@ -159,7 +175,17 @@ pub(crate) fn schedule_queued(
         let mut best: Option<(String, String, i64, i64, String)> = None;
         for row in heads {
             let tag = string(&row, "tag")?;
-            if !policy::can_grant(db, tag, None)? {
+            let (pool_active, pool_max) = policy::pool_active_and_cap(db, tag, None)?;
+            if !can_grant_direct_acquire(
+                true,
+                pool_active,
+                pool_max,
+                false,
+                0,
+                MaxActiveCap::Unlimited,
+                false,
+                false,
+            ) {
                 continue;
             }
             let req_id = string(&row, "request_id")?;
@@ -201,15 +227,24 @@ pub(crate) fn schedule_queued(
     )? {
         let class = string(&row, "class")?;
         let p = policy::class_policy(db, class)?;
-        while !higher_priority_queue(db, number(&p, "priority")?)?
-            && class_active(db, class)? < number(&p, "max_active")?
-        {
+        let class_prio = number(&p, "priority")?;
+        let class_max_raw = number(&p, "max_active")?;
+        let class_max = parse_max_active_cap(true, class_max_raw)
+            .map_err(|_| StoreError::StorageUnavailable)?;
+        loop {
+            let higher = higher_priority_queue(db, class_prio)?;
+            let active = class_active(db, class)?;
+            if higher || active >= class_max_raw {
+                break;
+            }
             let Some(head) = rows(db,"SELECT request_id,tag,class_queue_sequence FROM requests WHERE class=? AND state='queued' ORDER BY class_queue_sequence,request_id COLLATE BINARY LIMIT 1",[class])?.pop() else { break };
             let tag = string(&head, "tag")?;
             if number(&head, "class_queue_sequence")? < 1 {
                 return Err(StoreError::StorageUnavailable);
             }
-            if !policy::can_grant(db, tag, Some(class))? {
+            let (pool_active, pool_max) = policy::pool_active_and_cap(db, tag, Some(class))?;
+            if !can_promote_class_head(true, true, pool_active, pool_max, active, class_max, higher)
+            {
                 break;
             }
             let req =
@@ -219,7 +254,19 @@ pub(crate) fn schedule_queued(
             {
                 return Err(StoreError::StorageUnavailable);
             }
-            let Some(row) = rows(db, "SELECT r.id FROM resources r JOIN pools p ON p.tag=r.tag WHERE p.class=? AND r.tag=? AND r.state='available' ORDER BY r.id COLLATE BINARY LIMIT 1", params![class, tag])?.pop() else { break };
+            let avail = rows(db, "SELECT r.id FROM resources r JOIN pools p ON p.tag=r.tag WHERE p.class=? AND r.tag=? AND r.state='available' ORDER BY r.id COLLATE BINARY LIMIT 1", params![class, tag])?.pop();
+            if !can_promote_class_head(
+                true,
+                avail.is_some(),
+                pool_active,
+                pool_max,
+                active,
+                class_max,
+                higher,
+            ) {
+                break;
+            }
+            let Some(row) = avail else { break };
             let resource_id = string(&row, "id")?;
             promote(
                 db,
@@ -240,8 +287,13 @@ fn promote(
     events: &mut Vec<TerminalEvent>,
 ) -> Result<()> {
     let req = request(db, id)?.ok_or(StoreError::StorageUnavailable)?;
+    let epoch = boot_epoch_match(
+        req.queue_boot_session_id.as_deref(),
+        &sample.boot_session_id,
+    );
     if !can_promote_waiter(
         RequestState::Queued,
+        epoch,
         sample.monotonic_ns,
         req.wait_deadline_monotonic_ns
             .ok_or(StoreError::StorageUnavailable)?,
@@ -338,19 +390,28 @@ fn hooks_match(db: &Connection, input: &AcquireInput) -> Result<bool> {
     let hooks = rows(
         db,
         "SELECT webhook_url,sanctuary_holder,sanctuary_supervisor,callback_name FROM lease_hooks WHERE request_id=?",
-        [&input.request_id],
+        [input.request_id.as_str()],
     )?;
     for (key, value) in [
-        ("webhook_url", &input.notify_webhook),
-        ("sanctuary_holder", &input.notify_sanctuary_holder),
-        ("sanctuary_supervisor", &input.notify_sanctuary_supervisor),
-        ("callback_name", &input.notify_callback),
+        ("webhook_url", input.notify_webhook.as_ref().map(WebhookUrl::as_str)),
+        (
+            "sanctuary_holder",
+            input.notify_sanctuary_holder.as_ref().map(ShortId::as_str),
+        ),
+        (
+            "sanctuary_supervisor",
+            input
+                .notify_sanctuary_supervisor
+                .as_ref()
+                .map(ShortId::as_str),
+        ),
+        ("callback_name", input.notify_callback.as_ref().map(HookName::as_str)),
     ] {
         if hooks
             .first()
             .and_then(|row| row.get(key))
             .and_then(Value::as_str)
-            != value.as_deref()
+            != value
         {
             return Ok(false);
         }
@@ -366,11 +427,14 @@ fn save_hooks(db: &Connection, sample: &ClockSample, input: &AcquireInput) -> Re
         db.execute(
             "INSERT INTO lease_hooks VALUES(?,?,?,?,?,?)",
             params![
-                input.request_id,
-                input.notify_webhook,
-                input.notify_sanctuary_holder,
-                input.notify_sanctuary_supervisor,
-                input.notify_callback,
+                input.request_id.as_str(),
+                input.notify_webhook.as_ref().map(WebhookUrl::as_str),
+                input.notify_sanctuary_holder.as_ref().map(ShortId::as_str),
+                input
+                    .notify_sanctuary_supervisor
+                    .as_ref()
+                    .map(ShortId::as_str),
+                input.notify_callback.as_ref().map(HookName::as_str),
                 sample.wall_timestamp()?
             ],
         )?;
@@ -378,80 +442,95 @@ fn save_hooks(db: &Connection, sample: &ClockSample, input: &AcquireInput) -> Re
     Ok(())
 }
 pub(crate) fn acquire(store: &Store, input: AcquireInput) -> StoreOutcome {
-    if !valid_request_id(&input.request_id) {
-        return StoreOutcome::error("invalid_request_id");
-    }
-    if !valid_tag_or_resource_id(&input.tag) {
-        return StoreOutcome::error("invalid_tag");
-    }
-    if input
-        .notify_webhook
-        .as_deref()
-        .is_some_and(|v| !valid_webhook_url(v))
-        || [
-            &input.notify_sanctuary_holder,
-            &input.notify_sanctuary_supervisor,
-            &input.notify_callback,
-        ]
-        .into_iter()
-        .any(|v| v.as_deref().is_some_and(|v| !valid_short_id(v)))
-    {
-        return StoreOutcome::error("invalid_request");
-    }
-    if !valid_requester_id(&input.requester_id) {
-        return StoreOutcome::error("invalid_requester_id");
-    }
-    if check_acquire_duration(input.duration_ns, i64::MAX).is_err() {
-        return StoreOutcome::error("invalid_duration");
-    }
-    let wait_mode = match input.wait_mode.as_str() {
-        "wait" => WaitMode::Wait,
-        "no_wait" => WaitMode::NoWait,
-        _ => return StoreOutcome::error("invalid_wait_mode"),
+    let duration_ns = PositiveI64::value(input.duration_ns);
+    let (wait_mode, wait_mode_str, wait_timeout_ns) = match input.wait_spec {
+        WaitSpec::NoWait => (WaitMode::NoWait, "no_wait", None),
+        WaitSpec::Wait(timeout) => (WaitMode::Wait, "wait", Some(PositiveI64::value(timeout))),
     };
-    if let Err(e) = check_acquire_wait_strict(
-        wait_mode,
-        input.wait_timeout_ns.is_some(),
-        input.wait_timeout_ns.unwrap_or(0),
-        i64::MAX,
-    ) {
-        return StoreOutcome::error(e.as_str());
-    }
+    let req_id = input.request_id.as_str();
+    let req_caller = input.requester_id.as_str();
+    let tag = input.tag.as_str();
     outcome(store.transaction(true, |db,sample,events| {
-        if let Some(old) = request(db,&input.request_id)? {
-            let data = request_result(db,&input.request_id)?;
-            if old.legacy_unattributed || old.requester_id.as_deref() != Some(&input.requester_id) || old.tag != input.tag || old.duration_ns != input.duration_ns || old.wait_mode != input.wait_mode || old.wait_timeout_ns != input.wait_timeout_ns || !hooks_match(db,&input)? {
+        if let Some(old) = request(db,req_id)? {
+            let data = request_result(db,req_id)?;
+            if old.legacy_unattributed || old.requester_id.as_deref() != Some(req_caller) || old.tag != tag || old.duration_ns != duration_ns || old.wait_mode != wait_mode_str || old.wait_timeout_ns != wait_timeout_ns || !hooks_match(db,&input)? {
                 return Ok(StoreOutcome::error_with_data("request_id_conflict",data));
             }
             return Ok(match old.state.as_str() { "leased" => StoreOutcome::ok("granted",data), "queued" => StoreOutcome::ok("queued",data), _ => StoreOutcome::error_with_data(old.outcome_code.as_deref().unwrap_or(""),data) });
         }
-        let pool = rows(db,"SELECT * FROM pools WHERE tag=?",[&input.tag])?.pop();
+        let pool = rows(db,"SELECT * FROM pools WHERE tag=?",[tag])?.pop();
         let class = pool.as_ref().and_then(|r| r.get("class")).and_then(Value::as_str);
-        let p = policy::effective(db,&input.tag,class)?;
-        let resource_id = available(db,&input.tag)?;
-        let counts = one(db,"SELECT COUNT(*) AS total,COALESCE(SUM(state='disabled'),0) AS disabled FROM resources WHERE tag=?",[&input.tag])?;
+        let p = policy::effective(db,tag,class)?;
+        let resource_id = available(db,tag)?;
+        let counts = one(db,"SELECT COUNT(*) AS total,COALESCE(SUM(state='disabled'),0) AS disabled FROM resources WHERE tag=?",[tag])?;
         let pool_seq = pool.as_ref().map(|r| number(r,"next_queue_sequence")).transpose()?.unwrap_or(1);
-        let class_seq = if let Some(c) = class { number(&policy::class_policy(db,c)?,"next_queue_sequence")? } else { 1 };
-        let can_grant = resource_id.is_some() && policy::can_grant(db,&input.tag,class)? && match class { Some(c) => class_can_grant(db,c)?, None => true };
-        let verdict = evaluate_acquire_policy(AcquirePolicyInput { tag_exists:pool.is_some(),pool_mode:if pool.as_ref().and_then(|r| r.get("mode")).and_then(Value::as_str)==Some("command") {PoolMode::Command} else {PoolMode::Manual},duration_ns:input.duration_ns,wait_mode,wait_timeout_ns:input.wait_timeout_ns.unwrap_or(0),effective_max_lease_ns:p.max_lease_ns,effective_max_wait_ns:p.max_wait_ns,all_resources_disabled:number(&counts,"total")?>0 && number(&counts,"total")?==number(&counts,"disabled")?,can_grant_now:can_grant,tag_next_queue_seq:pool_seq,has_class:class.is_some(),class_next_queue_seq:class_seq });
-        let (state,code) = match verdict { Ok(AcquireVerdict::GrantNow) => ("leased",None), Ok(AcquireVerdict::Enqueue) => ("queued",None), Err(e) => ("refused",Some(e.as_str())) };
+        let (pool_active_count, pool_max_active) = if pool.is_some() {
+            policy::pool_active_and_cap(db, tag, class)?
+        } else {
+            (0, MaxActiveCap::Unlimited)
+        };
+        let (class_seq, class_active_count, class_max_active, same_class_waiting, higher_class_waiting) =
+            if let Some(c) = class {
+                let cp = policy::class_policy(db, c)?;
+                let c_max = parse_max_active_cap(true, number(&cp, "max_active")?)
+                    .map_err(|_| StoreError::StorageUnavailable)?;
+                (
+                    number(&cp, "next_queue_sequence")?,
+                    class_active(db, c)?,
+                    c_max,
+                    class_has_waiter(db, c)?,
+                    higher_priority_queue(db, number(&cp, "priority")?)?,
+                )
+            } else {
+                (1, 0, MaxActiveCap::Unlimited, false, false)
+            };
+        let verdict = evaluate_acquire_policy(AcquirePolicyInput {
+            tag_exists: pool.is_some(),
+            pool_mode: if pool.as_ref().and_then(|r| r.get("mode")).and_then(Value::as_str) == Some("command") {
+                PoolMode::Command
+            } else {
+                PoolMode::Manual
+            },
+            duration_ns,
+            wait_mode,
+            wait_timeout_ns: wait_timeout_ns.unwrap_or(0),
+            effective_max_lease_ns: p.max_lease_ns,
+            effective_max_wait_ns: p.max_wait_ns,
+            all_resources_disabled: number(&counts, "total")? > 0
+                && number(&counts, "total")? == number(&counts, "disabled")?,
+            has_available_resource: resource_id.is_some(),
+            pool_active_count,
+            pool_max_active,
+            class_active_count,
+            class_max_active,
+            same_class_waiting,
+            higher_class_waiting,
+            tag_next_queue_seq: pool_seq,
+            has_class: class.is_some(),
+            class_next_queue_seq: class_seq,
+        });
+        let (state, code) = match verdict {
+            Ok(AcquireVerdict::GrantNow) => ("leased", None),
+            Ok(AcquireVerdict::Enqueue) => ("queued", None),
+            Err(e) => ("refused", Some(core_error_code(e))),
+        };
         let at = sample.wall_timestamp()?;
         if state == "queued" {
-            let wait = input.wait_timeout_ns.ok_or(StoreError::StorageUnavailable)?;
+            let wait = wait_timeout_ns.ok_or(StoreError::StorageUnavailable)?;
             let deadline = sample.monotonic_ns.checked_add(wait).ok_or(StoreError::StorageUnavailable)?;
-            db.execute("UPDATE pools SET next_queue_sequence=? WHERE tag=?",params![pool_seq+1,input.tag])?;
+            db.execute("UPDATE pools SET next_queue_sequence=? WHERE tag=?",params![pool_seq+1,tag])?;
             if let Some(c) = class { db.execute("UPDATE lease_classes SET next_queue_sequence=? WHERE class=?",params![class_seq+1,c])?; }
-            db.execute("INSERT INTO requests VALUES(?,?,0,?,?,?,?,?,?,?,?,?,?,?,?, 'queued',NULL,?,?)",params![input.request_id,input.requester_id,input.tag,class,input.duration_ns,input.wait_mode,input.wait_timeout_ns,pool_seq,class.map(|_|class_seq),at,sample.wall_timestamp_plus_ns(wait)?,sample.boot_session_id,sample.monotonic_ns,deadline,at,at])?;
+            db.execute("INSERT INTO requests VALUES(?,?,0,?,?,?,?,?,?,?,?,?,?,?,?, 'queued',NULL,?,?)",params![req_id,req_caller,tag,class,duration_ns,wait_mode_str,wait_timeout_ns,pool_seq,class.map(|_|class_seq),at,sample.wall_timestamp_plus_ns(wait)?,sample.boot_session_id,sample.monotonic_ns,deadline,at,at])?;
         } else {
-            db.execute("INSERT INTO requests VALUES(?,?,0,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?,?)",params![input.request_id,input.requester_id,input.tag,class,input.duration_ns,input.wait_mode,input.wait_timeout_ns,state,code,at,at])?;
+            db.execute("INSERT INTO requests VALUES(?,?,0,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?,?,?,?)",params![req_id,req_caller,tag,class,duration_ns,wait_mode_str,wait_timeout_ns,state,code,at,at])?;
         }
         save_hooks(db,sample,&input)?;
         if state == "leased" {
-            grant(db,sample,&input.request_id,resource_id.as_deref().ok_or(StoreError::StorageUnavailable)?,false)?;
+            grant(db,sample,req_id,resource_id.as_deref().ok_or(StoreError::StorageUnavailable)?,false)?;
         } else {
-            audit(db,sample,Audit { operation:"lease.acquire",request_id:Some(&input.request_id),caller:None,cause:None,target:&input.request_id,code:code.unwrap_or("ok"),from:None,to:Some(state) })?;
+            audit(db,sample,Audit { operation:"lease.acquire",request_id:Some(req_id),caller:None,cause:None,target:req_id,code:code.unwrap_or("ok"),from:None,to:Some(state) })?;
         }
-        let data = request_result(db,&input.request_id)?;
+        let data = request_result(db,req_id)?;
         if state == "queued" { schedule_queued(db,sample,events)?; }
         Ok(if let Some(code) = code { StoreOutcome::error_with_data(code,data) } else { StoreOutcome::ok(if state=="leased" {"granted"} else {state},data) })
     }))

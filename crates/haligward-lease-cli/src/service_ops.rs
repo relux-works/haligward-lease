@@ -1,18 +1,32 @@
 use crate::{
     flags::parse_flags,
     launch_agent::LABEL,
+    local_fs::{check_private_dir, ensure_dir_at, open_parent, open_state_parent},
     service_lifecycle::*,
     sso_auth_cmd::{SsoHttpClient, resolve_bearer, resolve_sso_url, text},
 };
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, Stat, fchmod, linkat, openat, renameat, statat, unlinkat,
+};
 use serde_json::{Value, json};
 use std::{
+    ffi::OsStr,
     fs,
-    io::Write,
-    os::unix::fs::DirBuilderExt,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BootoutOutcome {
+    Unloaded,
+    NotLoaded,
+    /// launchctl ran but did not confirm the service state.
+    Indeterminate(String),
+    /// Could not run launchctl.
+    Failed(String),
+}
 
 /// Platform side effects are injectable so lifecycle tests never touch the live LaunchAgent.
 pub trait ServicePlatform {
@@ -23,6 +37,13 @@ pub trait ServicePlatform {
         is_temp_path(path)
     }
     fn launchctl(&self, args: &[&str]) -> Result<String, &'static str>;
+    fn bootout(&self, target: &str) -> BootoutOutcome;
+    fn sync_plist(&self, file: &fs::File) -> io::Result<()> {
+        file.sync_all()
+    }
+    fn rename_plist(&self, dir: &fs::File, staged: &str, leaf: &OsStr) -> io::Result<()> {
+        Ok(renameat(dir, staged, dir, leaf)?)
+    }
     fn health(&self, url: &str) -> Result<Value, &'static str> {
         let (status, raw) = SsoHttpClient::with_timeout(url, "", Duration::from_secs(2))?.request(
             "GET",
@@ -64,6 +85,32 @@ impl ServicePlatform for SystemService {
         }
         String::from_utf8(output.stdout).map_err(|_| "invalid launchctl output")
     }
+    fn bootout(&self, target: &str) -> BootoutOutcome {
+        match Command::new("/bin/launchctl")
+            .args(["bootout", target])
+            .env("LC_ALL", "C")
+            .output()
+        {
+            Ok(output) if output.status.success() => BootoutOutcome::Unloaded,
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if confirms_service_absent(output.status.code(), &stderr) {
+                    BootoutOutcome::NotLoaded
+                } else {
+                    BootoutOutcome::Indeterminate(format!("{}: {}", output.status, stderr.trim()))
+                }
+            }
+            Err(e) => BootoutOutcome::Failed(e.to_string()),
+        }
+    }
+}
+fn confirms_service_absent(code: Option<i32>, stderr: &str) -> bool {
+    let message = match code {
+        Some(3) => "Boot-out failed: 3: No such process",
+        Some(113) => "Boot-out failed: 113: Could not find specified service",
+        _ => return false,
+    };
+    stderr.lines().any(|line| line.trim() == message)
 }
 pub fn is_lifecycle(args: &[String]) -> bool {
     if args.first().map(String::as_str) != Some("service") {
@@ -117,6 +164,101 @@ fn plist_path(explicit: &str, p: &dyn ServicePlatform) -> Result<PathBuf, &'stat
         std::path::absolute(explicit).map_err(|_| "invalid plist path")
     }
 }
+fn prepare_state_dir(path: &Path) -> io::Result<()> {
+    let (parent, leaf) = open_state_parent(path)?;
+    check_private_dir(&ensure_dir_at(&parent, leaf, Mode::RWXU)?)
+}
+
+struct StagedPlist<'a> {
+    dir: fs::File,
+    leaf: &'a OsStr,
+    temp: Option<String>,
+    backup: Option<String>,
+    original: Option<Stat>,
+}
+
+impl Drop for StagedPlist<'_> {
+    fn drop(&mut self) {
+        for name in self.temp.iter().chain(&self.backup) {
+            let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
+impl<'a> StagedPlist<'a> {
+    fn stage(path: &'a Path, xml: &[u8], p: &dyn ServicePlatform) -> io::Result<Self> {
+        let (dir, leaf) = open_parent(path, Some(Mode::from(0o755)))?;
+        let original = match statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => Some(st),
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err(io::Error::other("refusing non-regular plist path")),
+        };
+        let id = crate::cli::new_request_id().map_err(io::Error::other)?;
+        let name = format!(".haligward-lease-{id}.plist.tmp");
+        let mut file = fs::File::from(openat(
+            &dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let mut staged = Self {
+            dir,
+            leaf,
+            temp: Some(name),
+            backup: None,
+            original,
+        };
+        file.write_all(xml)?;
+        fchmod(&file, Mode::from(0o644))?;
+        p.sync_plist(&file)?;
+        // Keep the original inode available until the directory sync commits the rename.
+        if staged.original.is_some() {
+            let backup = format!(".haligward-lease-{id}.previous");
+            linkat(
+                &staged.dir,
+                leaf,
+                &staged.dir,
+                backup.as_str(),
+                AtFlags::empty(),
+            )?;
+            staged.backup = Some(backup);
+        }
+        Ok(staged)
+    }
+
+    fn publish(mut self, p: &dyn ServicePlatform) -> io::Result<()> {
+        let name = self
+            .temp
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing staged plist"))?;
+        p.rename_plist(&self.dir, name, self.leaf)?;
+        self.temp = None;
+        if let Err(sync_err) = p.sync_plist(&self.dir) {
+            // Leave the backup for recovery if restoring the original also fails.
+            let restore = match self.backup.take() {
+                Some(backup) => renameat(&self.dir, backup.as_str(), &self.dir, self.leaf),
+                None => unlinkat(&self.dir, self.leaf, AtFlags::empty()),
+            };
+            if let Err(e) = restore {
+                return Err(io::Error::other(format!(
+                    "{sync_err}; restore plist failed: {e}"
+                )));
+            }
+            let _ = self.dir.sync_all();
+            return Err(sync_err);
+        }
+        Ok(())
+    }
+}
+
+fn original_in_place(path: &Path, original: Option<&Stat>) -> bool {
+    original.is_some_and(|old| {
+        statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| st.st_dev == old.st_dev && st.st_ino == old.st_ino)
+    })
+}
+
 pub fn run(
     args: &[String],
     base: &str,
@@ -164,27 +306,42 @@ fn install(
     if !macos(p) {
         return diagnostic(err, "install", "requires macOS LaunchAgents", 1);
     }
-    if fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&spec.state_dir)
-        .is_err()
-    {
-        return diagnostic(err, "install", "create state directory failed", 1);
+    if let Err(e) = prepare_state_dir(&spec.state_dir) {
+        return diagnostic(err, "install", &format!("state directory: {e}"), 1);
     }
-    if crate::session_cache::atomic_write(&spec.plist_path, xml.as_bytes(), 0o644, 0o755).is_err() {
-        return diagnostic(err, "install", "write plist failed", 1);
-    }
+    let staged = match StagedPlist::stage(&spec.plist_path, xml.as_bytes(), p) {
+        Ok(staged) => staged,
+        Err(e) => return diagnostic(err, "install", &format!("stage plist failed: {e}"), 1),
+    };
     let domain = format!("gui/{}", p.uid());
     let target = format!("{domain}/{}", spec.label);
-    let bootout = p.launchctl(&["bootout", &target]);
-    let path = spec.plist_path.to_string_lossy();
-    let mut bootstrap = p.launchctl(&["bootstrap", &domain, &path]);
-    if bootstrap.is_err() && bootout.is_ok() {
-        std::thread::sleep(Duration::from_millis(150));
-        bootstrap = p.launchctl(&["bootstrap", &domain, &path]);
+    let bootout = p.bootout(&target);
+    if let BootoutOutcome::Indeterminate(e) | BootoutOutcome::Failed(e) = bootout {
+        return diagnostic(err, "install", &format!("launchctl bootout failed: {e}"), 1);
     }
-    if bootstrap.is_err() {
+    let path = spec.plist_path.to_string_lossy();
+    // launchd can take a moment to release the label after a successful bootout.
+    let bootstrap = || {
+        let args = ["bootstrap", &domain, &path];
+        let first = p.launchctl(&args);
+        if first.is_err() && bootout == BootoutOutcome::Unloaded {
+            std::thread::sleep(Duration::from_millis(150));
+            return p.launchctl(&args);
+        }
+        first
+    };
+    let original = staged.original;
+    if let Err(e) = staged.publish(p) {
+        let mut message = format!("publish plist failed: {e}");
+        if bootout == BootoutOutcome::Unloaded
+            && original_in_place(&spec.plist_path, original.as_ref())
+            && bootstrap().is_err()
+        {
+            message.push_str(". Rollback bootstrap failed");
+        }
+        return diagnostic(err, "install", &message, 1);
+    }
+    if bootstrap().is_err() {
         return diagnostic(err, "install", "launchctl bootstrap failed", 1);
     }
     if p.launchctl(&["kickstart", "-k", &target]).is_err() {
@@ -243,7 +400,18 @@ fn uninstall(
         Err(e) => return diagnostic(err, "uninstall", e, 1),
     };
     let target = format!("gui/{}/{LABEL}", p.uid());
-    let unloaded = p.launchctl(&["bootout", &target]).is_ok();
+    let unloaded = match p.bootout(&target) {
+        BootoutOutcome::Unloaded => true,
+        BootoutOutcome::NotLoaded => false,
+        BootoutOutcome::Indeterminate(e) | BootoutOutcome::Failed(e) => {
+            return diagnostic(
+                err,
+                "uninstall",
+                &format!("launchctl bootout failed: {e}"),
+                1,
+            );
+        }
+    };
     let removed = match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {
             if fs::remove_file(&path).is_err() {
@@ -379,4 +547,94 @@ fn status(
         }
     }
     if healthy { 0 } else { 69 }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct Platform {
+        home: PathBuf,
+        exit_code: Option<i32>,
+        stderr: &'static str,
+    }
+
+    impl ServicePlatform for Platform {
+        fn os(&self) -> &str {
+            "macos"
+        }
+        fn uid(&self) -> u32 {
+            501
+        }
+        fn home(&self) -> Result<PathBuf, &'static str> {
+            Ok(self.home.clone())
+        }
+        fn launchctl(&self, _: &[&str]) -> Result<String, &'static str> {
+            Err("unexpected launchctl call")
+        }
+        fn bootout(&self, target: &str) -> BootoutOutcome {
+            assert_eq!(target, format!("gui/501/{LABEL}"));
+            if confirms_service_absent(self.exit_code, self.stderr) {
+                BootoutOutcome::NotLoaded
+            } else {
+                BootoutOutcome::Failed(self.stderr.into())
+            }
+        }
+    }
+
+    #[test]
+    fn uninstall_is_idempotent_when_launchctl_confirms_absence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let p = Platform {
+            home: temp.path().into(),
+            exit_code: Some(3),
+            stderr: "Boot-out failed: 3: No such process\n",
+        };
+        let plist = plist_path("", &p)?;
+        fs::create_dir_all(temp.path().join("Library/LaunchAgents"))?;
+        fs::write(&plist, b"fixture plist")?;
+        for removed in [true, false] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(uninstall(&["--json".into()], &mut out, &mut err, &p), 0);
+            let result: Value = serde_json::from_slice(&out)?;
+            assert_eq!(result["unloaded"], false);
+            assert_eq!(result["removed"], removed);
+            assert!(!plist.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn uninstall_retains_plist_when_bootout_fails() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let p = Platform {
+            home: temp.path().into(),
+            exit_code: Some(5),
+            stderr: "Boot-out failed: 5: Input/output error\n",
+        };
+        let plist = plist_path("", &p)?;
+        fs::create_dir_all(temp.path().join("Library/LaunchAgents"))?;
+        fs::write(&plist, b"fixture plist")?;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(uninstall(&[], &mut out, &mut err, &p), 1);
+        assert!(String::from_utf8(err)?.contains("launchctl bootout failed"));
+        assert_eq!(fs::read(&plist)?, b"fixture plist");
+        Ok(())
+    }
+
+    #[test]
+    fn install_requires_a_private_non_symlink_state_directory() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let state = root.join("state");
+        prepare_state_dir(&state)?;
+        let alias = root.join("alias");
+        symlink(&state, &alias)?;
+        assert!(prepare_state_dir(&alias).is_err());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755))?;
+        assert!(prepare_state_dir(&state).is_err());
+        Ok(())
+    }
 }

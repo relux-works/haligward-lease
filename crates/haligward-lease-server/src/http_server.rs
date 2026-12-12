@@ -28,20 +28,34 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::AuthProviderMode;
 use crate::protocol::{Protocol, auth_provider, parse_bearer_token, refusal};
-use crate::sso_api::{SsoGlobalRole, SsoHttpError};
+use crate::server::{blocking_pool, complete_wait, request_blocking};
+use crate::sso_api::{SsoCaller, SsoGlobalRole, SsoHttpError};
 use crate::store_api::LeaseStore;
 
 pub const SESSION_COOKIE: &str = "haligward_lease_session";
 
 struct HttpState<S: LeaseStore> {
     protocol: Arc<Protocol<S>>,
+    blocking_permits: Arc<tokio::sync::Semaphore>,
     cancel: CancellationToken,
 }
 
 pub fn router<S: LeaseStore>(protocol: Arc<Protocol<S>>, cancel: CancellationToken) -> Router {
+    router_with_permits(protocol, cancel, blocking_pool())
+}
+
+pub(crate) fn router_with_permits<S: LeaseStore>(
+    protocol: Arc<Protocol<S>>,
+    cancel: CancellationToken,
+    blocking_permits: Arc<tokio::sync::Semaphore>,
+) -> Router {
     Router::new()
         .fallback(handle::<S>)
-        .with_state(Arc::new(HttpState { protocol, cancel }))
+        .with_state(Arc::new(HttpState {
+            protocol,
+            cancel,
+            blocking_permits,
+        }))
 }
 
 fn json_response(status: u16, body: Value) -> Response {
@@ -250,7 +264,13 @@ async fn read_sso_body(body: Body, limit: usize, allow_empty: bool) -> Result<Va
     if allow_empty && bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
     }
-    if strict_sso_object(&bytes).is_err() {
+    let valid = if bytes.len() <= MAX_FRAME_BYTES {
+        validate_strict_json_object(&bytes).is_ok()
+    } else {
+        // Only the public verify endpoint can exceed the wire frame limit.
+        validate_large_verify_body(&bytes).is_ok()
+    };
+    if !valid {
         return Err(SsoHttpError::new(
             400,
             "INVALID_REQUEST",
@@ -289,7 +309,46 @@ async fn handle<S: LeaseStore>(
         if unavailable && !discovery {
             return sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable");
         }
-        let needs_body = parts.method == Method::POST && !matches!(path, "/v1/auth/logout");
+        let public = parts.method == Method::POST
+            && matches!(path, "/v1/auth/challenge" | "/v1/auth/verify");
+        let logout = (parts.method == Method::POST && path == "/v1/auth/logout")
+            || (parts.method == Method::DELETE && path == "/v1/auth/session");
+        // Authenticate before polling a protected body. Logout must still work
+        // for disabled sessions, so it validates the token through logout itself.
+        let caller = if discovery || public || logout {
+            None
+        } else {
+            let Some(runtime) = config.seallink_runtime.clone() else {
+                return sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable");
+            };
+            let token = match session_token(&parts, config.tls_cert_file.is_some()) {
+                Ok(token) => token,
+                Err(e) => return sso_error(e),
+            };
+            match request_blocking(&state.blocking_permits, &state.cancel, move || {
+                runtime.authenticate_session(&token)
+            })
+            .await
+            {
+                Ok(Ok(caller)) if !caller.disabled => Some(caller),
+                Ok(Ok(_)) => return sso_failure(403, "FORBIDDEN", "auth record disabled"),
+                Ok(Err(e)) => return sso_error(e),
+                Err(_) => return sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable"),
+            }
+        };
+        if caller
+            .as_ref()
+            .is_some_and(|c| c.global_role == SsoGlobalRole::Guest)
+            && !(parts.method == Method::GET && path == "/v1/auth/me")
+            && !(parts.method == Method::POST && path == "/v1/auth/invites/redeem")
+        {
+            return sso_failure(
+                403,
+                "FORBIDDEN",
+                "guest role pending admin approval or invite redemption",
+            );
+        }
+        let needs_body = parts.method == Method::POST && !logout;
         let body = if needs_body {
             match read_sso_body(
                 body,
@@ -309,9 +368,11 @@ async fn handle<S: LeaseStore>(
             json!({})
         };
         let config = config.clone();
-        return tokio::task::spawn_blocking(move || handle_sso(config, parts, body, provider))
-            .await
-            .unwrap_or_else(|_| sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable"));
+        return request_blocking(&state.blocking_permits, &state.cancel, move || {
+            handle_sso(config, parts, body, provider, caller)
+        })
+        .await
+        .unwrap_or_else(|_| sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable"));
     }
     // The RPC boundary accepts Bearer credentials only, even with a session cookie.
     let token = match header_str(&parts.headers, "authorization")
@@ -323,10 +384,11 @@ async fn handle<S: LeaseStore>(
     let token = token.to_owned();
     let worker_protocol = protocol.clone();
     let worker_token = token.clone();
-    if let Err(code) =
-        tokio::task::spawn_blocking(move || worker_protocol.authenticate(&worker_token))
-            .await
-            .unwrap_or(Err("daemon_unavailable"))
+    if let Err(code) = request_blocking(&state.blocking_permits, &state.cancel, move || {
+        worker_protocol.authenticate(&worker_token)
+    })
+    .await
+    .unwrap_or(Err("daemon_unavailable"))
     {
         return wire_response(refusal("protocol", "", code));
     }
@@ -349,12 +411,20 @@ async fn handle<S: LeaseStore>(
     };
     let bytes = bytes.to_vec();
     let worker_protocol = protocol.clone();
-    let (response, _) = tokio::task::spawn_blocking(move || {
+    let (response, _) = request_blocking(&state.blocking_permits, &state.cancel, move || {
         worker_protocol.handle_authenticated_json(&bytes, &token, true)
     })
     .await
     .unwrap_or_else(|_| (refusal("protocol", "", "storage_unavailable"), false));
-    wire_response(protocol.complete_wait(response, &state.cancel).await)
+    wire_response(
+        complete_wait(
+            &protocol.store,
+            response,
+            &state.blocking_permits,
+            &state.cancel,
+        )
+        .await,
+    )
 }
 
 fn rest_request(
@@ -401,10 +471,8 @@ fn rest_request(
             data.insert(("limit").to_owned(), raw_json(json!(limit))?);
             if *kind == "audit" {
                 if let Some(before) = query.get("before_sequence") {
-                    data.insert(
-                        ("before_sequence").to_owned(),
-                        raw_json(json!(before.parse::<i64>().map_err(|_| "invalid_request")?))?,
-                    );
+                    let before_seq = before.parse::<i64>().map_err(|_| "invalid_request")?;
+                    data.insert(("before_sequence").to_owned(), raw_json(json!(before_seq))?);
                 }
                 "audit.list".to_owned()
             } else {
@@ -421,8 +489,8 @@ fn rest_request(
         ["v1", "rbac", "grants"] => {
             if method == Method::GET {
                 for key in ["subject", "scope"] {
-                    if let Some(value) = query.get(key) {
-                        data.insert((key).to_owned(), raw_json(json!(value))?);
+                    if let Some(param) = query.get(key) {
+                        data.insert(key.to_owned(), raw_json(Value::String(param.clone()))?);
                     }
                 }
                 "rbac.list".to_owned()
@@ -432,8 +500,8 @@ fn rest_request(
             } else if method == Method::DELETE {
                 read_body(true)?;
                 for key in ["subject", "role", "scope"] {
-                    if let Some(value) = query.get(key) {
-                        data.insert((key).to_owned(), raw_json(json!(value))?);
+                    if let Some(param) = query.get(key) {
+                        data.insert(key.to_owned(), raw_json(Value::String(param.clone()))?);
                     }
                 }
                 "rbac.revoke".to_owned()
@@ -547,6 +615,13 @@ pub async fn serve(
                         } else { Box::new(stream) };
                         let mut builder = Builder::new(TokioExecutor::new());
                         builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(5));
+                        // PINGs check connection liveness without limiting stream duration.
+                        builder.http2()
+                            .timer(TokioTimer::new())
+                            .max_concurrent_streams(16)
+                            .max_header_list_size(16 * 1024)
+                            .keep_alive_interval(Duration::from_secs(30))
+                            .keep_alive_timeout(Duration::from_secs(10));
                         let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), TowerToHyperService::new(router));
                         tokio::pin!(connection);
                         tokio::select! {
@@ -578,6 +653,7 @@ fn handle_sso(
     parts: axum::http::request::Parts,
     body: Value,
     provider: AuthProviderMode,
+    caller: Option<SsoCaller>,
 ) -> Response {
     let path = canonical_auth_path(parts.uri.path());
     let runtime = (provider != AuthProviderMode::Stub)
@@ -618,20 +694,14 @@ fn handle_sso(
             return sso_failure(503, "SSO_UNAVAILABLE", "SealLink SSO unavailable");
         };
         let tls = config.tls_cert_file.is_some();
-        let public = parts.method == Method::POST
-            && matches!(path, "/v1/auth/challenge" | "/v1/auth/verify");
-        let token = if public {
-            String::new()
-        } else {
-            match session_token(&parts, tls) {
-                Ok(token) => token,
-                Err(e) => return sso_error(e),
-            }
-        };
         let method = &parts.method;
         if (path == "/v1/auth/logout" && method == Method::POST)
             || (path == "/v1/auth/session" && method == Method::DELETE)
         {
+            let token = match session_token(&parts, tls) {
+                Ok(token) => token,
+                Err(e) => return sso_error(e),
+            };
             return match runtime.logout(&token) {
                 Ok(value) => {
                     let mut response = json_response(200, value);
@@ -643,17 +713,7 @@ fn handle_sso(
                 Err(e) => sso_error(e),
             };
         }
-        let caller = if public {
-            None
-        } else {
-            match runtime.authenticate_session(&token) {
-                Ok(caller) if !caller.disabled => Some(caller),
-                Ok(_) => return sso_failure(403, "FORBIDDEN", "auth record disabled"),
-                Err(error) => return sso_error(error),
-            }
-        };
         if path == "/v1/auth/challenge" && method == Method::POST {
-            let body = body.clone();
             if body.as_object().is_some_and(|object| {
                 object.iter().any(|(key, value)| match key.as_str() {
                     "audience" | "channel_binding" => !value.is_null() && !value.is_string(),
@@ -669,7 +729,7 @@ fn handle_sso(
             };
         }
         if path == "/v1/auth/verify" && method == Method::POST {
-            let mut body = body.clone();
+            let mut body = body;
             if body.get("set_cookie").is_some_and(|v| !v.is_boolean())
                 || (body.get("payload").is_none()
                     && body.as_object().is_some_and(|o| {
@@ -706,28 +766,53 @@ fn handle_sso(
             return sso_failure(401, "UNAUTHENTICATED", "session required");
         };
         if path == "/v1/auth/me" && method == Method::GET {
+            // Preserve the original project IDs and order before RBAC normalization.
+            let scopes = caller
+                .record
+                .get("scopes")
+                .filter(|value| value.is_array())
+                .cloned()
+                .unwrap_or_else(|| {
+                    caller
+                        .scopes
+                        .iter()
+                        .map(|(id, level)| json!({"project_id": id, "level": level}))
+                        .collect::<Value>()
+                });
             return json_response(
                 200,
-                json!({"sub":caller.sub,"actor_id":caller.identity.sub,"name":caller.name,"role":caller.global_role.as_str(),"record_role":caller.global_role.as_str(),"is_superadmin":caller.global_role == SsoGlobalRole::Superadmin,"scopes":caller.scopes,"capabilities":caller.capabilities,"session_id":caller.session_id,"expires_at":caller.expires_at,"session_expires_at":caller.expires_at}),
-            );
-        }
-        // Guests can inspect their session and redeem an invitation, but cannot administer.
-        if caller.global_role == SsoGlobalRole::Guest && path != "/v1/auth/invites/redeem" {
-            return sso_failure(
-                403,
-                "FORBIDDEN",
-                "guest role pending admin approval or invite redemption",
+                json!({
+                    "sub": caller.sub,
+                    "actor_id": caller.identity.sub,
+                    "name": caller.name,
+                    "role": caller.global_role.as_str(),
+                    "record_role": caller.record.get("role").and_then(Value::as_str)
+                        .unwrap_or(caller.global_role.as_str()),
+                    "is_superadmin": caller.global_role == SsoGlobalRole::Superadmin,
+                    "scopes": scopes,
+                    "capabilities": caller.capabilities,
+                    "card_digest": caller.card_digest,
+                    "session_id": caller.session_id,
+                    "expires_at": caller.expires_at,
+                    "session_expires_at": caller.expires_at,
+                    "record": caller.record,
+                }),
             );
         }
         let slug = path
             .strip_prefix("/v1/roles/")
             .filter(|s| !s.is_empty() && !s.contains('/'));
+        let filter = |key: &str| {
+            url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        };
         let result = if method == Method::GET {
             match path {
                 "/v1/sso/status" => runtime.status(&caller),
-                "/v1/sso/identities" => runtime.list_identities(&caller),
+                "/v1/sso/identities" => runtime.list_identities(&caller, filter("role").as_deref()),
                 "/v1/sso/guests" => runtime.list_guests(&caller),
-                "/v1/sso/invites" => runtime.list_invites(&caller),
+                "/v1/sso/invites" => runtime.list_invites(&caller, filter("project_id").as_deref()),
                 "/v1/roles" => runtime.list_roles(&caller),
                 _ if slug.is_some() => runtime.get_role(&caller, slug.unwrap_or("")),
                 _ => return sso_failure(405, "INVALID_REQUEST", "unsupported route or method"),
@@ -735,7 +820,6 @@ fn handle_sso(
         } else if method == Method::DELETE && slug.is_some() {
             runtime.delete_role(&caller, slug.unwrap_or(""))
         } else if method == Method::POST {
-            let body = body.clone();
             let allowed: Option<&[&str]> = match path {
                 "/v1/auth/invites/redeem" => Some(&["invite_token"]),
                 "/v1/sso/approve" => Some(&[
@@ -805,7 +889,7 @@ fn raw_json(value: Value) -> Result<Box<serde_json::value::RawValue>, &'static s
 
 // The wire validator has a 64 KiB frame limit; verify accepts 256 KiB.
 // Validate duplicate keys recursively before decoding the ordinary SSO JSON value.
-fn strict_sso_object(bytes: &[u8]) -> Result<(), serde_json::Error> {
+fn validate_large_verify_body(bytes: &[u8]) -> Result<(), serde_json::Error> {
     use serde::Deserialize;
     struct Unique;
     impl<'de> Deserialize<'de> for Unique {

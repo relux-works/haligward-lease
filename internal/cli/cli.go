@@ -330,7 +330,7 @@ func parseServeConfig(args []string) (lease.Config, error) {
 			config.SessionTTL = d
 		case "--callback":
 			key, path, ok := strings.Cut(value, "=")
-			if !ok || !validTagID(key) || !filepath.IsAbs(path) {
+			if !ok || !lease.ValidTagOrResourceID(key) || !filepath.IsAbs(path) {
 				return lease.Config{}, errors.New("invalid callback")
 			}
 			if _, exists := config.Callbacks[key]; exists {
@@ -451,10 +451,10 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 		tag := flags.values["--tag"]
 		id := flags.values["--id"]
 		poolMode := flags.values["--mode"]
-		if !validName(tag) {
+		if !lease.ValidTagOrResourceID(tag) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_tag"}
 		}
-		if !validName(id) {
+		if !lease.ValidTagOrResourceID(id) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_resource_id"}
 		}
 		if poolMode != "manual" && poolMode != "command" {
@@ -476,7 +476,7 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 			return lease.WireRequest{}, commandErr
 		}
 		id := flags.values["--id"]
-		if !validName(id) {
+		if !lease.ValidTagOrResourceID(id) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_resource_id"}
 		}
 		data["resource_id"] = id
@@ -489,7 +489,7 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 			return lease.WireRequest{}, commandErr
 		}
 		id := flags.values["--id"]
-		if !validName(id) {
+		if !lease.ValidTagOrResourceID(id) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_resource_id"}
 		}
 		if !flags.bools["--confirm-stopped"] {
@@ -501,7 +501,7 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 		}
 	case "lease-request":
 		tag := flags.values["--tag"]
-		if !validName(tag) {
+		if !lease.ValidTagOrResourceID(tag) {
 			return lease.WireRequest{}, &commandError{op: request.Op, requestID: safeRequestID, code: "invalid_tag"}
 		}
 		duration, err := ParseDuration(flags.values["--duration"])
@@ -603,7 +603,7 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 		}
 	case "pool-configure":
 		tag := flags.values["--tag"]
-		if !validName(tag) {
+		if !lease.ValidTagOrResourceID(tag) {
 			return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_tag"}
 		}
 		requester, hasRequester, commandErr := resolveRequesterID(flags, request.Op, "", hasToken)
@@ -728,7 +728,7 @@ func buildRequestWithAuth(args []string, hasToken bool) (lease.WireRequest, *com
 			}
 			data["class"] = class
 		} else {
-			if !validName(tag) {
+			if !lease.ValidTagOrResourceID(tag) {
 				return lease.WireRequest{}, &commandError{op: request.Op, code: "invalid_request"}
 			}
 			data["tag"] = tag
@@ -897,8 +897,6 @@ func newRequestID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func validName(value string) bool { return validTagID(value) }
-
 func validRequestID(value string) bool {
 	if len(value) < 1 || len(value) > 128 {
 		return false
@@ -927,26 +925,6 @@ func validLeaseID(value string) bool {
 		}
 	}
 	return true
-}
-
-func validTagID(value string) bool {
-	if value == "" {
-		return false
-	}
-	previousSeparator := true
-	for i := range value {
-		c := value[i]
-		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
-			previousSeparator = false
-			continue
-		}
-		if (c == '.' || c == '_' || c == '-') && !previousSeparator && i < len(value)-1 {
-			previousSeparator = true
-			continue
-		}
-		return false
-	}
-	return !previousSeparator
 }
 
 func writeCLIError(stdout io.Writer, op, requestID, code string) int {

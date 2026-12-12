@@ -1,3 +1,4 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 //! CONF-003 (`C3-01..C3-06`) end-to-end against a real `Server::start_daemon`
 //! with a mock `ExternalSsoRuntime` and the `haligward-lease-cli` entry points.
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use haligward_lease_cli::service_lifecycle::{validate_installed_binary, validate_loopback_listen};
-use haligward_lease_cli::service_ops::{self, ServicePlatform};
+use haligward_lease_cli::service_ops::{self, BootoutOutcome, ServicePlatform};
 use haligward_lease_cli::sso_auth_cmd::{self, LoginExecutor};
 use haligward_lease_cli::{Cancellation, UnavailableHooks, run_with_hooks, sso_admin_cmd};
 use haligward_lease_conformance::*;
@@ -265,12 +266,14 @@ impl ExternalSsoRuntime for MockSso {
             identity: seallink_identity(&session.sub, session.role),
             sub: session.sub.clone(),
             name: session.name.clone(),
+            card_digest: format!("digest-{}", session.sub),
+            record: json!({"sub": session.sub, "name": session.name, "role": session.role.as_str()}),
             global_role: session.role,
             disabled: session.disabled,
             scopes: session.scopes.clone(),
             capabilities: capabilities(session.role),
             session_id: format!("sess-{}", raw_token.get(6..14).unwrap_or("")),
-            expires_at: session.expires_at.to_string(),
+            expires_at: session.expires_at,
         })
     }
     fn create_challenge(&self, _body: Value) -> Result<Value, SsoHttpError> {
@@ -338,9 +341,20 @@ impl ExternalSsoRuntime for MockSso {
     fn status(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
         Ok(json!({"provider":"seallink","caller_role":caller.global_role.as_str()}))
     }
-    fn list_identities(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
+    fn list_identities(
+        &self,
+        caller: &SsoCaller,
+        role_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError> {
         Self::require_admin(caller)?;
-        Ok(json!({"identities":self.state()?.approved.iter().collect::<Vec<_>>()}))
+        let identities: Vec<_> = self
+            .state()?
+            .approved
+            .iter()
+            .filter(|_| role_filter.is_none_or(|r| !r.is_empty()))
+            .cloned()
+            .collect();
+        Ok(json!({"identities": identities}))
     }
     fn list_guests(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
         Self::require_admin(caller)?;
@@ -367,10 +381,14 @@ impl ExternalSsoRuntime for MockSso {
         }
         Ok(json!({"revoked":true}))
     }
-    fn list_invites(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError> {
+    fn list_invites(
+        &self,
+        caller: &SsoCaller,
+        project_id_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError> {
         Self::require_admin(caller)?;
         Ok(
-            json!({"invites":self.state()?.invites.values().map(|(jti, s)| json!({"jti":jti,"state":s})).collect::<Vec<_>>()}),
+            json!({"invites":self.state()?.invites.values().filter(|_| project_id_filter.is_none_or(|p| !p.is_empty())).map(|(jti, s)| json!({"jti":jti,"state":s})).collect::<Vec<_>>()}),
         )
     }
     fn mint_invite(&self, caller: &SsoCaller, _body: Value) -> Result<Value, SsoHttpError> {
@@ -561,9 +579,24 @@ fn c3_01_provider_isolation_actor_binding_and_startup_refusals() -> TestResult {
     // Real auto-wired SealLinkSdkRuntime (seallink_runtime = None) fails closed on
     // missing service ID and on non-private / unreadable seallink-auth.json.
     for (label, provider, bad_state, want_code) in [
-        ("auto seallink missing service id", "seallink", false, "invalid_request"),
-        ("auto dual missing service id", "dual", false, "invalid_request"),
-        ("auto seallink bad mode state file", "seallink", true, "unsafe_state_path"),
+        (
+            "auto seallink missing service id",
+            "seallink",
+            false,
+            "invalid_request",
+        ),
+        (
+            "auto dual missing service id",
+            "dual",
+            false,
+            "invalid_request",
+        ),
+        (
+            "auto seallink bad mode state file",
+            "seallink",
+            true,
+            "unsafe_state_path",
+        ),
     ] {
         let root = Root::new()?;
         let mut config = sso_config(&root, provider, &mock)?;
@@ -625,7 +658,9 @@ fn c3_02_sessions_me_expiry_and_logout() -> TestResult {
         ensure_eq(&me.body["role"], &json!(role), "role")?;
         ensure_eq(&me.body["is_superadmin"], &json!(is_super), "is_superadmin")?;
         ensure_eq(text(&me.body, "/actor_id")?.len(), 67, "actor id")?;
-        let expires: i64 = text(&me.body, "/session_expires_at")?.parse()?;
+        let expires = int(&me.body, "/session_expires_at")?;
+        ensure_eq(int(&me.body, "/expires_at")?, expires, "session expiry")?;
+        ensure_eq(&me.body["scopes"], &json!([]), "empty scopes")?;
         let ttl = i64::try_from(ttl.as_secs())?;
         ensure(
             (expires - now - ttl).abs() <= 5,
@@ -638,6 +673,13 @@ fn c3_02_sessions_me_expiry_and_logout() -> TestResult {
             "superadmin capability",
         )?;
     }
+    let writer = d.get("/v1/auth/me", Some(&session_token("writer")))?;
+    expect(&writer, 200, "writer /v1/auth/me")?;
+    ensure_eq(
+        &writer.body["scopes"],
+        &json!([{"project_id":"tag:sc.pool","level":"write"}]),
+        "project scopes",
+    )?;
     ensure_eq(LEASE_CAPABILITIES.len(), 11, "closed capability catalog")?;
     let expired = session_token("expired");
     let expired_me = d.get("/auth/me", Some(&expired))?;
@@ -1170,6 +1212,10 @@ impl ServicePlatform for Platform {
     fn launchctl(&self, a: &[&str]) -> Result<String, &'static str> {
         self.calls.borrow_mut().push(args(a));
         Ok("state = running\npid = 4242\n".into())
+    }
+    fn bootout(&self, target: &str) -> BootoutOutcome {
+        self.calls.borrow_mut().push(args(&["bootout", target]));
+        BootoutOutcome::Unloaded
     }
     fn health(&self, _: &str) -> Result<Value, &'static str> {
         Ok(json!({"status":"ok","ok":true,"auth":{"provider":"seallink","service_id":SERVICE_ID}}))

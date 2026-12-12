@@ -6,6 +6,7 @@ pub mod cli;
 mod flags;
 pub mod hooks;
 pub mod launch_agent;
+mod local_fs;
 pub mod server_hook;
 pub mod service_lifecycle;
 pub mod service_ops;

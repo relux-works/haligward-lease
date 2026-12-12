@@ -139,10 +139,7 @@ fn run_verify(cmd: &TokenCommand) -> WireResponse {
         (BTreeMap::new(), None)
     } else {
         match load_ed25519_public_key_map(cmd.all("ed25519-pub")) {
-            Ok(mut map) => {
-                let default_key = map.remove("");
-                (map, default_key)
-            }
+            Ok(ring) => (ring.named, ring.default),
             Err(_) => return error("token.verify", None, "invalid_request"),
         }
     };

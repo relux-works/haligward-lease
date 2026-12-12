@@ -1,3 +1,4 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 mod common;
 use common::{HttpFixture, TestResult, args};
@@ -5,7 +6,7 @@ use haligward_lease_cli::{
     cli::{build_request, extract_transport_flags, run_with_hooks},
     hooks::{ServeConfig, ServeHook, UnavailableHooks, parse_serve_config},
     service_lifecycle::{parse_install, validate_loopback_listen},
-    service_ops::{self, ServicePlatform},
+    service_ops::{self, BootoutOutcome, ServicePlatform},
     session_cache::{self, CachedSession},
     sso_admin_cmd, sso_auth_cmd,
     sso_auth_cmd::{LoginExecutor, SystemLogin},
@@ -21,7 +22,7 @@ use std::{
         fs::{PermissionsExt, symlink},
         net::UnixListener,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -144,8 +145,9 @@ fn loopback_ports_and_install_ttls_are_strict() -> TestResult {
     ] {
         assert!(validate_loopback_listen(addr).is_err(), "{addr}");
     }
-    let dir = tempfile::tempdir()?;
-    let bin = dir.path().join("lease");
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let home = dir.path().canonicalize()?;
+    let bin = home.join("lease");
     fs::write(&bin, b"fixture")?;
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
     for flag in ["--superadmin-ttl", "--session-ttl"] {
@@ -158,7 +160,7 @@ fn loopback_ports_and_install_ttls_are_strict() -> TestResult {
         ] {
             let a = args(&["--bin", bin.to_str().ok_or("path")?, flag, ttl]);
             assert_eq!(
-                parse_install(&a, dir.path(), |_| false).is_ok(),
+                parse_install(&a, &home, |_| false).is_ok(),
                 valid,
                 "{flag} {ttl}"
             );
@@ -183,6 +185,7 @@ fn http_status_is_mapped_before_parsing_and_logout_accepts_empty_success() -> Te
                 continue;
             }
             let dir = tempfile::tempdir()?;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
             let file = dir.path().join("sessions.json");
             let mut a = args(&[sub, "--session-file", file.to_str().ok_or("path")?]);
             if sub == "redeem-invite" {
@@ -220,6 +223,7 @@ fn http_status_is_mapped_before_parsing_and_logout_accepts_empty_success() -> Te
     for status in [200, 204] {
         let fixture = HttpFixture::raw(move |_| (status, Vec::new()))?;
         let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let file = dir.path().join("sessions.json");
         let path = file.to_str().ok_or("path")?;
         session_cache::save_cached_session(
@@ -326,6 +330,9 @@ impl ServicePlatform for Platform {
     }
     fn launchctl(&self, _: &[&str]) -> Result<String, &'static str> {
         Err("must not launch")
+    }
+    fn bootout(&self, _: &str) -> BootoutOutcome {
+        BootoutOutcome::Failed("must not launch".into())
     }
     fn health(&self, _: &str) -> Result<Value, &'static str> {
         if self.healthy {
@@ -601,6 +608,7 @@ fn empty_response_fields_and_special_cache_modes_are_rejected() -> TestResult {
         assert!(decode_response(&serde_json::to_vec(&value)?, &request, true).is_some());
     }
     let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let file = dir.path().join("cache");
     fs::write(&file, b"{}")?;
     for (mode, valid) in [
@@ -624,7 +632,9 @@ fn empty_response_fields_and_special_cache_modes_are_rejected() -> TestResult {
 }
 #[test]
 fn public_crate_artifacts_exclude_private_review_markers_and_core_dependency() -> TestResult {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     assert!(root.join("src/lib.rs").is_file());
     assert!(!root.join("README.md").exists());
     for file in ["src/transport.rs", "tests/transport_contract.rs"] {

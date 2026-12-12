@@ -1,3 +1,4 @@
+#![cfg(not(miri))]
 #![forbid(unsafe_code)]
 //! Optional oracle lane: build the Go CLI, set HALIGWARD_LEASE_GO_ORACLE, then run ignored tests.
 mod common;

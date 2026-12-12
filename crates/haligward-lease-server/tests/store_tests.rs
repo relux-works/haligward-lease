@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(not(miri))]
 
 use haligward_lease_server::storage::{check_owned_file, default_state_dir, ensure_state_dir};
 use nix::unistd::Uid;
@@ -47,10 +48,12 @@ fn rejects_symlinks_and_nonprivate_database() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+use haligward_lease_core::{MaxActivePatch, PositiveI64, WaitSpec};
 use haligward_lease_server::{
-    AcquireInput, Clock, ClockError, ClockSample, LeaseStore, PoolPolicyInput, ServerConfig, Store,
-    StoreOutcome, deliver_pending_evictions,
+    AcquireInput, Clock, ClockError, ClockSample, HookPatch, LeaseStore, PoolPolicyInput,
+    ServerConfig, Store, StoreOutcome, deliver_pending_evictions,
 };
+use haligward_lease_wire::refined::{HookName, RequestId, RequesterId, ShortId, WebhookUrl};
 use haligward_lease_wire::{AuditEntry, LeaseRecord, RequestRecord, ResourceRecord};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -139,34 +142,30 @@ impl Fixture {
         Ok(())
     }
 }
-fn input(id: &str, tag: &str, wait: bool) -> AcquireInput {
-    AcquireInput {
-        request_id: id.to_owned(),
-        requester_id: "holder".to_owned(),
-        tag: tag.to_owned(),
-        duration_ns: 10 * SECOND,
-        wait_mode: if wait { "wait" } else { "no_wait" }.to_owned(),
-        wait_timeout_ns: wait.then_some(60 * SECOND),
-        notify_webhook: None,
-        notify_sanctuary_holder: None,
-        notify_sanctuary_supervisor: None,
-        notify_callback: None,
-    }
+fn parse_ok<T>(r: Result<T, &'static str>) -> TestResult<T> {
+    r.map_err(|e| format!("unexpected parse error: {e}").into())
 }
-fn policy(tag: &str) -> PoolPolicyInput {
-    PoolPolicyInput {
-        tag: tag.to_owned(),
-        requester_id: "operator".to_owned(),
-        max_lease_ns: None,
-        max_total_lease_ns: None,
-        max_wait_ns: None,
-        priority: None,
-        max_active: None,
-        clear_max_active: false,
-        default_webhook_url: None,
-        default_sanctuary_supervisor: None,
-        default_callback_name: None,
-    }
+fn pos(value: i64) -> TestResult<PositiveI64> {
+    PositiveI64::parse(value).map_err(|_| "expected positive i64".into())
+}
+fn input(id: &str, tag: &str, wait: bool) -> TestResult<AcquireInput> {
+    parse_ok(AcquireInput::parse(
+        id,
+        "holder",
+        tag,
+        10 * SECOND,
+        if wait { "wait" } else { "no_wait" },
+        wait.then_some(60 * SECOND),
+        None,
+        None,
+        None,
+        None,
+    ))
+}
+fn policy(tag: &str) -> TestResult<PoolPolicyInput> {
+    parse_ok(PoolPolicyInput::parse(
+        tag, "operator", None, None, None, None, false, None, None, None, None,
+    ))
 }
 fn success(out: StoreOutcome, state: &str) -> TestResult<Value> {
     assert_eq!(out.code, "", "unexpected store error: {out:?}");
@@ -203,11 +202,11 @@ fn bootstrap_schema_pragmas_and_wire_shapes() -> TestResult {
     assert_eq!(status["pools"].as_array().ok_or("pools")?.len(), 2);
     assert_eq!(status["counts"]["audit_rows"], 0);
     code(
-        f.store.acquire(input("command", "mac.go-test", false)),
+        f.store.acquire(input("command", "mac.go-test", false)?),
         "adapter_required",
     );
     f.add("qa.pool", "resource-1")?;
-    let result = success(f.store.acquire(input("first", "qa.pool", false)), "granted")?;
+    let result = success(f.store.acquire(input("first", "qa.pool", false)?), "granted")?;
     let _: RequestRecord = serde_json::from_value(result["request"].clone())?;
     let _: LeaseRecord = serde_json::from_value(result["lease"].clone())?;
     let _: ResourceRecord = serde_json::from_value(result["resource"].clone())?;
@@ -229,7 +228,7 @@ fn bootstrap_schema_pragmas_and_wire_shapes() -> TestResult {
 fn replay_conflict_and_immutable_terminal_snapshots() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
-    let original = input("first", "qa.pool", false);
+    let original = input("first", "qa.pool", false)?;
     let granted = success(f.store.acquire(original.clone()), "granted")?;
     let id = lease_id(&granted)?;
     assert_eq!(
@@ -237,16 +236,16 @@ fn replay_conflict_and_immutable_terminal_snapshots() -> TestResult {
         granted
     );
     let mut conflict = original.clone();
-    conflict.requester_id = "different".to_owned();
+    conflict.requester_id = parse_ok(RequesterId::try_from("different"))?;
     code(f.store.acquire(conflict), "request_id_conflict");
     let mut conflict = original.clone();
-    conflict.notify_callback = Some("hook".to_owned());
+    conflict.notify_callback = Some(parse_ok(HookName::try_from("hook"))?);
     code(f.store.acquire(conflict), "request_id_conflict");
     let released = success(f.store.release(&id), "released")?;
     assert_eq!(success(f.store.release(&id), "released")?, released);
     code(f.store.acquire(original), "lease_released");
     let next = success(
-        f.store.acquire(input("second", "qa.pool", false)),
+        f.store.acquire(input("second", "qa.pool", false)?),
         "granted",
     )?;
     assert_eq!(next["lease"]["fencing_token"], 2);
@@ -265,15 +264,15 @@ fn wait_fifo_timeout_cancel_and_commit_notifications() -> TestResult {
     f.add("qa.pool", "resource-1")?;
     let mut events = f.store.subscribe_events();
     let mut changes = f.store.subscribe_changes();
-    let first = success(f.store.acquire(input("first", "qa.pool", false)), "granted")?;
+    let first = success(f.store.acquire(input("first", "qa.pool", false)?), "granted")?;
     assert!(changes.has_changed()?);
     changes.borrow_and_update();
     let queued = success(
-        f.store.acquire(input("queued-1", "qa.pool", true)),
+        f.store.acquire(input("queued-1", "qa.pool", true)?),
         "queued",
     )?;
     success(
-        f.store.acquire(input("queued-2", "qa.pool", true)),
+        f.store.acquire(input("queued-2", "qa.pool", true)?),
         "queued",
     )?;
     assert_eq!(queued["request"]["queue_sequence"], 1);
@@ -290,8 +289,8 @@ fn wait_fifo_timeout_cancel_and_commit_notifications() -> TestResult {
     success(f.store.cancel("queued-2"), "cancelled")?;
     assert_eq!(events.try_recv()?.code, "request_cancelled");
     code(f.store.cancel("queued-2"), "request_cancelled");
-    let mut timed = input("timed", "qa.pool", true);
-    timed.wait_timeout_ns = Some(SECOND);
+    let mut timed = input("timed", "qa.pool", true)?;
+    timed.wait_spec = WaitSpec::Wait(pos(SECOND)?);
     success(f.store.acquire(timed), "queued")?;
     f.clock.advance(SECOND)?;
     assert_eq!(
@@ -309,19 +308,19 @@ fn policy_caps_max_active_renewal_and_eviction() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
     f.add("qa.pool", "resource-2")?;
-    let mut p = policy("qa.pool");
-    p.max_active = Some(1);
+    let mut p = policy("qa.pool")?;
+    p.max_active = MaxActivePatch::Set(pos(1)?);
     p.max_lease_ns = Some(20 * SECOND);
     p.max_total_lease_ns = Some(25 * SECOND);
     p.max_wait_ns = Some(60 * SECOND);
     success(f.store.configure_pool(p), "configured")?;
-    let first = success(f.store.acquire(input("first", "qa.pool", false)), "granted")?;
+    let first = success(f.store.acquire(input("first", "qa.pool", false)?), "granted")?;
     let id = lease_id(&first)?;
     code(
-        f.store.acquire(input("busy", "qa.pool", false)),
+        f.store.acquire(input("busy", "qa.pool", false)?),
         "no_wait_busy",
     );
-    success(f.store.acquire(input("wait", "qa.pool", true)), "queued")?;
+    success(f.store.acquire(input("wait", "qa.pool", true)?), "queued")?;
     f.clock.advance(5 * SECOND)?;
     let renewed = success(f.store.renew(&id, 20 * SECOND, Some("operator")), "renewed")?;
     assert_eq!(renewed["lease"]["duration_ns"], 25 * SECOND);
@@ -342,14 +341,14 @@ fn policy_caps_max_active_renewal_and_eviction() -> TestResult {
     );
     code(f.store.renew(&id, SECOND, None), "lease_evicted");
     success(f.store.status(Some("wait"), None), "leased")?;
-    let mut p = policy("qa.pool");
-    p.clear_max_active = true;
+    let mut p = policy("qa.pool")?;
+    p.max_active = MaxActivePatch::Clear;
     success(f.store.configure_pool(p), "configured")?;
     success(
-        f.store.acquire(input("parallel", "qa.pool", false)),
+        f.store.acquire(input("parallel", "qa.pool", false)?),
         "granted",
     )?;
-    let mut p = policy("qa.pool");
+    let mut p = policy("qa.pool")?;
     p.priority = Some(-1);
     code(f.store.configure_pool(p), "invalid_request");
     Ok(())
@@ -366,24 +365,24 @@ fn class_priority_blocks_lower_class_and_preserves_fifo() -> TestResult {
         "added",
     )?;
     let jvm = success(
-        f.store.acquire(input("jvm", "mac.jvm-build", false)),
+        f.store.acquire(input("jvm", "mac.jvm-build", false)?),
         "granted",
     )?;
     success(
-        f.store.acquire(input("jvm-wait", "mac.jvm-build", true)),
+        f.store.acquire(input("jvm-wait", "mac.jvm-build", true)?),
         "queued",
     )?;
     code(
         f.store
-            .acquire(input("go-busy", "mac.go-test-manual", false)),
+            .acquire(input("go-busy", "mac.go-test-manual", false)?),
         "no_wait_busy",
     );
     success(
         f.store
-            .acquire(input("go-wait", "mac.go-test-manual", true)),
+            .acquire(input("go-wait", "mac.go-test-manual", true)?),
         "queued",
     )?;
-    success(f.store.acquire(input("go-next", "qa.go", true)), "queued")?;
+    success(f.store.acquire(input("go-next", "qa.go", true)?), "queued")?;
     success(f.store.release(&lease_id(&jvm)?), "released")?;
     let go = success(f.store.status(Some("go-wait"), None), "leased")?;
     success(f.store.status(Some("go-next"), None), "queued")?;
@@ -420,7 +419,7 @@ fn fencing_saturation_and_resource_transitions() -> TestResult {
         "disabled",
     )?;
     code(
-        f.store.acquire(input("disabled", "qa.pool", false)),
+        f.store.acquire(input("disabled", "qa.pool", false)?),
         "pool_disabled",
     );
     success(
@@ -432,7 +431,7 @@ fn fencing_saturation_and_resource_transitions() -> TestResult {
         "UPDATE resources SET fencing_token=? WHERE id='resource-1'",
         [i64::MAX - 1],
     )?;
-    let granted = success(f.store.acquire(input("last", "qa.pool", false)), "granted")?;
+    let granted = success(f.store.acquire(input("last", "qa.pool", false)?), "granted")?;
     assert_eq!(granted["lease"]["fencing_token"], i64::MAX);
     code(
         f.store
@@ -478,20 +477,47 @@ fn fencing_saturation_and_resource_transitions() -> TestResult {
 }
 
 #[test]
+fn invalid_stored_fencing_tokens_fail_closed() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.pool", "resource-1")?;
+    let db = f.db()?;
+    db.execute_batch(
+        "PRAGMA ignore_check_constraints=ON;
+         UPDATE resources SET fencing_token=-1 WHERE id='resource-1'",
+    )?;
+    let request = input("fencing-check", "qa.pool", false)?;
+    code(f.store.acquire(request.clone()), "storage_unavailable");
+    code(
+        f.store.status(Some("fencing-check"), None),
+        "unknown_request",
+    );
+
+    db.execute(
+        "UPDATE resources SET fencing_token=0 WHERE id='resource-1'",
+        [],
+    )?;
+    let granted = success(f.store.acquire(request), "granted")?;
+    let id = lease_id(&granted)?;
+    db.execute("UPDATE leases SET fencing_token=0 WHERE id=?", [&id])?;
+    code(f.store.status(None, Some(&id)), "storage_unavailable");
+    Ok(())
+}
+
+#[test]
 fn expiry_boundary_read_only_status_and_boot_recovery() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
-    let granted = success(f.store.acquire(input("first", "qa.pool", false)), "granted")?;
+    let granted = success(f.store.acquire(input("first", "qa.pool", false)?), "granted")?;
     let id = lease_id(&granted)?;
     f.clock.advance(10 * SECOND)?;
     success(f.store.status(None, Some(&id)), "active")?;
     code(f.store.renew(&id, SECOND, None), "lease_expired");
     success(f.store.release(&id), "expired")?;
     let active = success(
-        f.store.acquire(input("active", "qa.pool", false)),
+        f.store.acquire(input("active", "qa.pool", false)?),
         "granted",
     )?;
-    success(f.store.acquire(input("waiting", "qa.pool", true)), "queued")?;
+    success(f.store.acquire(input("waiting", "qa.pool", true)?), "queued")?;
     f.clock.reboot()?;
     code(f.store.queue_status(Some("qa.pool")), "storage_unavailable");
     let reopened = Store::open(&f.config, f.clock.clone())?;
@@ -561,7 +587,7 @@ fn rbac_idempotence_last_admin_and_authorization_targets() -> TestResult {
     );
     f.add("qa.pool", "resource-1")?;
     let acquired = success(
-        f.store.acquire(input("target", "qa.pool", false)),
+        f.store.acquire(input("target", "qa.pool", false)?),
         "granted",
     )?;
     let data = serde_json::from_value::<BTreeMap<String, Box<serde_json::value::RawValue>>>(
@@ -755,8 +781,8 @@ fn migrations_v1_v2_v3_preserve_data_identity_and_sequences() -> TestResult {
                 )? > 999
             );
         }
-        let mut replay = input("old-active", "mac.go-test-manual", false);
-        replay.requester_id = "old-holder".to_owned();
+        let mut replay = input("old-active", "mac.go-test-manual", false)?;
+        replay.requester_id = parse_ok(RequesterId::try_from("old-holder"))?;
         code(
             store.acquire(replay),
             if version < 3 {
@@ -820,18 +846,18 @@ fn corruption_and_overflow_fail_closed_without_partial_mutations() -> TestResult
         .map_err(|_| "clock")?
         .monotonic_ns = i64::MAX - 1;
     code(
-        f.store.acquire(input("overflow", "qa.pool", false)),
+        f.store.acquire(input("overflow", "qa.pool", false)?),
         "storage_unavailable",
     );
     assert_eq!(success(f.store.service_status(), "ok")?, before);
     *f.clock.0.lock().map_err(|_| "clock lock")? = FakeClock::new().sample();
-    let held = success(f.store.acquire(input("held", "qa.pool", false)), "granted")?;
+    let held = success(f.store.acquire(input("held", "qa.pool", false)?), "granted")?;
     f.db()?.execute(
         "UPDATE pools SET next_queue_sequence=? WHERE tag='qa.pool'",
         [i64::MAX],
     )?;
     code(
-        f.store.acquire(input("exhausted", "qa.pool", true)),
+        f.store.acquire(input("exhausted", "qa.pool", true)?),
         "queue_sequence_exhausted",
     );
     f.db()?.execute(
@@ -850,13 +876,15 @@ fn concurrent_connections_serialize_reservations_and_fences() -> TestResult {
     let b = Store::open(&f.config, f.clock.clone())?;
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let other = barrier.clone();
+    let req_left = input("shared", "qa.pool", false)?;
+    let req_right = input("shared", "qa.pool", false)?;
     let left = std::thread::spawn(move || {
         other.wait();
-        a.acquire(input("shared", "qa.pool", false))
+        a.acquire(req_left)
     });
     let right = std::thread::spawn(move || {
         barrier.wait();
-        b.acquire(input("shared", "qa.pool", false))
+        b.acquire(req_right)
     });
     let left = success(left.join().map_err(|_| "worker failed")?, "granted")?;
     let right = success(right.join().map_err(|_| "worker failed")?, "granted")?;
@@ -963,11 +991,11 @@ async fn eviction_webhook_retry_signature_sanctuary_and_callback() -> TestResult
             callback_path.to_string_lossy().into_owned(),
         ],
     );
-    let mut req = input("hooks", "qa.pool", false);
-    req.notify_webhook = Some(url);
-    req.notify_sanctuary_holder = Some("holder-job".to_owned());
-    req.notify_sanctuary_supervisor = Some("supervisor-job".to_owned());
-    req.notify_callback = Some("record".to_owned());
+    let mut req = input("hooks", "qa.pool", false)?;
+    req.notify_webhook = Some(parse_ok(WebhookUrl::try_from(url))?);
+    req.notify_sanctuary_holder = Some(parse_ok(ShortId::try_from("holder-job"))?);
+    req.notify_sanctuary_supervisor = Some(parse_ok(ShortId::try_from("supervisor-job"))?);
+    req.notify_callback = Some(parse_ok(HookName::try_from("record"))?);
     let granted = success(f.store.acquire(req), "granted")?;
     let id = lease_id(&granted)?;
     success(f.store.evict(&id, "operator", "capacity"), "evicted")?;
@@ -1025,12 +1053,12 @@ async fn expiry_defaults_override_and_delivery_failures() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
     let (url, server) = webhook_server(vec![400]).await?;
-    let mut p = policy("qa.pool");
-    p.default_webhook_url = Some(url);
-    p.default_callback_name = Some("unknown".to_owned());
+    let mut p = policy("qa.pool")?;
+    p.default_webhook_url = HookPatch::Set(parse_ok(WebhookUrl::try_from(url))?);
+    p.default_callback_name = HookPatch::Set(parse_ok(HookName::try_from("unknown"))?);
     success(f.store.configure_pool(p), "configured")?;
     let granted = success(
-        f.store.acquire(input("defaults", "qa.pool", false)),
+        f.store.acquire(input("defaults", "qa.pool", false)?),
         "granted",
     )?;
     f.clock.advance(10 * SECOND)?;
@@ -1053,12 +1081,12 @@ async fn expiry_defaults_override_and_delivery_failures() -> TestResult {
     assert_eq!(deliveries[0]["last_error_code"], "unconfigured");
     assert_eq!(deliveries[1]["last_error_code"], "http_status");
     assert_eq!(deliveries[1]["attempts"], 1);
-    let mut clear = policy("qa.pool");
-    clear.default_webhook_url = Some(String::new());
-    clear.default_callback_name = Some(String::new());
+    let mut clear = policy("qa.pool")?;
+    clear.default_webhook_url = HookPatch::Clear;
+    clear.default_callback_name = HookPatch::Clear;
     success(f.store.configure_pool(clear), "configured")?;
-    let mut req = input("override", "qa.pool", false);
-    req.notify_callback = Some("slow".to_owned());
+    let mut req = input("override", "qa.pool", false)?;
+    req.notify_callback = Some(parse_ok(HookName::try_from("slow"))?);
     let granted = success(f.store.acquire(req), "granted")?;
     success(
         f.store.evict(&lease_id(&granted)?, "operator", ""),
@@ -1095,8 +1123,8 @@ async fn sanctuary_executable_receives_exact_enqueue_arguments() -> TestResult {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
     let mut config = f.config.clone();
     config.sanctuary_bin = Some(script.to_string_lossy().into_owned());
-    let mut req = input("notice", "qa.pool", false);
-    req.notify_sanctuary_holder = Some("worker".to_owned());
+    let mut req = input("notice", "qa.pool", false)?;
+    req.notify_sanctuary_holder = Some(parse_ok(ShortId::try_from("worker"))?);
     let granted = success(f.store.acquire(req), "granted")?;
     let id = lease_id(&granted)?;
     success(f.store.evict(&id, "operator", ""), "evicted")?;
@@ -1126,15 +1154,15 @@ async fn sanctuary_executable_receives_exact_enqueue_arguments() -> TestResult {
 #[test]
 fn refusal_precedence_reservation_replay_and_strict_waits() -> TestResult {
     let f = Fixture::new()?;
-    let mut duration = input("duration", "unknown", true);
-    duration.duration_ns = 1_200_000_000_001;
-    duration.wait_timeout_ns = Some(14_400_000_000_001);
+    let mut duration = input("duration", "unknown", true)?;
+    duration.duration_ns = pos(1_200_000_000_001)?;
+    duration.wait_spec = WaitSpec::Wait(pos(14_400_000_000_001)?);
     code(f.store.acquire(duration.clone()), "duration_exceeds_max");
     code(f.store.cancel("duration"), "duration_exceeds_max");
-    duration.request_id = "wait-max".to_owned();
-    duration.duration_ns = SECOND;
+    duration.request_id = parse_ok(RequestId::try_from("wait-max"))?;
+    duration.duration_ns = pos(SECOND)?;
     code(f.store.acquire(duration), "wait_exceeds_max");
-    let unknown = input("unknown", "qa.later", false);
+    let unknown = input("unknown", "qa.later", false)?;
     let refused = f.store.acquire(unknown.clone());
     code(refused.clone(), "unknown_tag");
     assert_eq!(refused.data.get("lease"), Some(&Value::Null));
@@ -1147,20 +1175,33 @@ fn refusal_precedence_reservation_replay_and_strict_waits() -> TestResult {
         (1, "wait", None, "invalid_wait_timeout"),
         (2, "wait", Some(0), "invalid_wait_timeout"),
         (3, "no_wait", Some(SECOND), "invalid_wait_timeout"),
+        (4, "no_wait", Some(0), "invalid_wait_timeout"),
     ] {
         let id = format!("invalid-{i}");
-        let mut req = input(&id, "qa.later", false);
-        req.wait_mode = mode.to_owned();
-        req.wait_timeout_ns = timeout;
-        code(f.store.acquire(req), expected);
+        assert_eq!(
+            AcquireInput::parse(
+                id.clone(),
+                "holder",
+                "qa.later",
+                10 * SECOND,
+                mode,
+                timeout,
+                None,
+                None,
+                None,
+                None,
+            )
+            .err(),
+            Some(expected)
+        );
         code(f.store.status(Some(&id), None), "unknown_request");
     }
-    let mut p = policy("qa.later");
+    let mut p = policy("qa.later")?;
     p.max_lease_ns = Some(2_000_000_000_000);
     success(f.store.configure_pool(p), "configured")?;
     // Policy expansion does not reconsider an earlier persisted refusal.
     code(
-        f.store.acquire(input("unknown", "qa.later", false)),
+        f.store.acquire(input("unknown", "qa.later", false)?),
         "unknown_tag",
     );
     assert!(f.store.event_snapshot("unknown")?.0.is_none());
@@ -1172,7 +1213,7 @@ fn audit_exact_causal_rows_and_pagination() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
     let granted = success(
-        f.store.acquire(input("audit-request", "qa.pool", false)),
+        f.store.acquire(input("audit-request", "qa.pool", false)?),
         "granted",
     )?;
     let id = lease_id(&granted)?;
@@ -1217,21 +1258,21 @@ fn audit_exact_causal_rows_and_pagination() -> TestResult {
 fn class_duration_caps_and_sequence_exhaustion() -> TestResult {
     let f = Fixture::new()?;
     f.add("mac.jvm-build", "jvm-resource")?;
-    let mut long = input("long", "mac.jvm-build", false);
-    long.duration_ns = 1_800_000_000_000;
+    let mut long = input("long", "mac.jvm-build", false)?;
+    long.duration_ns = pos(1_800_000_000_000)?;
     let granted = success(f.store.acquire(long), "granted")?;
     f.db()?.execute(
         "UPDATE lease_classes SET next_queue_sequence=? WHERE class='jvm-build'",
         [i64::MAX],
     )?;
     code(
-        f.store.acquire(input("full-class", "mac.jvm-build", true)),
+        f.store.acquire(input("full-class", "mac.jvm-build", true)?),
         "queue_sequence_exhausted",
     );
     success(f.store.release(&lease_id(&granted)?), "released")?;
     // Sequence exhaustion only refuses queuing; it cannot prevent a direct grant.
     success(
-        f.store.acquire(input("direct", "mac.jvm-build", true)),
+        f.store.acquire(input("direct", "mac.jvm-build", true)?),
         "granted",
     )?;
     code(
@@ -1284,34 +1325,74 @@ fn startup_code<T>(result: Result<T, StoreError>, expected: &str) {
 fn acquire_validates_identifiers_and_hooks_before_any_transaction() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
-    let mut valid = input("valid", "qa.pool", false);
-    valid.notify_webhook = Some("https://example.com/hook".into());
-    valid.notify_sanctuary_holder = Some("holder-1".into());
-    valid.notify_sanctuary_supervisor = Some("supervisor-1".into());
-    valid.notify_callback = Some("callback-1".into());
+    let mut valid = input("valid", "qa.pool", false)?;
+    valid.notify_webhook = Some(parse_ok(WebhookUrl::try_from("https://example.com/hook"))?);
+    valid.notify_sanctuary_holder = Some(parse_ok(ShortId::try_from("holder-1"))?);
+    valid.notify_sanctuary_supervisor = Some(parse_ok(ShortId::try_from("supervisor-1"))?);
+    valid.notify_callback = Some(parse_ok(HookName::try_from("callback-1"))?);
     success(f.store.acquire(valid), "granted")?;
     let before: i64 = f
         .db()?
         .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))?;
     *f.clock.0.lock().map_err(|_| "clock")? = Err(ClockError);
     for bad in ["", "bad id", "../bad", "bad/id", "bad\0id"] {
-        let mut req = input(bad, "qa.pool", false);
-        code(f.store.acquire(req.clone()), "invalid_request_id");
-        req.request_id = "unreserved".into();
-        req.tag = bad.into();
-        code(f.store.acquire(req), "invalid_tag");
+        assert_eq!(
+            AcquireInput::parse(
+                bad,
+                "holder",
+                "qa.pool",
+                10 * SECOND,
+                "no_wait",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .err(),
+            Some("invalid_request_id")
+        );
+        assert_eq!(
+            AcquireInput::parse(
+                "unreserved",
+                "holder",
+                bad,
+                10 * SECOND,
+                "no_wait",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .err(),
+            Some("invalid_tag")
+        );
     }
     for field in 0..4 {
         for bad in ["", "bad value", "../hook", "file:///tmp/hook", "bad\0hook"] {
-            let mut req = input("unreserved", "qa.pool", false);
-            let target = match field {
-                0 => &mut req.notify_webhook,
-                1 => &mut req.notify_sanctuary_holder,
-                2 => &mut req.notify_sanctuary_supervisor,
-                _ => &mut req.notify_callback,
+            let (wh, sh, ss, cb) = match field {
+                0 => (Some(bad.to_owned()), None, None, None),
+                1 => (None, Some(bad.to_owned()), None, None),
+                2 => (None, None, Some(bad.to_owned()), None),
+                _ => (None, None, None, Some(bad.to_owned())),
             };
-            *target = Some(bad.into());
-            code(f.store.acquire(req), "invalid_request");
+            assert_eq!(
+                AcquireInput::parse(
+                    "unreserved",
+                    "holder",
+                    "qa.pool",
+                    10 * SECOND,
+                    "no_wait",
+                    None,
+                    wh,
+                    sh,
+                    ss,
+                    cb,
+                )
+                .err(),
+                Some("invalid_request")
+            );
         }
     }
     assert_eq!(
@@ -1331,31 +1412,35 @@ fn acquire_validates_identifiers_and_hooks_before_any_transaction() -> TestResul
 fn policy_hook_defaults_validate_and_clear_before_writing() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
-    let mut p = policy("qa.pool");
-    p.default_webhook_url = Some("https://example.com/hook".into());
-    p.default_sanctuary_supervisor = Some("supervisor-1".into());
-    p.default_callback_name = Some("callback-1".into());
+    let mut p = policy("qa.pool")?;
+    p.default_webhook_url = HookPatch::Set(parse_ok(WebhookUrl::try_from("https://example.com/hook"))?);
+    p.default_sanctuary_supervisor = HookPatch::Set(parse_ok(ShortId::try_from("supervisor-1"))?);
+    p.default_callback_name = HookPatch::Set(parse_ok(HookName::try_from("callback-1"))?);
     success(f.store.configure_pool(p), "configured")?;
     let before = f.db()?.query_row("SELECT default_webhook_url || default_sanctuary_supervisor || default_callback_name FROM pool_policies WHERE tag='qa.pool'", [], |r| r.get::<_, String>(0))?;
     *f.clock.0.lock().map_err(|_| "clock")? = Err(ClockError);
     for field in 0..3 {
         for bad in ["bad value", "../hook", "file:///tmp/hook", "bad\0hook"] {
-            let mut p = policy("qa.pool");
-            let target = match field {
-                0 => &mut p.default_webhook_url,
-                1 => &mut p.default_sanctuary_supervisor,
-                _ => &mut p.default_callback_name,
+            let (wh, ss, cb) = match field {
+                0 => (Some(bad.to_owned()), None, None),
+                1 => (None, Some(bad.to_owned()), None),
+                _ => (None, None, Some(bad.to_owned())),
             };
-            *target = Some(bad.into());
-            code(f.store.configure_pool(p), "invalid_request");
+            assert_eq!(
+                PoolPolicyInput::parse(
+                    "qa.pool", "operator", None, None, None, None, false, None, wh, ss, cb,
+                )
+                .err(),
+                Some("invalid_request")
+            );
         }
     }
     *f.clock.0.lock().map_err(|_| "clock")? = FakeClock::new().sample();
     assert_eq!(f.db()?.query_row("SELECT default_webhook_url || default_sanctuary_supervisor || default_callback_name FROM pool_policies WHERE tag='qa.pool'", [], |r| r.get::<_, String>(0))?, before);
-    let mut clear = policy("qa.pool");
-    clear.default_webhook_url = Some(String::new());
-    clear.default_sanctuary_supervisor = Some(String::new());
-    clear.default_callback_name = Some(String::new());
+    let mut clear = policy("qa.pool")?;
+    clear.default_webhook_url = HookPatch::Clear;
+    clear.default_sanctuary_supervisor = HookPatch::Clear;
+    clear.default_callback_name = HookPatch::Clear;
     let cleared = success(f.store.configure_pool(clear), "configured")?;
     for key in [
         "default_webhook_url",
@@ -1592,8 +1677,8 @@ fn orphan_sidecars_and_bootstrap_cleanup_are_fail_closed() -> TestResult {
 }
 
 fn pending_callback(f: &Fixture, id: &str, name: &str) -> TestResult<i64> {
-    let mut req = input(id, "qa.pool", false);
-    req.notify_callback = Some(name.into());
+    let mut req = input(id, "qa.pool", false)?;
+    req.notify_callback = Some(parse_ok(HookName::try_from(name))?);
     let granted = success(f.store.acquire(req), "granted")?;
     success(
         f.store.evict(&lease_id(&granted)?, "operator", ""),
@@ -1709,10 +1794,10 @@ fn scheduler_rejects_corrupt_class_membership_and_preserves_queue() -> TestResul
             "added",
         )?;
         let granted = success(
-            f.store.acquire(input("holder", "qa.pool", false)),
+            f.store.acquire(input("holder", "qa.pool", false)?),
             "granted",
         )?;
-        success(f.store.acquire(input("waiter", "qa.pool", true)), "queued")?;
+        success(f.store.acquire(input("waiter", "qa.pool", true)?), "queued")?;
         if classified {
             f.db()?
                 .execute("UPDATE pools SET class='jvm-build' WHERE tag='qa.pool'", [])?;
@@ -1775,8 +1860,8 @@ async fn dispatcher_bounds_deduplicates_and_joins_shutdown() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
     for i in 0..12 {
-        let mut req = input(&format!("job-{i}"), "qa.pool", false);
-        req.notify_sanctuary_holder = Some("holder".into());
+        let mut req = input(&format!("job-{i}"), "qa.pool", false)?;
+        req.notify_sanctuary_holder = Some(parse_ok(ShortId::try_from("holder"))?);
         let granted = success(f.store.acquire(req), "granted")?;
         success(
             f.store.evict(&lease_id(&granted)?, "operator", ""),
@@ -1921,8 +2006,8 @@ async fn response_server(
 
 async fn evict_to_webhook(f: &Fixture, url: String, config: &ServerConfig) -> TestResult<Value> {
     f.add("qa.pool", "resource-1")?;
-    let mut req = input("webhook", "qa.pool", false);
-    req.notify_webhook = Some(url);
+    let mut req = input("webhook", "qa.pool", false)?;
+    req.notify_webhook = Some(parse_ok(WebhookUrl::try_from(url))?);
     let granted = success(f.store.acquire(req), "granted")?;
     success(
         f.store.evict(&lease_id(&granted)?, "operator", ""),
@@ -2079,8 +2164,8 @@ async fn sanctuary_path_resolution_child() -> TestResult {
     };
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
-    let mut req = input("path", "qa.pool", false);
-    req.notify_sanctuary_holder = Some("holder".into());
+    let mut req = input("path", "qa.pool", false)?;
+    req.notify_sanctuary_holder = Some(parse_ok(ShortId::try_from("holder"))?);
     let granted = success(f.store.acquire(req), "granted")?;
     success(
         f.store.evict(&lease_id(&granted)?, "operator", ""),
@@ -2168,8 +2253,8 @@ async fn pending_snapshot_does_not_block_the_async_runtime() -> TestResult {
 async fn timed_out_notifier_is_joined_before_dispatcher_shutdown() -> TestResult {
     let f = Fixture::new()?;
     f.add("qa.pool", "resource-1")?;
-    let mut req = input("timeout", "qa.pool", false);
-    req.notify_sanctuary_holder = Some("holder".into());
+    let mut req = input("timeout", "qa.pool", false)?;
+    req.notify_sanctuary_holder = Some(parse_ok(ShortId::try_from("holder"))?);
     let granted = success(f.store.acquire(req), "granted")?;
     success(
         f.store.evict(&lease_id(&granted)?, "operator", ""),
@@ -2243,7 +2328,10 @@ fn db_lease_state(f: &Fixture, lid: &str) -> TestResult<(haligward_lease_core::L
     Ok((parse_core_lease_state(&state)?, hard_end))
 }
 
-fn db_request_state(f: &Fixture, rid: &str) -> TestResult<(haligward_lease_core::RequestState, i64)> {
+fn db_request_state(
+    f: &Fixture,
+    rid: &str,
+) -> TestResult<(haligward_lease_core::RequestState, i64)> {
     let (state, deadline): (String, Option<i64>) = f.db()?.query_row(
         "SELECT state, wait_deadline_monotonic_ns FROM requests WHERE request_id=?",
         [rid],
@@ -2276,28 +2364,28 @@ fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
     //    MUST be promoted strictly before `qa.a` (seq=2), matching `waiter_outranks(10, 1, 10, 2)`.
     f.add("qa.a", "a-res-1")?;
     f.add("qa.z", "z-res-1")?;
-    let mut pa = policy("qa.a");
+    let mut pa = policy("qa.a")?;
     pa.priority = Some(10);
     success(f.store.configure_pool(pa), "configured")?;
-    let mut pz = policy("qa.z");
+    let mut pz = policy("qa.z")?;
     pz.priority = Some(10);
     success(f.store.configure_pool(pz), "configured")?;
 
-    let mut hold_a = input("hold-a", "qa.a", false);
-    hold_a.duration_ns = 5 * SECOND;
-    let mut hold_z = input("hold-z", "qa.z", false);
-    hold_z.duration_ns = 5 * SECOND;
+    let mut hold_a = input("hold-a", "qa.a", false)?;
+    hold_a.duration_ns = pos(5 * SECOND)?;
+    let mut hold_z = input("hold-z", "qa.z", false)?;
+    hold_z.duration_ns = pos(5 * SECOND)?;
     success(f.store.acquire(hold_a), "granted")?;
     success(f.store.acquire(hold_z), "granted")?;
 
     // Advance qa.a's next_queue_sequence to 2 by enqueuing & cancelling a dummy waiter.
-    let q_dummy = success(f.store.acquire(input("a-dummy", "qa.a", true)), "queued")?;
+    let q_dummy = success(f.store.acquire(input("a-dummy", "qa.a", true)?), "queued")?;
     assert_eq!(q_dummy["request"]["queue_sequence"], 1);
     success(f.store.cancel("a-dummy"), "cancelled")?;
 
-    let q_a2 = success(f.store.acquire(input("a-seq2", "qa.a", true)), "queued")?;
-    let q_a3 = success(f.store.acquire(input("a-seq3", "qa.a", true)), "queued")?;
-    let q_z1 = success(f.store.acquire(input("z-seq1", "qa.z", true)), "queued")?;
+    let q_a2 = success(f.store.acquire(input("a-seq2", "qa.a", true)?), "queued")?;
+    let q_a3 = success(f.store.acquire(input("a-seq3", "qa.a", true)?), "queued")?;
+    let q_z1 = success(f.store.acquire(input("z-seq1", "qa.z", true)?), "queued")?;
     let seq_a2 = q_a2["request"]["queue_sequence"].as_i64().ok_or("a2 seq")?;
     let seq_a3 = q_a3["request"]["queue_sequence"].as_i64().ok_or("a3 seq")?;
     let seq_z1 = q_z1["request"]["queue_sequence"].as_i64().ok_or("z1 seq")?;
@@ -2317,11 +2405,25 @@ fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
     success(f.store.release(&lease_id(&a2_st)?), "released")?;
     let uncl_audit = promoted_audit_order(&f)?;
     assert_eq!(uncl_audit, vec!["z-seq1", "a-seq2", "a-seq3"]);
-    let uncl_keys = [("z-seq1", 10_i64, seq_z1), ("a-seq2", 10, seq_a2), ("a-seq3", 10, seq_a3)];
+    let uncl_keys = [
+        ("z-seq1", 10_i64, seq_z1),
+        ("a-seq2", 10, seq_a2),
+        ("a-seq3", 10, seq_a3),
+    ];
     for i in 0..uncl_keys.len() {
         for j in (i + 1)..uncl_keys.len() {
-            assert!(waiter_outranks(uncl_keys[i].1, uncl_keys[i].2, uncl_keys[j].1, uncl_keys[j].2));
-            assert!(!waiter_outranks(uncl_keys[j].1, uncl_keys[j].2, uncl_keys[i].1, uncl_keys[i].2));
+            assert!(waiter_outranks(
+                uncl_keys[i].1,
+                uncl_keys[i].2,
+                uncl_keys[j].1,
+                uncl_keys[j].2
+            ));
+            assert!(!waiter_outranks(
+                uncl_keys[j].1,
+                uncl_keys[j].2,
+                uncl_keys[i].1,
+                uncl_keys[i].2
+            ));
         }
     }
 
@@ -2331,14 +2433,32 @@ fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
     f.add("mac.go-test-manual", "go-1")?;
     f.add("mac.jvm-build", "jvm-1")?;
     success(
-        f.store
-            .add_resource_with_class("qa.go-extra", Some("go-test"), "go-2", "manual", "operator"),
+        f.store.add_resource_with_class(
+            "qa.go-extra",
+            Some("go-test"),
+            "go-2",
+            "manual",
+            "operator",
+        ),
         "added",
     )?;
-    let jvm_hold = success(f.store.acquire(input("cls-hold", "mac.jvm-build", false)), "granted")?;
-    let q_jvm = success(f.store.acquire(input("cls-jvm-w", "mac.jvm-build", true)), "queued")?;
-    let q_go1 = success(f.store.acquire(input("cls-go-w1", "mac.go-test-manual", true)), "queued")?;
-    let q_go2 = success(f.store.acquire(input("cls-go-w2", "qa.go-extra", true)), "queued")?;
+    let jvm_hold = success(
+        f.store.acquire(input("cls-hold", "mac.jvm-build", false)?),
+        "granted",
+    )?;
+    let q_jvm = success(
+        f.store.acquire(input("cls-jvm-w", "mac.jvm-build", true)?),
+        "queued",
+    )?;
+    let q_go1 = success(
+        f.store
+            .acquire(input("cls-go-w1", "mac.go-test-manual", true)?),
+        "queued",
+    )?;
+    let q_go2 = success(
+        f.store.acquire(input("cls-go-w2", "qa.go-extra", true)?),
+        "queued",
+    )?;
     assert_eq!(q_jvm["request"]["state"], "queued");
     assert_eq!(q_go1["request"]["state"], "queued");
     assert_eq!(q_go2["request"]["state"], "queued");
@@ -2401,207 +2521,1004 @@ fn seam_waiter_outranks_matches_sqlite_promotion_order() -> TestResult {
 
 #[test]
 fn seam_step_lease_matches_live_server_transitions() -> TestResult {
-    use haligward_lease_core::{LeaseState, LeaseStepOp, step_lease};
+    use haligward_lease_core::{BootEpochMatch, LeaseState, LeaseStepOp, step_lease};
     let f = Fixture::new()?;
     f.add("qa.lease-seam", "res-1")?;
     let boot0 = f.clock.sample()?.boot_session_id;
 
     // Same-boot precondition holds across Paths 1..4 (boot-change boundary tested in Path 5).
     // Path 1: Active -> Released (non-overdue), then post-terminal Evict/ExpireCheck stay Released.
-    let g1 = success(f.store.acquire(input("ls-rel", "qa.lease-seam", false)), "granted")?;
+    let g1 = success(
+        f.store.acquire(input("ls-rel", "qa.lease-seam", false)?),
+        "granted",
+    )?;
     let lid1 = lease_id(&g1)?;
     let (mut model1, he1) = db_lease_state(&f, &lid1)?;
     assert_eq!(model1, LeaseState::Active);
     let now = f.clock.sample()?.monotonic_ns;
     assert_eq!(f.clock.sample()?.boot_session_id, boot0);
     success(f.store.release(&lid1), "released")?;
-    model1 = step_lease(model1, LeaseStepOp::Release, now, he1);
+    model1 = step_lease(
+        model1,
+        LeaseStepOp::Release,
+        BootEpochMatch::SameBoot,
+        now,
+        he1,
+    );
     assert_eq!(db_lease_state(&f, &lid1)?.0, model1);
     assert_eq!(model1, LeaseState::Released);
     f.clock.advance(20 * SECOND)?;
     let now_after = f.clock.sample()?.monotonic_ns;
     success(f.store.evict(&lid1, "operator", "post-release"), "released")?;
-    model1 = step_lease(model1, LeaseStepOp::Evict, now_after, he1);
+    model1 = step_lease(
+        model1,
+        LeaseStepOp::Evict,
+        BootEpochMatch::SameBoot,
+        now_after,
+        he1,
+    );
     assert_eq!(db_lease_state(&f, &lid1)?.0, model1);
     f.store.run_scheduler_pass()?;
-    model1 = step_lease(model1, LeaseStepOp::ExpireCheck, now_after, he1);
+    model1 = step_lease(
+        model1,
+        LeaseStepOp::ExpireCheck,
+        BootEpochMatch::SameBoot,
+        now_after,
+        he1,
+    );
     assert_eq!(db_lease_state(&f, &lid1)?.0, model1);
 
     // Path 2: Active -> Expired at inclusive boundary `now == hard_end` via ExpireCheck sweep.
-    let g2 = success(f.store.acquire(input("ls-exp", "qa.lease-seam", false)), "granted")?;
+    let g2 = success(
+        f.store.acquire(input("ls-exp", "qa.lease-seam", false)?),
+        "granted",
+    )?;
     let lid2 = lease_id(&g2)?;
     let (mut model2, he2) = db_lease_state(&f, &lid2)?;
     f.clock.advance(10 * SECOND)?;
     let now_eq = f.clock.sample()?.monotonic_ns;
     assert_eq!(now_eq, he2);
     f.store.run_scheduler_pass()?;
-    model2 = step_lease(model2, LeaseStepOp::ExpireCheck, now_eq, he2);
+    model2 = step_lease(
+        model2,
+        LeaseStepOp::ExpireCheck,
+        BootEpochMatch::SameBoot,
+        now_eq,
+        he2,
+    );
     assert_eq!(db_lease_state(&f, &lid2)?.0, model2);
     assert_eq!(model2, LeaseState::Expired);
     success(f.store.release(&lid2), "expired")?;
-    model2 = step_lease(model2, LeaseStepOp::Release, now_eq, he2);
+    model2 = step_lease(
+        model2,
+        LeaseStepOp::Release,
+        BootEpochMatch::SameBoot,
+        now_eq,
+        he2,
+    );
     assert_eq!(db_lease_state(&f, &lid2)?.0, model2);
     success(f.store.evict(&lid2, "operator", "post-expire"), "expired")?;
-    model2 = step_lease(model2, LeaseStepOp::Evict, now_eq, he2);
+    model2 = step_lease(
+        model2,
+        LeaseStepOp::Evict,
+        BootEpochMatch::SameBoot,
+        now_eq,
+        he2,
+    );
     assert_eq!(db_lease_state(&f, &lid2)?.0, model2);
 
     // Path 3: Direct `release` & direct `evict` AT the exact inclusive deadline (`now == hard_end`)
     //         MUST transition to `Expired` matching `step_lease`.
-    let g3a = success(f.store.acquire(input("ls-rel-at-dl", "qa.lease-seam", false)), "granted")?;
+    let g3a = success(
+        f.store
+            .acquire(input("ls-rel-at-dl", "qa.lease-seam", false)?),
+        "granted",
+    )?;
     let lid3a = lease_id(&g3a)?;
     let (m3a, he3a) = db_lease_state(&f, &lid3a)?;
     f.clock.advance(10 * SECOND)?;
     let now3a = f.clock.sample()?.monotonic_ns;
     assert_eq!(now3a, he3a);
     success(f.store.release(&lid3a), "expired")?;
-    assert_eq!(db_lease_state(&f, &lid3a)?.0, step_lease(m3a, LeaseStepOp::Release, now3a, he3a));
+    assert_eq!(
+        db_lease_state(&f, &lid3a)?.0,
+        step_lease(
+            m3a,
+            LeaseStepOp::Release,
+            BootEpochMatch::SameBoot,
+            now3a,
+            he3a
+        )
+    );
 
-    let g3b = success(f.store.acquire(input("ls-ev-at-dl", "qa.lease-seam", false)), "granted")?;
+    let g3b = success(
+        f.store
+            .acquire(input("ls-ev-at-dl", "qa.lease-seam", false)?),
+        "granted",
+    )?;
     let lid3b = lease_id(&g3b)?;
     let (m3b, he3b) = db_lease_state(&f, &lid3b)?;
     f.clock.advance(10 * SECOND)?;
     let now3b = f.clock.sample()?.monotonic_ns;
     assert_eq!(now3b, he3b);
     success(f.store.evict(&lid3b, "operator", "at-deadline"), "expired")?;
-    assert_eq!(db_lease_state(&f, &lid3b)?.0, step_lease(m3b, LeaseStepOp::Evict, now3b, he3b));
+    assert_eq!(
+        db_lease_state(&f, &lid3b)?.0,
+        step_lease(
+            m3b,
+            LeaseStepOp::Evict,
+            BootEpochMatch::SameBoot,
+            now3b,
+            he3b
+        )
+    );
 
     // Path 4: Active -> Evicted (non-overdue), then Release/ExpireCheck stay Evicted.
-    let g4 = success(f.store.acquire(input("ls-ev", "qa.lease-seam", false)), "granted")?;
+    let g4 = success(
+        f.store.acquire(input("ls-ev", "qa.lease-seam", false)?),
+        "granted",
+    )?;
     let lid4 = lease_id(&g4)?;
     let (mut model4, he4) = db_lease_state(&f, &lid4)?;
     let now4 = f.clock.sample()?.monotonic_ns;
     success(f.store.evict(&lid4, "operator", "reclaim"), "evicted")?;
-    model4 = step_lease(model4, LeaseStepOp::Evict, now4, he4);
+    model4 = step_lease(
+        model4,
+        LeaseStepOp::Evict,
+        BootEpochMatch::SameBoot,
+        now4,
+        he4,
+    );
     assert_eq!(db_lease_state(&f, &lid4)?.0, model4);
     assert_eq!(model4, LeaseState::Evicted);
     f.clock.advance(20 * SECOND)?;
     let now4_after = f.clock.sample()?.monotonic_ns;
     success(f.store.release(&lid4), "evicted")?;
-    model4 = step_lease(model4, LeaseStepOp::Release, now4_after, he4);
+    model4 = step_lease(
+        model4,
+        LeaseStepOp::Release,
+        BootEpochMatch::SameBoot,
+        now4_after,
+        he4,
+    );
     assert_eq!(db_lease_state(&f, &lid4)?.0, model4);
 
-    // Path 5: Boot-change precondition boundary (HL-CORE-006): reboot expires an Active lease
-    //         strictly before its numeric deadline, outside same-boot `step_lease` scope.
-    let g5 = success(f.store.acquire(input("ls-boot", "qa.lease-seam", false)), "granted")?;
+    // Path 5: Boot-change epoch mismatch (HL-CORE-006): reboot expires an Active lease
+    //         strictly before its numeric deadline, matching `step_lease(..., BootChanged, ...)`.
+    let g5 = success(
+        f.store.acquire(input("ls-boot", "qa.lease-seam", false)?),
+        "granted",
+    )?;
     let lid5 = lease_id(&g5)?;
     let (m5, he5) = db_lease_state(&f, &lid5)?;
     let now5 = f.clock.sample()?.monotonic_ns;
     assert!(now5 < he5);
-    assert_eq!(step_lease(m5, LeaseStepOp::ExpireCheck, now5, he5), LeaseState::Active);
+    assert_eq!(
+        step_lease(
+            m5,
+            LeaseStepOp::ExpireCheck,
+            BootEpochMatch::SameBoot,
+            now5,
+            he5
+        ),
+        LeaseState::Active
+    );
     f.clock.reboot()?;
+    let now5_reboot = f.clock.sample()?.monotonic_ns;
     f.store.run_scheduler_pass()?;
-    assert_eq!(db_lease_state(&f, &lid5)?.0, LeaseState::Expired);
+    assert_eq!(
+        db_lease_state(&f, &lid5)?.0,
+        step_lease(
+            m5,
+            LeaseStepOp::ExpireCheck,
+            BootEpochMatch::BootChanged,
+            now5_reboot,
+            he5
+        )
+    );
     Ok(())
 }
 
 #[test]
 fn seam_step_request_matches_live_server_transitions() -> TestResult {
-    use haligward_lease_core::{RequestState, RequestStepOp, step_request};
+    use haligward_lease_core::{BootEpochMatch, RequestState, RequestStepOp, step_request};
     let f = Fixture::new()?;
     f.add("qa.req-seam", "res-1")?;
     let boot0 = f.clock.sample()?.boot_session_id;
 
     // Hold resource so subsequent requests enqueue
-    let hold = success(f.store.acquire(input("rq-hold", "qa.req-seam", false)), "granted")?;
+    let hold = success(
+        f.store.acquire(input("rq-hold", "qa.req-seam", false)?),
+        "granted",
+    )?;
     let hold_lid = lease_id(&hold)?;
 
     // Path 1: Queued -> Cancelled (before wait_deadline), then terminal absorption + refusal replay.
-    success(f.store.acquire(input("rq-cancel", "qa.req-seam", true)), "queued")?;
+    success(
+        f.store.acquire(input("rq-cancel", "qa.req-seam", true)?),
+        "queued",
+    )?;
     let (mut m_cancel, dl_cancel) = db_request_state(&f, "rq-cancel")?;
     let now_c = f.clock.sample()?.monotonic_ns;
     assert_eq!(f.clock.sample()?.boot_session_id, boot0);
     success(f.store.cancel("rq-cancel"), "cancelled")?;
-    m_cancel = step_request(m_cancel, RequestStepOp::Cancel, now_c, dl_cancel);
+    m_cancel = step_request(
+        m_cancel,
+        RequestStepOp::Cancel,
+        BootEpochMatch::SameBoot,
+        now_c,
+        dl_cancel,
+    );
     assert_eq!(db_request_state(&f, "rq-cancel")?.0, m_cancel);
     assert_eq!(m_cancel, RequestState::Cancelled);
     code(f.store.cancel("rq-cancel"), "request_cancelled");
-    m_cancel = step_request(m_cancel, RequestStepOp::Cancel, now_c, dl_cancel);
+    m_cancel = step_request(
+        m_cancel,
+        RequestStepOp::Cancel,
+        BootEpochMatch::SameBoot,
+        now_c,
+        dl_cancel,
+    );
     assert_eq!(db_request_state(&f, "rq-cancel")?.0, m_cancel);
 
     // Path 2: Queued -> Promote -> Leased -> Release -> Released, then terminal absorption.
-    success(f.store.acquire(input("rq-promote", "qa.req-seam", true)), "queued")?;
+    success(
+        f.store.acquire(input("rq-promote", "qa.req-seam", true)?),
+        "queued",
+    )?;
     let (mut m_prom, dl_prom) = db_request_state(&f, "rq-promote")?;
     let now_p = f.clock.sample()?.monotonic_ns;
     success(f.store.release(&hold_lid), "released")?;
-    m_prom = step_request(m_prom, RequestStepOp::Promote, now_p, dl_prom);
+    m_prom = step_request(
+        m_prom,
+        RequestStepOp::Promote,
+        BootEpochMatch::SameBoot,
+        now_p,
+        dl_prom,
+    );
     assert_eq!(db_request_state(&f, "rq-promote")?.0, m_prom);
     assert_eq!(m_prom, RequestState::Leased);
     let prom_st = success(f.store.status(Some("rq-promote"), None), "leased")?;
     let prom_lid = lease_id(&prom_st)?;
     let (_, prom_he) = db_lease_state(&f, &prom_lid)?;
     success(f.store.release(&prom_lid), "released")?;
-    m_prom = step_request(m_prom, RequestStepOp::Release, now_p, prom_he);
+    m_prom = step_request(
+        m_prom,
+        RequestStepOp::Release,
+        BootEpochMatch::SameBoot,
+        now_p,
+        prom_he,
+    );
     assert_eq!(db_request_state(&f, "rq-promote")?.0, m_prom);
     assert_eq!(m_prom, RequestState::Released);
     code(f.store.cancel("rq-promote"), "request_not_cancellable");
-    m_prom = step_request(m_prom, RequestStepOp::Cancel, now_p, prom_he);
+    m_prom = step_request(
+        m_prom,
+        RequestStepOp::Cancel,
+        BootEpochMatch::SameBoot,
+        now_p,
+        prom_he,
+    );
     assert_eq!(db_request_state(&f, "rq-promote")?.0, m_prom);
 
     // Path 3: Direct `cancel` AT exact inclusive wait deadline (`now == wait_deadline`) -> TimedOut.
-    let mut hold2_in = input("rq-hold2", "qa.req-seam", false);
-    hold2_in.duration_ns = 120 * SECOND;
+    let mut hold2_in = input("rq-hold2", "qa.req-seam", false)?;
+    hold2_in.duration_ns = pos(120 * SECOND)?;
     let hold2 = success(f.store.acquire(hold2_in), "granted")?;
     let hold2_lid = lease_id(&hold2)?;
-    let mut to_in = input("rq-cancel-at-dl", "qa.req-seam", true);
-    to_in.wait_timeout_ns = Some(5 * SECOND);
+    let mut to_in = input("rq-cancel-at-dl", "qa.req-seam", true)?;
+    to_in.wait_spec = WaitSpec::Wait(pos(5 * SECOND)?);
     success(f.store.acquire(to_in), "queued")?;
     let (mut m_to, dl_to) = db_request_state(&f, "rq-cancel-at-dl")?;
     f.clock.advance(5 * SECOND)?;
     let now_to = f.clock.sample()?.monotonic_ns;
     assert_eq!(now_to, dl_to);
     code(f.store.cancel("rq-cancel-at-dl"), "request_timed_out");
-    m_to = step_request(m_to, RequestStepOp::Cancel, now_to, dl_to);
+    m_to = step_request(
+        m_to,
+        RequestStepOp::Cancel,
+        BootEpochMatch::SameBoot,
+        now_to,
+        dl_to,
+    );
     assert_eq!(db_request_state(&f, "rq-cancel-at-dl")?.0, m_to);
     assert_eq!(m_to, RequestState::TimedOut);
     success(f.store.release(&hold2_lid), "released")?;
-    m_to = step_request(m_to, RequestStepOp::Promote, now_to, dl_to);
+    m_to = step_request(
+        m_to,
+        RequestStepOp::Promote,
+        BootEpochMatch::SameBoot,
+        now_to,
+        dl_to,
+    );
     assert_eq!(db_request_state(&f, "rq-cancel-at-dl")?.0, m_to);
 
     // Path 4: Leased -> Evicted and Leased -> Expired match step_request.
-    let g_ev = success(f.store.acquire(input("rq-evict", "qa.req-seam", false)), "granted")?;
+    let g_ev = success(
+        f.store.acquire(input("rq-evict", "qa.req-seam", false)?),
+        "granted",
+    )?;
     let lid_ev = lease_id(&g_ev)?;
     let (mut m_ev, _) = db_request_state(&f, "rq-evict")?;
     let (_, he_ev) = db_lease_state(&f, &lid_ev)?;
     let now_ev = f.clock.sample()?.monotonic_ns;
     success(f.store.evict(&lid_ev, "operator", "seam-evict"), "evicted")?;
-    m_ev = step_request(m_ev, RequestStepOp::Evict, now_ev, he_ev);
+    m_ev = step_request(
+        m_ev,
+        RequestStepOp::Evict,
+        BootEpochMatch::SameBoot,
+        now_ev,
+        he_ev,
+    );
     assert_eq!(db_request_state(&f, "rq-evict")?.0, m_ev);
     assert_eq!(m_ev, RequestState::Evicted);
 
-    let g_ex = success(f.store.acquire(input("rq-expire", "qa.req-seam", false)), "granted")?;
+    let g_ex = success(
+        f.store.acquire(input("rq-expire", "qa.req-seam", false)?),
+        "granted",
+    )?;
     let lid_ex = lease_id(&g_ex)?;
     let (mut m_ex, _) = db_request_state(&f, "rq-expire")?;
     let (_, he_ex) = db_lease_state(&f, &lid_ex)?;
     f.clock.advance(10 * SECOND)?;
     let now_ex = f.clock.sample()?.monotonic_ns;
     f.store.run_scheduler_pass()?;
-    m_ex = step_request(m_ex, RequestStepOp::Expire, now_ex, he_ex);
+    m_ex = step_request(
+        m_ex,
+        RequestStepOp::Expire,
+        BootEpochMatch::SameBoot,
+        now_ex,
+        he_ex,
+    );
     assert_eq!(db_request_state(&f, "rq-expire")?.0, m_ex);
     assert_eq!(m_ex, RequestState::Expired);
 
     // Path 5: Refused request stays Refused and replays its exact stored refusal code on cancel.
-    let mut bad_dur = input("rq-refused", "qa.req-seam", false);
-    bad_dur.duration_ns = haligward_lease_core::DEFAULT_MAX_LEASE_NS + 1;
+    let mut bad_dur = input("rq-refused", "qa.req-seam", false)?;
+    bad_dur.duration_ns = pos(haligward_lease_core::DEFAULT_MAX_LEASE_NS + 1)?;
     code(f.store.acquire(bad_dur), "duration_exceeds_max");
     let (mut m_ref, _) = db_request_state(&f, "rq-refused")?;
     assert_eq!(m_ref, RequestState::Refused);
     code(f.store.cancel("rq-refused"), "duration_exceeds_max");
-    m_ref = step_request(m_ref, RequestStepOp::Cancel, now_ex, 0);
+    m_ref = step_request(
+        m_ref,
+        RequestStepOp::Cancel,
+        BootEpochMatch::SameBoot,
+        now_ex,
+        0,
+    );
     assert_eq!(db_request_state(&f, "rq-refused")?.0, m_ref);
     assert_eq!(m_ref, RequestState::Refused);
 
-    // Path 6: Boot-change precondition boundary (HL-CORE-006): reboot times out a Queued request
-    //         before its numeric wait deadline, outside same-boot `step_request` scope.
-    let mut hold3_in = input("rq-hold3", "qa.req-seam", false);
-    hold3_in.duration_ns = 120 * SECOND;
+    // Path 6: Boot-change epoch mismatch (HL-CORE-006): reboot times out a Queued request
+    //         before its numeric wait deadline, matching `step_request(..., BootChanged, ...)`.
+    let mut hold3_in = input("rq-hold3", "qa.req-seam", false)?;
+    hold3_in.duration_ns = pos(120 * SECOND)?;
     success(f.store.acquire(hold3_in), "granted")?;
-    success(f.store.acquire(input("rq-boot-wait", "qa.req-seam", true)), "queued")?;
+    success(
+        f.store.acquire(input("rq-boot-wait", "qa.req-seam", true)?),
+        "queued",
+    )?;
     let (m_bw, dl_bw) = db_request_state(&f, "rq-boot-wait")?;
     let now_bw = f.clock.sample()?.monotonic_ns;
     assert!(now_bw < dl_bw);
-    assert_eq!(step_request(m_bw, RequestStepOp::TimeoutCheck, now_bw, dl_bw), RequestState::Queued);
+    assert_eq!(
+        step_request(
+            m_bw,
+            RequestStepOp::TimeoutCheck,
+            BootEpochMatch::SameBoot,
+            now_bw,
+            dl_bw
+        ),
+        RequestState::Queued
+    );
     f.clock.reboot()?;
+    let now_bw_reboot = f.clock.sample()?.monotonic_ns;
     f.store.run_scheduler_pass()?;
-    assert_eq!(db_request_state(&f, "rq-boot-wait")?.0, RequestState::TimedOut);
+    assert_eq!(
+        db_request_state(&f, "rq-boot-wait")?.0,
+        step_request(
+            m_bw,
+            RequestStepOp::TimeoutCheck,
+            BootEpochMatch::BootChanged,
+            now_bw_reboot,
+            dl_bw
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn seam_coupled_fsm_matches_live_server_transitions() -> TestResult {
+    use haligward_lease_core::{
+        BootEpochMatch, CoreError, LeaseState, LeaseStepOp, PoolMode, RequestState, RequestStepOp,
+        ResourceSnapshot, ResourceState, end_resource_lease, grant_resource, step_lease,
+        step_request,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CoupledTuple {
+        resource: ResourceSnapshot,
+        lease_state: LeaseState,
+        lease_token: i64,
+        lease_boot: BootEpochMatch,
+        request_state: RequestState,
+    }
+
+    fn parse_res_state(name: &str) -> TestResult<ResourceState> {
+        match name {
+            "available" => Ok(ResourceState::Available),
+            "leased" => Ok(ResourceState::Leased),
+            "disabled" => Ok(ResourceState::Disabled),
+            "cleanup_pending" => Ok(ResourceState::CleanupPending),
+            "quarantined" => Ok(ResourceState::Quarantined),
+            other => Err(format!("unexpected resource state: {other}").into()),
+        }
+    }
+
+    fn db_resource(f: &Fixture, rid: &str) -> TestResult<ResourceSnapshot> {
+        let (mode, state, token): (String, String, i64) = f.db()?.query_row(
+            "SELECT p.mode, r.state, r.fencing_token FROM resources r JOIN pools p ON p.tag=r.tag WHERE r.id=?",
+            [rid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(ResourceSnapshot {
+            mode: if mode == "command" {
+                PoolMode::Command
+            } else {
+                PoolMode::Manual
+            },
+            state: parse_res_state(&state)?,
+            fencing_token: token,
+        })
+    }
+
+    fn db_coupled(
+        f: &Fixture,
+        resource_id: &str,
+        lease_id: &str,
+        request_id: &str,
+    ) -> TestResult<(CoupledTuple, i64)> {
+        let resource = db_resource(f, resource_id)?;
+        let (l_state, l_token, l_boot, hard_end): (String, i64, String, i64) = f.db()?.query_row(
+            "SELECT state, fencing_token, boot_session_id, hard_end_monotonic_ns FROM leases WHERE id=?",
+            [lease_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let current_boot = f.clock.sample()?.boot_session_id;
+        let lease_boot = if l_boot == current_boot {
+            BootEpochMatch::SameBoot
+        } else {
+            BootEpochMatch::BootChanged
+        };
+        let (request_state, _) = db_request_state(f, request_id)?;
+        Ok((
+            CoupledTuple {
+                resource,
+                lease_state: parse_core_lease_state(&l_state)?,
+                lease_token: l_token,
+                lease_boot,
+                request_state,
+            },
+            hard_end,
+        ))
+    }
+
+    fn coupled_valid(t: CoupledTuple) -> bool {
+        let paired = match t.lease_state {
+            LeaseState::Active => RequestState::Leased,
+            LeaseState::Released => RequestState::Released,
+            LeaseState::Expired => RequestState::Expired,
+            LeaseState::Evicted => RequestState::Evicted,
+        };
+        let owns = (t.lease_state == LeaseState::Active)
+            == (t.resource.state == ResourceState::Leased
+                && t.request_state == RequestState::Leased
+                && t.lease_token == t.resource.fencing_token
+                && t.lease_token >= 1);
+        t.request_state == paired && t.lease_token <= t.resource.fencing_token && owns
+    }
+
+    fn coupled_step(
+        cur: CoupledTuple,
+        op: LeaseStepOp,
+        now: i64,
+        deadline: i64,
+    ) -> Result<CoupledTuple, CoreError> {
+        let req_op = match op {
+            LeaseStepOp::ExpireCheck => RequestStepOp::Expire,
+            LeaseStepOp::Release => RequestStepOp::Release,
+            LeaseStepOp::Evict => RequestStepOp::Evict,
+        };
+        let next_lease = step_lease(cur.lease_state, op, cur.lease_boot, now, deadline);
+        let next_req = step_request(cur.request_state, req_op, cur.lease_boot, now, deadline);
+        let next = CoupledTuple {
+            lease_state: next_lease,
+            request_state: next_req,
+            ..cur
+        };
+        match (cur.lease_state, next_lease) {
+            (LeaseState::Active, LeaseState::Active) => Ok(next),
+            (LeaseState::Active, _) => Ok(CoupledTuple {
+                resource: end_resource_lease(cur.resource)?,
+                ..next
+            }),
+            _ => Ok(next),
+        }
+    }
+
+    let f = Fixture::new()?;
+    f.add("qa.coupled", "res-c1")?;
+    let initial_res = db_resource(&f, "res-c1")?;
+    assert_eq!(
+        initial_res,
+        ResourceSnapshot {
+            mode: PoolMode::Manual,
+            state: ResourceState::Available,
+            fencing_token: 0,
+        }
+    );
+
+    // Phase 1: Grant generation 1 — coupled tuple must match core `grant_resource`.
+    let g1 = success(
+        f.store.acquire(input("coupled-g1", "qa.coupled", false)?),
+        "granted",
+    )?;
+    let lid1 = lease_id(&g1)?;
+    let expected_r1 = grant_resource(initial_res).map_err(|e| format!("{e:?}"))?;
+    let (mut m1, he1) = db_coupled(&f, "res-c1", &lid1, "coupled-g1")?;
+    assert_eq!(
+        m1,
+        CoupledTuple {
+            resource: expected_r1,
+            lease_state: LeaseState::Active,
+            lease_token: 1,
+            lease_boot: BootEpochMatch::SameBoot,
+            request_state: RequestState::Leased,
+        }
+    );
+    assert!(coupled_valid(m1));
+
+    // Phase 2: Refusal while leased leaves active generation 1 untouched and records Refused request.
+    code(
+        f.store
+            .acquire(input("coupled-refused", "qa.coupled", false)?),
+        "no_wait_busy",
+    );
+    assert_eq!(
+        db_request_state(&f, "coupled-refused")?.0,
+        RequestState::Refused
+    );
+    assert_eq!(
+        grant_resource(m1.resource),
+        Err(CoreError::InvalidTransition)
+    );
+    code(
+        f.store
+            .set_resource("resource.disable", "res-c1", false, "operator"),
+        "invalid_transition",
+    );
+    assert_eq!(db_coupled(&f, "res-c1", &lid1, "coupled-g1")?.0, m1);
+
+    // Phase 3: Renewal keeps generation 1 active; Release terminates coupled tuple & frees resource.
+    f.clock.advance(2 * SECOND)?;
+    success(f.store.renew(&lid1, 10 * SECOND, Some("holder")), "renewed")?;
+    let (m1_after_renew, he1_renewed) = db_coupled(&f, "res-c1", &lid1, "coupled-g1")?;
+    assert_eq!(m1_after_renew, m1);
+    assert!(he1_renewed > he1);
+
+    let now1 = f.clock.sample()?.monotonic_ns;
+    success(f.store.release(&lid1), "released")?;
+    m1 = coupled_step(m1, LeaseStepOp::Release, now1, he1_renewed)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(db_coupled(&f, "res-c1", &lid1, "coupled-g1")?.0, m1);
+    assert!(coupled_valid(m1));
+    assert_eq!(m1.resource.state, ResourceState::Available);
+    assert_eq!(m1.lease_state, LeaseState::Released);
+    assert_eq!(m1.request_state, RequestState::Released);
+    // Post-terminal Evict/ExpireCheck preserve terminal generation 1 identically.
+    success(f.store.evict(&lid1, "operator", "post-release"), "released")?;
+    m1 = coupled_step(m1, LeaseStepOp::Evict, now1, he1_renewed).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(db_coupled(&f, "res-c1", &lid1, "coupled-g1")?.0, m1);
+
+    // Phase 4: Generation 2 Evict, then Generation 3 Reboot expiry before deadline.
+    let db_ended_resource_state = |lid: &str| -> TestResult<Option<String>> {
+        Ok(f.db()?.query_row(
+            "SELECT ended_resource_state FROM leases WHERE id=?",
+            [lid],
+            |r| r.get(0),
+        )?)
+    };
+    assert_eq!(db_ended_resource_state(&lid1)?.as_deref(), Some("available"));
+
+    let g2 = success(
+        f.store.acquire(input("coupled-g2", "qa.coupled", false)?),
+        "granted",
+    )?;
+    let lid2 = lease_id(&g2)?;
+    let expected_r2 = grant_resource(m1.resource).map_err(|e| format!("{e:?}"))?;
+    let (mut m2, he2) = db_coupled(&f, "res-c1", &lid2, "coupled-g2")?;
+    assert_eq!(
+        m2,
+        CoupledTuple {
+            resource: expected_r2,
+            lease_state: LeaseState::Active,
+            lease_token: 2,
+            lease_boot: BootEpochMatch::SameBoot,
+            request_state: RequestState::Leased,
+        }
+    );
+    assert!(coupled_valid(m2));
+    let now2 = f.clock.sample()?.monotonic_ns;
+    success(f.store.evict(&lid2, "operator", "reclaim"), "evicted")?;
+    m2 = coupled_step(m2, LeaseStepOp::Evict, now2, he2).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(db_coupled(&f, "res-c1", &lid2, "coupled-g2")?.0, m2);
+    assert!(coupled_valid(m2));
+    assert_eq!(m2.lease_state, LeaseState::Evicted);
+    assert_eq!(m2.request_state, RequestState::Evicted);
+    assert_eq!(db_ended_resource_state(&lid2)?.as_deref(), Some("available"));
+
+    let g3 = success(
+        f.store.acquire(input("coupled-g3", "qa.coupled", false)?),
+        "granted",
+    )?;
+    let lid3 = lease_id(&g3)?;
+    let expected_r3 = grant_resource(m2.resource).map_err(|e| format!("{e:?}"))?;
+    let (m3_before_reboot, he3) = db_coupled(&f, "res-c1", &lid3, "coupled-g3")?;
+    assert_eq!(
+        m3_before_reboot,
+        CoupledTuple {
+            resource: expected_r3,
+            lease_state: LeaseState::Active,
+            lease_token: 3,
+            lease_boot: BootEpochMatch::SameBoot,
+            request_state: RequestState::Leased,
+        }
+    );
+    assert!(coupled_valid(m3_before_reboot));
+    f.clock.reboot()?;
+    let now3_reboot = f.clock.sample()?.monotonic_ns;
+    assert!(now3_reboot < he3);
+    // Independently observe BootChanged from live DB vs rebooted clock BEFORE sweeping.
+    let (m3_observed_reboot, _) = db_coupled(&f, "res-c1", &lid3, "coupled-g3")?;
+    assert_eq!(
+        m3_observed_reboot,
+        CoupledTuple {
+            resource: expected_r3,
+            lease_state: LeaseState::Active,
+            lease_token: 3,
+            lease_boot: BootEpochMatch::BootChanged,
+            request_state: RequestState::Leased,
+        }
+    );
+    f.store.run_scheduler_pass()?;
+    let m3 = coupled_step(m3_observed_reboot, LeaseStepOp::ExpireCheck, now3_reboot, he3)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(db_coupled(&f, "res-c1", &lid3, "coupled-g3")?.0, m3);
+    assert!(coupled_valid(m3));
+    assert_eq!(m3.resource.state, ResourceState::Available);
+    assert_eq!(m3.lease_state, LeaseState::Expired);
+    assert_eq!(m3.request_state, RequestState::Expired);
+    assert_eq!(db_ended_resource_state(&lid3)?.as_deref(), Some("available"));
+
+    // Phase 5: Subsequent grant after reboot increments fencing token to 4 while preserving
+    //          all prior terminal generations (1=Released, 2=Evicted, 3=Expired) immutably,
+    //          including their boot epochs and persisted terminal resource states.
+    let g4 = success(
+        f.store.acquire(input("coupled-g4", "qa.coupled", false)?),
+        "granted",
+    )?;
+    let lid4 = lease_id(&g4)?;
+    let expected_r4 = grant_resource(m3.resource).map_err(|e| format!("{e:?}"))?;
+    let (mut m4, he4) = db_coupled(&f, "res-c1", &lid4, "coupled-g4")?;
+    assert_eq!(
+        m4,
+        CoupledTuple {
+            resource: expected_r4,
+            lease_state: LeaseState::Active,
+            lease_token: 4,
+            lease_boot: BootEpochMatch::SameBoot,
+            request_state: RequestState::Leased,
+        }
+    );
+    assert!(coupled_valid(m4));
+
+    let (prior1, _) = db_coupled(&f, "res-c1", &lid1, "coupled-g1")?;
+    let (prior2, _) = db_coupled(&f, "res-c1", &lid2, "coupled-g2")?;
+    let (prior3, _) = db_coupled(&f, "res-c1", &lid3, "coupled-g3")?;
+    assert_eq!(
+        prior1,
+        CoupledTuple {
+            resource: expected_r4,
+            lease_state: LeaseState::Released,
+            lease_token: 1,
+            lease_boot: BootEpochMatch::BootChanged,
+            request_state: RequestState::Released,
+        }
+    );
+    assert_eq!(
+        prior2,
+        CoupledTuple {
+            resource: expected_r4,
+            lease_state: LeaseState::Evicted,
+            lease_token: 2,
+            lease_boot: BootEpochMatch::BootChanged,
+            request_state: RequestState::Evicted,
+        }
+    );
+    assert_eq!(
+        prior3,
+        CoupledTuple {
+            resource: expected_r4,
+            lease_state: LeaseState::Expired,
+            lease_token: 3,
+            lease_boot: BootEpochMatch::BootChanged,
+            request_state: RequestState::Expired,
+        }
+    );
+    assert_eq!(db_ended_resource_state(&lid1)?.as_deref(), Some("available"));
+    assert_eq!(db_ended_resource_state(&lid2)?.as_deref(), Some("available"));
+    assert_eq!(db_ended_resource_state(&lid3)?.as_deref(), Some("available"));
+
+    let now4 = f.clock.sample()?.monotonic_ns;
+    success(f.store.release(&lid4), "released")?;
+    m4 = coupled_step(m4, LeaseStepOp::Release, now4, he4).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(db_coupled(&f, "res-c1", &lid4, "coupled-g4")?.0, m4);
+    assert!(coupled_valid(m4));
+    assert_eq!(db_ended_resource_state(&lid4)?.as_deref(), Some("available"));
+    Ok(())
+}
+
+#[test]
+fn same_class_waiting_blocks_direct_acquire_across_class_tags() -> TestResult {
+    // Two manual pools in the same `go-test` class (class max_active=1 by default;
+    // raise pool resources so tag B has a free slot while tag A has an older waiter).
+    let f = Fixture::new()?;
+    success(
+        f.store
+            .add_resource_with_class("qa.go-a", Some("go-test"), "res-a", "manual", "operator"),
+        "added",
+    )?;
+    success(
+        f.store
+            .add_resource_with_class("qa.go-b", Some("go-test"), "res-b", "manual", "operator"),
+        "added",
+    )?;
+    // Raise go-test class max_active to 2 so class capacity is NOT the blocker —
+    // ONLY same_class_waiting blocks a direct acquire on qa.go-b.
+    f.db()?.execute(
+        "UPDATE lease_classes SET max_active=2 WHERE class='go-test'",
+        [],
+    )?;
+    // Acquire tag A's only slot, then enqueue a second waiter on tag A.
+    let hold_a = success(
+        f.store.acquire(input("hold-a", "qa.go-a", false)?),
+        "granted",
+    )?;
+    let hold_a_lid = lease_id(&hold_a)?;
+    success(f.store.acquire(input("wait-a", "qa.go-a", true)?), "queued")?;
+
+    // Tag B has a free resource (`res-b`) and class active=1 < class max_active=2,
+    // yet an older same-class waiter (`wait-a`) is queued on tag A -> direct acquire MUST queue!
+    code(
+        f.store.acquire(input("nowait-b", "qa.go-b", false)?),
+        "no_wait_busy",
+    );
+    success(f.store.acquire(input("wait-b", "qa.go-b", true)?), "queued")?;
+
+    // Releasing tag A's holder promotes `wait-a` first, then `wait-b` in strict class FIFO order.
+    let base_len = promoted_audit_order(&f)?.len();
+    success(f.store.release(&hold_a_lid), "released")?;
+    let promoted = &promoted_audit_order(&f)?[base_len..];
+    assert_eq!(promoted, ["wait-a", "wait-b"]);
+    Ok(())
+}
+
+#[test]
+fn disable_if_saturated_handles_legacy_oversized_resource_id() -> TestResult {
+    let f = Fixture::new()?;
+    f.add("qa.legacy-sat", "res-ok")?;
+    let oversized_id = "r".repeat(140);
+    let now = "2026-01-01T00:00:00.000000000Z";
+    f.db()?.execute(
+        "INSERT INTO resources VALUES(?,'qa.legacy-sat','available',?,?,?)",
+        rusqlite::params![oversized_id, i64::MAX, now, now],
+    )?;
+    f.store.run_scheduler_pass()?;
+    let state: String = f.db()?.query_row(
+        "SELECT state FROM resources WHERE id=?",
+        [&oversized_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "disabled");
+    let (cause, cause_ref_id): (Option<String>, Option<String>) = f.db()?.query_row(
+        "SELECT cause, cause_ref_id FROM audit WHERE target_id=? AND to_state='disabled'",
+        [&oversized_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(cause.as_deref(), Some("exhaustion"));
+    assert_eq!(cause_ref_id, None);
+    Ok(())
+}
+
+#[test]
+fn acquire_and_add_resource_enforce_128_byte_tag_and_resource_id_bounds() -> TestResult {
+    let f = Fixture::new()?;
+    let tag128 = "t".repeat(128);
+    let tag129 = "t".repeat(129);
+    let res128 = "r".repeat(128);
+    let res129 = "r".repeat(129);
+    success(
+        f.store
+            .add_resource_with_class(&tag128, None, &res128, "manual", "operator"),
+        "added",
+    )?;
+    code(
+        f.store
+            .add_resource_with_class(&tag129, None, "res-1", "manual", "operator"),
+        "invalid_tag",
+    );
+    code(
+        f.store
+            .add_resource_with_class(&tag128, None, &res129, "manual", "operator"),
+        "invalid_resource_id",
+    );
+    success(f.store.acquire(input("req-128", &tag128, false)?), "granted")?;
+    assert_eq!(
+        AcquireInput::parse(
+            "req-129",
+            "holder",
+            &tag129,
+            10 * SECOND,
+            "no_wait",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .err(),
+        Some("invalid_tag")
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_target_rbac_enforces_tier_isolation() -> TestResult {
+    use haligward_lease_core::LeaseAction;
+    use haligward_lease_wire::{
+        AuthRole, AuthTarget, Grant, Identity, PrincipalKind, authorize_identity,
+    };
+    let make_id = |sub: &str| Identity {
+        iss: "haligward-lease-auth-stub".to_owned(),
+        sub: sub.to_owned(),
+        kind: PrincipalKind::Agent,
+        role_profile: String::new(),
+        execution: String::new(),
+        supervisor: String::new(),
+        host: String::new(),
+        iat: 1,
+        exp: 1000,
+        jti: String::new(),
+    };
+    let grants = vec![
+        Grant {
+            subject: "w".to_owned(),
+            role: AuthRole::Watcher,
+            scope: "*".to_owned(),
+            granted_by: "boot".to_owned(),
+            created_at: String::new(),
+        },
+        Grant {
+            subject: "c".to_owned(),
+            role: AuthRole::Consumer,
+            scope: "*".to_owned(),
+            granted_by: "boot".to_owned(),
+            created_at: String::new(),
+        },
+        Grant {
+            subject: "a".to_owned(),
+            role: AuthRole::Admin,
+            scope: "*".to_owned(),
+            granted_by: "boot".to_owned(),
+            created_at: String::new(),
+        },
+    ];
+    let missing = |action: LeaseAction| AuthTarget {
+        action,
+        target_tag: "",
+        target_found: false,
+        owner_sub: "",
+    };
+    let w = make_id("w");
+    let c = make_id("c");
+    let a = make_id("a");
+    // Global watcher: allowed on missing read targets, denied on missing consumer/admin mutations.
+    assert!(authorize_identity(
+        &w,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseStatus)
+    ));
+    assert!(authorize_identity(
+        &w,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::EvictionList)
+    ));
+    assert!(!authorize_identity(
+        &w,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseRelease)
+    ));
+    assert!(!authorize_identity(
+        &w,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseEvict)
+    ));
+    assert!(!authorize_identity(
+        &w,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::ResourceDisable)
+    ));
+    // Global consumer: allowed on missing consumer/read targets, denied on missing admin mutations.
+    assert!(authorize_identity(
+        &c,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseRelease)
+    ));
+    assert!(authorize_identity(
+        &c,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseCancel)
+    ));
+    assert!(!authorize_identity(
+        &c,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseEvict)
+    ));
+    assert!(!authorize_identity(
+        &c,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::ResourceDisable)
+    ));
+    // Global admin: allowed on all missing targets so handlers can return canonical unknown_*.
+    assert!(authorize_identity(
+        &a,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::ResourceDisable)
+    ));
+    assert!(authorize_identity(
+        &a,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseEvict)
+    ));
+    assert!(authorize_identity(
+        &a,
+        &grants,
+        false,
+        true,
+        missing(LeaseAction::LeaseRelease)
+    ));
     Ok(())
 }

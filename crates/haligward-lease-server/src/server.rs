@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use haligward_lease_wire::{WireResponse, valid_hook_name_or_clear, validate_subject_pattern};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -17,14 +18,128 @@ use crate::config::{AuthProviderMode, ServerConfig};
 use crate::eviction::EvictionDispatcher;
 use crate::protocol::{Protocol, auth_provider, refusal};
 use crate::store::Store;
-use crate::store_api::{LeaseStore, StoreError};
+use crate::store_api::{LeaseStore, StoreError, TerminalEvent};
 use crate::{http_server, tls, unix_server};
+
+/// Request work shares one budget across transports. Startup, scheduler passes,
+/// and eviction delivery run independently. Shutdown drains the entire budget.
+pub const MAX_BLOCKING_WORKERS: usize = 32;
+
+pub(crate) fn blocking_pool() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(MAX_BLOCKING_WORKERS))
+}
+
+pub(crate) async fn request_blocking<T: Send + 'static>(
+    blocking_permits: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(io::Error::other("daemon_unavailable")),
+        permit = blocking_permits.clone().acquire_owned() => permit.map_err(io::Error::other)?,
+    };
+    if cancel.is_cancelled() {
+        return Err(io::Error::other("daemon_unavailable"));
+    }
+    // Dropping the request future cannot stop a running blocking worker.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(io::Error::other)
+}
+
+/// Subscribe first so a terminal event cannot race the snapshot. Each snapshot
+/// (including lag recovery) is bounded independently of the asynchronous wait.
+pub(crate) async fn wait_for_terminal<S: LeaseStore>(
+    store: &Arc<S>,
+    id: &str,
+    permits: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> Result<TerminalEvent, &'static str> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    let mut events = store.subscribe_events();
+    loop {
+        let store = store.clone();
+        let request = id.to_owned();
+        let (event, queued) =
+            request_blocking(permits, cancel, move || store.event_snapshot(&request))
+                .await
+                .map_err(|_| {
+                    if cancel.is_cancelled() {
+                        "daemon_unavailable"
+                    } else {
+                        "storage_unavailable"
+                    }
+                })?
+                .map_err(|e| e.wire_code())?;
+        if let Some(event) = event {
+            return Ok(event);
+        }
+        if !queued {
+            return Err("result_unknown");
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("daemon_unavailable"),
+                event = events.recv() => match event {
+                    Ok(event) if event.request_id == id => return Ok(event),
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => break,
+                    Err(RecvError::Closed) => return Err("result_unknown"),
+                }
+            }
+        }
+    }
+}
+
+/// HTTP and in-process callers receive a single terminal response. Unix clients
+/// receive the queued response and a separate event on the same connection.
+pub(crate) async fn complete_wait<S: LeaseStore>(
+    store: &Arc<S>,
+    response: WireResponse,
+    permits: &Arc<Semaphore>,
+    cancel: &CancellationToken,
+) -> WireResponse {
+    if response.state != "queued" || !matches!(response.op.as_str(), "lease.acquire" | "lease.wait")
+    {
+        return response;
+    }
+    let id = response.request_id.as_deref().unwrap_or_default();
+    let event = match wait_for_terminal(store, id, permits, cancel).await {
+        Ok(event) => event,
+        Err(code) => return refusal(&response.op, id, code),
+    };
+    let code = if event.code.is_empty() {
+        match event
+            .data
+            .get("request")
+            .and_then(|r| r.get("state"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("released") => "lease_released",
+            Some("expired") => "lease_expired",
+            Some("evicted") => "lease_evicted",
+            _ => {
+                return WireResponse::ok(response.op, response.request_id, event.state, event.data);
+            }
+        }
+    } else {
+        &event.code
+    };
+    WireResponse::err(response.op, response.request_id, code, event.data)
+}
 
 /// Called after scheduler passes so a separate eviction dispatcher can drain durable jobs.
 pub type EvictionHook<S> = Arc<dyn Fn(&S) -> Result<(), StoreError> + Send + Sync>;
 
 pub struct Server<S: LeaseStore> {
     protocol: Arc<Protocol<S>>,
+    blocking_permits: Arc<Semaphore>,
     socket_path: PathBuf,
     http_addr: Option<SocketAddr>,
     cancel: CancellationToken,
@@ -32,13 +147,14 @@ pub struct Server<S: LeaseStore> {
     ownership: Option<unix_server::SocketOwnership>,
     eviction_hook: Option<EvictionHook<S>>,
     eviction_dispatcher: Option<Arc<EvictionDispatcher<S>>>,
-    started: bool,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl<S: LeaseStore> Server<S> {
     pub fn new(store: Arc<S>, config: ServerConfig) -> Self {
         Self {
             protocol: Arc::new(Protocol::new(store, config)),
+            blocking_permits: blocking_pool(),
             socket_path: PathBuf::new(),
             http_addr: None,
             cancel: CancellationToken::new(),
@@ -46,7 +162,7 @@ impl<S: LeaseStore> Server<S> {
             ownership: None,
             eviction_hook: None,
             eviction_dispatcher: None,
-            started: false,
+            runtime: None,
         }
     }
 
@@ -71,7 +187,7 @@ impl<S: LeaseStore> Server<S> {
 
     pub async fn start(&mut self) -> Result<(), StoreError> {
         tls::ensure_crypto_provider();
-        if self.started || self.cancel.is_cancelled() {
+        if self.runtime.is_some() || self.cancel.is_cancelled() {
             return Err(StoreError::InvalidRequest);
         }
         if nix::unistd::geteuid().is_root() {
@@ -154,13 +270,20 @@ impl<S: LeaseStore> Server<S> {
         self.http_addr = http_addr;
         let cancel = self.cancel.clone();
         let protocol = self.protocol.clone();
+        let permits = self.blocking_permits.clone();
         self.workers.push(tokio::spawn(async move {
-            let result = unix_server::serve(bound.listener, protocol, cancel.clone()).await;
+            let result =
+                unix_server::serve_with_permits(bound.listener, protocol, cancel.clone(), permits)
+                    .await;
             cancel.cancel();
             result
         }));
         if let Some(listener) = tcp {
-            let router = http_server::router(self.protocol.clone(), self.cancel.child_token());
+            let router = http_server::router_with_permits(
+                self.protocol.clone(),
+                self.cancel.child_token(),
+                self.blocking_permits.clone(),
+            );
             let cancel = self.cancel.clone();
             self.workers.push(tokio::spawn(async move {
                 let result = http_server::serve(listener, router, tls, cancel.clone()).await;
@@ -174,7 +297,7 @@ impl<S: LeaseStore> Server<S> {
             self.eviction_dispatcher.clone(),
             self.cancel.clone(),
         )));
-        self.started = true;
+        self.runtime = Some(tokio::runtime::Handle::current());
         Ok(())
     }
 
@@ -191,32 +314,67 @@ impl<S: LeaseStore> Server<S> {
         let protocol = self.protocol.clone();
         let bytes = bytes.to_vec();
         let bearer = bearer.to_owned();
-        let (response, malformed) = tokio::task::spawn_blocking(move || {
-            protocol.handle_authenticated_json(&bytes, &bearer, is_http)
-        })
-        .await
-        .unwrap_or_else(|_| (refusal("protocol", "", "storage_unavailable"), true));
+        let (response, malformed) =
+            request_blocking(&self.blocking_permits, &self.cancel, move || {
+                protocol.handle_authenticated_json(&bytes, &bearer, is_http)
+            })
+            .await
+            .unwrap_or_else(|_| (refusal("protocol", "", "storage_unavailable"), true));
         (
-            self.protocol.complete_wait(response, &self.cancel).await,
+            complete_wait(
+                &self.protocol.store,
+                response,
+                &self.blocking_permits,
+                &self.cancel,
+            )
+            .await,
             malformed,
         )
     }
 
-    pub async fn close(&mut self) -> Result<(), StoreError> {
+    fn cancel_workers(&self) {
         self.cancel.cancel();
         if let Some(dispatcher) = &self.eviction_dispatcher {
             dispatcher.cancel();
         }
+    }
+
+    pub async fn close(&mut self) -> Result<(), StoreError> {
+        self.cancel_workers();
+        Self::finish_shutdown(
+            &mut self.workers,
+            &mut self.eviction_dispatcher,
+            &self.blocking_permits,
+            &mut self.ownership,
+        )
+        .await
+    }
+
+    async fn finish_shutdown(
+        workers: &mut Vec<JoinHandle<io::Result<()>>>,
+        dispatcher: &mut Option<Arc<EvictionDispatcher<S>>>,
+        blocking_permits: &Semaphore,
+        ownership: &mut Option<unix_server::SocketOwnership>,
+    ) -> Result<(), StoreError> {
         let mut failed = false;
-        for worker in self.workers.drain(..) {
+        // Keep each handle until joined, even if the caller cancels close().
+        while let Some(worker) = workers.last_mut() {
             if !matches!(worker.await, Ok(Ok(()))) {
                 failed = true;
             }
+            workers.pop();
         }
-        if let Some(dispatcher) = self.eviction_dispatcher.take() {
-            dispatcher.stop().await;
+        if let Some(active) = dispatcher.as_ref() {
+            active.stop().await;
+            dispatcher.take();
         }
-        self.ownership.take();
+        // A disconnected stream can leave a blocking closure running after
+        // its listener has exited. The closure itself owns its request permit.
+        let _drained = blocking_permits
+            .acquire_many(MAX_BLOCKING_WORKERS as u32)
+            .await
+            .map_err(|_| StoreError::Startup("daemon_unavailable".to_owned()))?;
+        ownership.take();
         if failed {
             Err(StoreError::Startup("daemon_unavailable".to_owned()))
         } else {
@@ -290,15 +448,27 @@ impl Server<Store> {
         let protocol = Arc::new(Protocol::new(store, config));
         let cancel = CancellationToken::new();
         let mut workers = Vec::new();
+        let blocking_permits = blocking_pool();
+        let unix_permits = blocking_permits.clone();
         let unix_cancel = cancel.clone();
         let unix_proto = protocol.clone();
         workers.push(tokio::spawn(async move {
-            let result = unix_server::serve(bound.listener, unix_proto, unix_cancel.clone()).await;
+            let result = unix_server::serve_with_permits(
+                bound.listener,
+                unix_proto,
+                unix_cancel.clone(),
+                unix_permits,
+            )
+            .await;
             unix_cancel.cancel();
             result
         }));
         if let Some(listener) = tcp {
-            let router = http_server::router(protocol.clone(), cancel.child_token());
+            let router = http_server::router_with_permits(
+                protocol.clone(),
+                cancel.child_token(),
+                blocking_permits.clone(),
+            );
             let http_cancel = cancel.clone();
             workers.push(tokio::spawn(async move {
                 let result = http_server::serve(listener, router, tls, http_cancel.clone()).await;
@@ -314,6 +484,7 @@ impl Server<Store> {
         )));
         Ok(Self {
             protocol,
+            blocking_permits,
             socket_path,
             http_addr,
             cancel,
@@ -321,7 +492,7 @@ impl Server<Store> {
             ownership: Some(bound.ownership),
             eviction_hook: None,
             eviction_dispatcher: Some(dispatcher),
-            started: true,
+            runtime: Some(tokio::runtime::Handle::current()),
         })
     }
 }
@@ -386,31 +557,31 @@ fn parse_bootstrap_admins(config: &ServerConfig) -> Result<Vec<String>, StoreErr
 
 impl<S: LeaseStore> Drop for Server<S> {
     fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(dispatcher) = &self.eviction_dispatcher {
-            dispatcher.cancel();
+        self.cancel_workers();
+        if self.ownership.is_none() && self.eviction_dispatcher.is_none() {
+            return;
         }
-        let workers = std::mem::take(&mut self.workers);
-        let dispatcher = self.eviction_dispatcher.take();
-        let ownership = self.ownership.take();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            // Retain socket ownership until listeners, scheduler, and eviction tasks have stopped.
-            runtime.spawn(async move {
-                for worker in workers {
-                    let _ = worker.await;
-                }
-                if let Some(dispatcher) = dispatcher {
-                    dispatcher.stop().await;
-                }
-                drop(ownership);
-            });
-        } else {
-            for worker in workers {
-                worker.abort();
-            }
-            drop(dispatcher);
-            drop(ownership);
-        }
+        let Some(runtime) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return;
+        };
+        let mut workers = std::mem::take(&mut self.workers);
+        let mut dispatcher = self.eviction_dispatcher.take();
+        let mut ownership = self.ownership.take();
+        let permits = self.blocking_permits.clone();
+        // Drop can run outside Tokio or during runtime shutdown. A detached
+        // thread can still poll joins and permits without blocking the executor.
+        std::thread::spawn(move || {
+            let _ = runtime.block_on(Self::finish_shutdown(
+                &mut workers,
+                &mut dispatcher,
+                &permits,
+                &mut ownership,
+            ));
+        });
     }
 }
 

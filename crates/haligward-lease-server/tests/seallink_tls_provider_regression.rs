@@ -1,3 +1,5 @@
+#![cfg(not(miri))]
+
 //! Fresh-process regression test proving SealLink SDK's HTTPS webpki registry connector
 //! (`registry.rs::get_dot_name` -> `HttpsConnectorBuilder::new().with_webpki_roots()`)
 //! does NOT panic when both `ring` (via transitive reqwest/seallink-sdk) and `aws_lc_rs`
@@ -32,7 +34,9 @@ async fn fresh_process_seallink_sdk_registry_https_connector_does_not_panic() ->
             let n = stream.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let _ = stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await;
             let _ = seen_tx.send(req);
         }

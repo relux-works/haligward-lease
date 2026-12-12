@@ -11,7 +11,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::OwnedFd,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
 use zeroize::Zeroizing;
@@ -82,7 +82,11 @@ fn read_key_file(
     if !meta.is_file() {
         return Err(AuthStubError::InvalidKey);
     }
-    if require_owner_only && (meta.permissions().mode() & 0o077 != 0) {
+    if require_owner_only
+        && (!matches!(meta.mode() & 0o7777, 0o400 | 0o600)
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw())
+    {
         return Err(AuthStubError::InvalidKey);
     }
     let cap = usize::try_from(meta.len().min((MAX_KEY_FILE_BYTES + 1) as u64))
@@ -98,8 +102,7 @@ fn read_key_file(
 }
 
 /// Trim only trailing CR/LF. Leading/interior whitespace remains key material;
-/// an entirely whitespace secret or non-owner-only permissions (`mode & 0o077 != 0`)
-/// are always refused.
+/// private inputs must be singly linked, owned by the caller, and mode 0400 or 0600.
 pub fn load_hmac_secret_file(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>, AuthStubError> {
     let mut data = read_key_file(path.as_ref(), true)?;
     while matches!(data.last(), Some(b'\r' | b'\n')) {
@@ -136,24 +139,35 @@ pub fn load_ed25519_public_key_pem(path: impl AsRef<Path>) -> Result<VerifyingKe
     VerifyingKey::from_public_key_pem(pem_text(&data, "PUBLIC KEY")?).map_err(invalid_key)
 }
 
-/// Go-compatible `kid=path` / bare-path loader. The empty map key represents
-/// the kidless default key; pass it separately to `MultiKeyJwsVerifier::new`.
-pub fn load_ed25519_public_key_map(
-    entries: &[String],
-) -> Result<BTreeMap<String, VerifyingKey>, AuthStubError> {
+/// Kidless tokens use the default key exclusively. Named keys are case-sensitive.
+#[derive(Clone, Default)]
+pub struct Ed25519KeyRing {
+    pub default: Option<VerifyingKey>,
+    pub named: BTreeMap<String, VerifyingKey>,
+}
+
+/// Go-compatible `kid=path` / bare-path loader.
+pub fn load_ed25519_public_key_map(entries: &[String]) -> Result<Ed25519KeyRing, AuthStubError> {
     if entries.is_empty() {
         return Err(AuthStubError::InvalidKey);
     }
-    let mut keys = BTreeMap::new();
+    let mut keys = Ed25519KeyRing::default();
     for entry in entries {
-        let (kid, path) = match entry.split_once('=') {
-            Some((kid, path)) if validate_key_id(kid) => (kid, path),
-            _ => ("", entry.as_str()),
-        };
-        if keys.contains_key(kid) {
-            return Err(AuthStubError::InvalidKey);
+        match entry.split_once('=') {
+            Some((kid, path)) if validate_key_id(kid) => {
+                if keys.named.contains_key(kid) {
+                    return Err(AuthStubError::InvalidKey);
+                }
+                keys.named
+                    .insert(kid.to_owned(), load_ed25519_public_key_pem(path)?);
+            }
+            _ => {
+                if keys.default.is_some() {
+                    return Err(AuthStubError::InvalidKey);
+                }
+                keys.default = Some(load_ed25519_public_key_pem(entry)?);
+            }
         }
-        keys.insert(kid.to_owned(), load_ed25519_public_key_pem(path)?);
     }
     Ok(keys)
 }
@@ -170,13 +184,15 @@ struct PendingKey {
     dir: OwnedFd,
     temp_name: OsString,
     name: OsString,
-    published: bool,
+    // Keep the original inode alive until both publications finish.
+    file: File,
+    temp_exists: bool,
 }
 
 impl Drop for PendingKey {
     fn drop(&mut self) {
-        if !self.published {
-            let _ = unlinkat(&self.dir, &self.temp_name, AtFlags::empty());
+        if self.temp_exists {
+            let _ = self.unlink_if_ours(&self.temp_name);
         }
     }
 }
@@ -201,16 +217,16 @@ impl PendingKey {
             mode,
         )
         .map_err(invalid_key)?;
-        let pending = Self {
+        let mut pending = Self {
             dir,
             temp_name,
             name,
-            published: false,
+            file: File::from(fd),
+            temp_exists: true,
         };
-        rustix::fs::fchmod(&fd, mode).map_err(invalid_key)?;
-        let mut file = File::from(fd);
-        file.write_all(data).map_err(invalid_key)?;
-        file.sync_all().map_err(invalid_key)?;
+        rustix::fs::fchmod(&pending.file, mode).map_err(invalid_key)?;
+        pending.file.write_all(data).map_err(invalid_key)?;
+        pending.file.sync_all().map_err(invalid_key)?;
         Ok(pending)
     }
 
@@ -223,6 +239,21 @@ impl PendingKey {
         Ok(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino)
     }
 
+    fn unlink_if_ours(&self, name: &OsString) -> Result<(), AuthStubError> {
+        let original = fstat(&self.file).map_err(invalid_key)?;
+        let current =
+            rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(invalid_key)?;
+        if current.st_dev != original.st_dev || current.st_ino != original.st_ino {
+            return Err(AuthStubError::InvalidKey);
+        }
+        unlinkat(&self.dir, name, AtFlags::empty()).map_err(invalid_key)
+    }
+
+    fn rollback(&self) -> Result<(), AuthStubError> {
+        self.unlink_if_ours(&self.name)?;
+        fsync(&self.dir).map_err(invalid_key)
+    }
+
     fn publish(&mut self) -> Result<(), AuthStubError> {
         linkat(
             &self.dir,
@@ -232,9 +263,15 @@ impl PendingKey {
             AtFlags::empty(),
         )
         .map_err(invalid_key)?;
-        let _ = unlinkat(&self.dir, &self.temp_name, AtFlags::empty());
-        self.published = true;
-        fsync(&self.dir).map_err(invalid_key)?;
+        if self.unlink_if_ours(&self.temp_name).is_err() {
+            self.rollback()?;
+            return Err(AuthStubError::InvalidKey);
+        }
+        self.temp_exists = false;
+        if fsync(&self.dir).is_err() {
+            self.rollback()?;
+            return Err(AuthStubError::InvalidKey);
+        }
         Ok(())
     }
 }
@@ -272,7 +309,48 @@ pub fn write_ed25519_keypair_pem(
     if pending_private.same_target(&pending_public)? {
         return Err(AuthStubError::InvalidKey);
     }
-    pending_private.publish()?;
-    pending_public.publish()?;
+    publish_pair(&mut pending_private, &mut pending_public)
+}
+
+fn publish_pair(private: &mut PendingKey, public: &mut PendingKey) -> Result<(), AuthStubError> {
+    private.publish()?;
+    if let Err(error) = public.publish() {
+        private.rollback()?;
+        return Err(error);
+    }
     Ok(())
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn public_collision_rolls_back_only_our_private_key() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let private_path = dir.path().join("private");
+        let public_path = dir.path().join("public");
+        {
+            let mut private = PendingKey::prepare(&private_path, b"private", Mode::RUSR)?;
+            let mut public = PendingKey::prepare(&public_path, b"public", Mode::RUSR)?;
+            fs::write(&public_path, b"occupied")?;
+            assert_eq!(
+                publish_pair(&mut private, &mut public),
+                Err(AuthStubError::InvalidKey)
+            );
+        }
+        assert!(!private_path.try_exists()?);
+        assert_eq!(fs::read(&public_path)?, b"occupied");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        let mut private = PendingKey::prepare(&private_path, b"private", Mode::RUSR)?;
+        private.publish()?;
+        fs::remove_file(&private_path)?;
+        fs::write(&private_path, b"replacement")?;
+        assert_eq!(private.rollback(), Err(AuthStubError::InvalidKey));
+        assert_eq!(fs::read(&private_path)?, b"replacement");
+        Ok(())
+    }
 }

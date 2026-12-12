@@ -12,10 +12,12 @@ pub mod lease_fsm;
 pub mod policy;
 pub mod rbac;
 pub mod resource;
+pub mod scope;
 pub mod types;
 
 pub use lease_fsm::*;
 pub use policy::*;
 pub use rbac::*;
 pub use resource::*;
+pub use scope::*;
 pub use types::*;

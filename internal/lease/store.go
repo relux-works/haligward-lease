@@ -938,6 +938,11 @@ func auditIdentity(tx *sqlite.Tx, requestID *string) (requesterID, holderID any,
 }
 
 func insertAuditRow(tx *sqlite.Tx, sample Sample, operation, actorKind string, actorComponent, cause, causeRefKind, causeRefID, origin, requestID *string, requesterID, holderID any, legacyUnattributed int64, targetID *string, resultCode string, from, to *string) error {
+	// Legacy resource IDs can exceed the audit reference's byte limit. Keep
+	// the cause and full target ID even when the optional pair cannot fit.
+	if causeRefID == nil || len(*causeRefID) == 0 || len(*causeRefID) > 128 {
+		causeRefKind, causeRefID = nil, nil
+	}
 	_, err := tx.Exec(`INSERT INTO audit(at,operation,actor_kind,actor_component,cause,cause_ref_kind,cause_ref_id,origin,request_id,requester_id,holder_id,legacy_unattributed,target_id,result_code,from_state,to_state)
 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, timestamp(sample.Wall), operation, actorKind, nullableSQLString(actorComponent), nullableSQLString(cause), nullableSQLString(causeRefKind), nullableSQLString(causeRefID), nullableSQLString(origin), nullableSQLString(requestID), requesterID, holderID, legacyUnattributed, nullableSQLString(targetID), resultCode, nullableSQLString(from), nullableSQLString(to))
 	return err

@@ -1,9 +1,9 @@
 # SPEC-002: Pluggable Identity Verifier Contract, Opt-In Local JWS Auth Stub & Scoped Pool RBAC (admin, consumer, watcher)
 
-<!-- axiloom-spec-sync: key=SPEC-002 type=spec state=accepted rev_no=5 rev_id=rev_2y6ck3j5yq75wb3l4oe7psnzka -->
+<!-- axiloom-spec-sync: key=SPEC-002 type=spec state=accepted rev_no=9 rev_id=rev_6jynwalngmoqa3jcqegx5z6ikq -->
 
-> **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_2y6ck3j5yq75wb3l4oe7psnzka`)
-> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [FSPEC-001](./FSPEC-001.md), [SPEC-001](./SPEC-001.md)
+> **Key:** `SPEC-002` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r9` (`rev_6jynwalngmoqa3jcqegx5z6ikq`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md), [FSPEC-001](./FSPEC-001.md)
 > **Supports:** [CONF-002](./CONF-002.md), [SPEC-003](./SPEC-003.md), [SPEC-004](./SPEC-004.md)
 
 ## 1. Abstract, Scope & Non-Goals
@@ -81,11 +81,13 @@ type IdentityVerifier interface {
 | Operation(s) | Target Scope | Minimum Role | Additional Ownership / Special Guard |
 | --- | --- | --- | --- |
 | `rbac.grant`, `rbac.revoke`, `rbac.list` | Global (`*`) | `admin` | `rbac.revoke` refuses deleting the final `(role='admin', scope='*')` row (`invalid_transition`). |
-| `resource.add`, `resource.disable`, `resource.enable`, `resource.recover`, `pool.configure`, `lease.evict` | Target pool `tag` | `admin` | If target object not found, caller must hold global `admin` to reach `unknown_*` / syntax refusal (anti-enumeration). |
-| `lease.acquire`, `lease.wait` | Target pool `tag` | `consumer` (`admin` also allowed) | Missing `requester_id` auto-binds to `identity.sub`; mismatched `requester_id` fails `forbidden`; missing `notify_sanctuary_holder`/`supervisor` auto-populates from `identity.execution`/`supervisor`. |
-| `lease.renew`, `lease.cancel`, `lease.release` | Target pool `tag` | `consumer` or `admin` | `admin` allowed across holders; `consumer` allowed iff `ownerSub != "" && identity.sub == ownerSub`. |
+| `resource.add`, `resource.disable`, `resource.enable`, `resource.recover`, `pool.configure`, `lease.evict` | Target pool `tag` | `admin` | Found targets require `scoped_role == admin`. On missing target (`target_found == false`), caller MUST hold `global_role == admin` to reach `unknown_*` / syntax refusal; `watcher`/`consumer`/`none` receive `403 forbidden` (anti-enumeration). |
+| `lease.acquire`, `lease.wait` | Target pool `tag` | `consumer` (`admin` also allowed) | Missing `requester_id` auto-binds to `identity.sub`; mismatched `requester_id` fails `forbidden`; missing `notify_sanctuary_holder`/`supervisor` auto-populates from `identity.execution`/`supervisor`. On missing `lease.wait` target, requires `global_role in {admin, consumer}`. |
+| `lease.renew`, `lease.cancel`, `lease.release` | Target pool `tag` | `consumer` or `admin` | Found targets allow `admin` across holders or `consumer` iff `ownerSub != "" && identity.sub == ownerSub`. On missing target (`target_found == false`), requires `global_role in {admin, consumer}`; `watcher` or zero-global-role callers receive `403 forbidden`. |
 | `service.status`, `audit.list` | Global (`*`) | `watcher` | Any valid global role (`watcher`, `consumer`, `admin`) allowed. |
-| `queue.status`, `lease.status`, `eviction.list` | Target `tag` (if tag-scoped) or Global (`*`) | `watcher` | Class/unfiltered queries require global role; tag/lease/request lookups allow global OR tag-scoped role. |
+| `queue.status`, `lease.status`, `eviction.list` | Target `tag` (if tag-scoped) or Global (`*`) | `watcher` | Class/unfiltered queries require global role; found tag/lease/request lookups allow global OR tag-scoped role; missing `lease.status`/`eviction.list` target requires any non-`none` `global_role` (`admin`/`consumer`/`watcher`), else `403 forbidden`. |
+
+Pure scope/subject matching (`HL-RBAC-002`: `scope_matches_bytes`, `subject_matches_bytes`, `effective_role_step`) and role-tier missing-target authorization (`evaluate_rbac`) are implemented in `crates/haligward-lease-core` and formally proven in `FSPEC-001` / `PROOF-001`.
 
 ## 4. Closed Wire, CLI & Config Contract and Deterministic Refusal Codes
 

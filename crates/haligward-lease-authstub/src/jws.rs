@@ -14,6 +14,14 @@ pub const MAX_TOKEN_BYTES: usize = 8192;
 pub const MIN_HMAC_SECRET_BYTES: usize = 16;
 pub const RECOMMENDED_HMAC_SECRET_BYTES: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JwsAlg {
+    #[serde(rename = "EdDSA")]
+    EdDsa,
+    #[serde(rename = "HS256")]
+    Hs256,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SignOptions<'a> {
     /// `None` omits the header; an explicitly empty or invalid ID is rejected.
@@ -37,7 +45,7 @@ pub fn validate_key_id(kid: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
-    pub alg: String,
+    pub alg: JwsAlg,
     pub typ: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kid: Option<String>,
@@ -126,7 +134,6 @@ pub(crate) fn parse_compact(raw: &str) -> Result<CompactToken, AuthStubError> {
     )?;
     let signature = decode_segment(s)?;
     if header.typ != STUB_TOKEN_TYPE
-        || !matches!(header.alg.as_str(), ALG_EDDSA | ALG_HS256)
         || header
             .kid
             .as_deref()
@@ -144,7 +151,7 @@ pub(crate) fn parse_compact(raw: &str) -> Result<CompactToken, AuthStubError> {
 
 fn signing_input(
     identity: &Identity,
-    alg: &str,
+    alg: JwsAlg,
     options: SignOptions<'_>,
 ) -> Result<String, AuthStubError> {
     if options.kid.is_some_and(|kid| !validate_key_id(kid)) {
@@ -158,7 +165,7 @@ fn signing_input(
         .validate_static()
         .map_err(|_| AuthStubError::Unauthenticated)?;
     let header = Header {
-        alg: alg.to_owned(),
+        alg,
         typ: STUB_TOKEN_TYPE.to_owned(),
         kid: options.kid.map(str::to_owned),
     };
@@ -182,7 +189,7 @@ pub fn sign_ed25519(
     key: &SigningKey,
     options: SignOptions<'_>,
 ) -> Result<String, AuthStubError> {
-    let input = signing_input(identity, ALG_EDDSA, options)?;
+    let input = signing_input(identity, JwsAlg::EdDsa, options)?;
     let signature = key.sign(input.as_bytes());
     Ok(format!(
         "{input}.{}",
@@ -205,7 +212,7 @@ pub fn sign_hs256(
         return Err(AuthStubError::InvalidKey);
     }
     let secret = Zeroizing::new(secret.to_vec());
-    let input = signing_input(identity, ALG_HS256, options)?;
+    let input = signing_input(identity, JwsAlg::Hs256, options)?;
     let tag = hmac_tag(&secret, input.as_bytes())?;
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(tag)))
 }

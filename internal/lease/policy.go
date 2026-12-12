@@ -76,7 +76,7 @@ type PoolPolicyInput struct {
 }
 
 func (s *Store) ConfigurePool(in PoolPolicyInput) (string, map[string]any, string) {
-	if !ValidRequesterID(in.RequesterID) || !tagIDPattern.MatchString(in.Tag) {
+	if !ValidRequesterID(in.RequesterID) || !validTagOrResourceID(in.Tag) {
 		return "error", emptyData(), "invalid_request"
 	}
 	var state, code string

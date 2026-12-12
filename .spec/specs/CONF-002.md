@@ -1,8 +1,8 @@
 # CONF-002: Executable Conformance Vector Suite for SPEC-002 (IdentityVerifier JWS Stub & Scoped Pool RBAC: admin, consumer, watcher)
 
-<!-- axiloom-spec-sync: key=CONF-002 type=conformance state=accepted rev_no=5 rev_id=rev_r2anqhe7s4ras2cahk2cug4kku -->
+<!-- axiloom-spec-sync: key=CONF-002 type=conformance state=accepted rev_no=8 rev_id=rev_2ttapoiuo7mzz6tnbdjk4k25vq -->
 
-> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_r2anqhe7s4ras2cahk2cug4kku`)
+> **Key:** `CONF-002` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r8` (`rev_2ttapoiuo7mzz6tnbdjk4k25vq`)
 > **Grounded On:** [SPEC-002](./SPEC-002.md)
 
 ## 1. Purpose & Runner Binding

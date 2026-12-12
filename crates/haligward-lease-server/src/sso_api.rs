@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use haligward_lease_core::{EffectiveRole, scope::translate_seallink_level_code};
 use haligward_lease_wire::{AuthRole, Grant, Identity, PrincipalKind, validate_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,12 +57,15 @@ pub struct SsoCaller {
     pub identity: Identity,
     pub sub: String,
     pub name: String,
+    pub card_digest: String,
+    pub record: Value,
     pub global_role: SsoGlobalRole,
     pub disabled: bool,
     pub scopes: BTreeMap<String, String>,
     pub capabilities: Vec<String>,
     pub session_id: String,
-    pub expires_at: String,
+    /// Session expiry in Unix seconds, as returned by SealLink.
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,22 +103,26 @@ pub fn translate_seallink_scopes(subject: &str, scopes: &BTreeMap<String, String
         if trimmed.is_empty() {
             continue;
         }
-        let scope = if trimmed == "*"
-            || trimmed.starts_with("tag:")
-            || trimmed.starts_with("prefix:")
-        {
-            trimmed.to_owned()
-        } else {
-            format!("tag:{trimmed}")
-        };
+        let scope =
+            if trimmed == "*" || trimmed.starts_with("tag:") || trimmed.starts_with("prefix:") {
+                trimmed.to_owned()
+            } else {
+                format!("tag:{trimmed}")
+            };
         if !validate_scope(&scope) {
             continue;
         }
-        let role = match level.as_str() {
-            "admin" | "pool_admin" => AuthRole::Admin,
-            "write" | "consumer" => AuthRole::Consumer,
-            "read" | "watcher" => AuthRole::Watcher,
-            _ => continue,
+        let level_code = match level.as_str() {
+            "read" | "watcher" => 1,
+            "write" | "consumer" => 2,
+            "admin" | "pool_admin" => 3,
+            _ => 0,
+        };
+        let role = match translate_seallink_level_code(level_code) {
+            EffectiveRole::Admin => AuthRole::Admin,
+            EffectiveRole::Consumer => AuthRole::Consumer,
+            EffectiveRole::Watcher => AuthRole::Watcher,
+            EffectiveRole::None => continue,
         };
         out.push(Grant {
             subject: subject.to_owned(),
@@ -158,11 +166,19 @@ pub trait ExternalSsoRuntime: Send + Sync + 'static {
     fn logout(&self, raw_token: &str) -> Result<Value, SsoHttpError>;
     fn redeem_invite(&self, caller: &SsoCaller, body: Value) -> Result<Value, SsoHttpError>;
     fn status(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError>;
-    fn list_identities(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError>;
+    fn list_identities(
+        &self,
+        caller: &SsoCaller,
+        role_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError>;
     fn list_guests(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError>;
     fn approve_identity(&self, caller: &SsoCaller, body: Value) -> Result<Value, SsoHttpError>;
     fn revoke_identity(&self, caller: &SsoCaller, body: Value) -> Result<Value, SsoHttpError>;
-    fn list_invites(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError>;
+    fn list_invites(
+        &self,
+        caller: &SsoCaller,
+        project_id_filter: Option<&str>,
+    ) -> Result<Value, SsoHttpError>;
     fn mint_invite(&self, caller: &SsoCaller, body: Value) -> Result<Value, SsoHttpError>;
     fn revoke_invite(&self, caller: &SsoCaller, body: Value) -> Result<Value, SsoHttpError>;
     fn list_roles(&self, caller: &SsoCaller) -> Result<Value, SsoHttpError>;

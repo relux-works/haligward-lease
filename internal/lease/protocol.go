@@ -21,6 +21,15 @@ var (
 	integerPattern   = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 )
 
+// ValidTagOrResourceID reports whether v matches the wire grammar for tags and resource IDs.
+func ValidTagOrResourceID(v string) bool {
+	return validTagOrResourceID(v)
+}
+
+func validTagOrResourceID(v string) bool {
+	return len(v) >= 1 && len(v) <= 128 && tagIDPattern.MatchString(v)
+}
+
 func validUUID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
 		return false
@@ -393,7 +402,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		if !requestIDPattern.MatchString(requestID) {
 			return invalid("invalid_request_id", false)
 		}
-		if !tagIDPattern.MatchString(input.Tag) {
+		if !validTagOrResourceID(input.Tag) {
 			return invalid("invalid_tag", true)
 		}
 		if input.DurationNS <= 0 {
@@ -467,10 +476,10 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 				return invalid("invalid_request", false)
 			}
 		}
-		if !tagIDPattern.MatchString(tag) {
+		if !validTagOrResourceID(tag) {
 			return invalid("invalid_tag", false)
 		}
-		if !tagIDPattern.MatchString(id) {
+		if !validTagOrResourceID(id) {
 			return invalid("invalid_resource_id", false)
 		}
 		if mode != "manual" && mode != "command" {
@@ -508,7 +517,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		if !jsonBoolValue(data["confirm_stopped"], &confirm) {
 			return invalid("invalid_request", false)
 		}
-		if !tagIDPattern.MatchString(id) {
+		if !validTagOrResourceID(id) {
 			return invalid("invalid_resource_id", false)
 		}
 		if !confirm {
@@ -528,7 +537,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 		input := PoolPolicyInput{RequesterID: requesterID}
 		var valid bool
 		input.Tag, valid = jsonStringValue(data["tag"])
-		if !valid || !tagIDPattern.MatchString(input.Tag) {
+		if !valid || !validTagOrResourceID(input.Tag) {
 			return invalid("invalid_tag", false)
 		}
 		for _, field := range []struct {
@@ -669,7 +678,7 @@ func (s *Server) dispatch(op, requestID string, data map[string]json.RawMessage)
 			result, code = s.store.ClassQueueStatus(class)
 		} else if len(data) == 1 && onlyKeys(data, "tag") {
 			tag, validType := jsonStringValue(data["tag"])
-			if !validType || !tagIDPattern.MatchString(tag) {
+			if !validType || !validTagOrResourceID(tag) {
 				return invalid("invalid_request", false)
 			}
 			result, code = s.store.QueueStatus(tag)
@@ -893,7 +902,7 @@ func parseResourceID(raw json.RawMessage) (string, string) {
 	if !validType {
 		return "", "invalid_request"
 	}
-	if !tagIDPattern.MatchString(id) {
+	if !validTagOrResourceID(id) {
 		return "", "invalid_resource_id"
 	}
 	return id, ""

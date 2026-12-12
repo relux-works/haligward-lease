@@ -1,5 +1,6 @@
 //! Delivery of eviction notices to configured hooks.
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::os::unix::fs::PermissionsExt;
@@ -7,12 +8,12 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use haligward_lease_wire::{valid_short_id, valid_webhook_url};
+use haligward_lease_wire::refined::{HookName, ShortId, WebhookUrl};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +28,7 @@ pub struct EvictionDispatcher<S: LeaseStore + ?Sized> {
     config: Arc<ServerConfig>,
     client: reqwest::Client,
     semaphore: Arc<Semaphore>,
+    record_failures: Arc<AtomicUsize>,
     in_flight: Mutex<HashSet<i64>>,
     cancellation: CancellationToken,
     tasks: tokio::sync::Mutex<JoinSet<i64>>,
@@ -45,6 +47,7 @@ impl<S: LeaseStore + ?Sized + 'static> EvictionDispatcher<S> {
             config: Arc::new(config.clone()),
             client,
             semaphore: Arc::new(Semaphore::new(8)),
+            record_failures: Arc::new(AtomicUsize::new(0)),
             in_flight: Mutex::new(HashSet::new()),
             cancellation: CancellationToken::new(),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
@@ -88,23 +91,40 @@ impl<S: LeaseStore + ?Sized + 'static> EvictionDispatcher<S> {
             let config = self.config.clone();
             let client = self.client.clone();
             let semaphore = self.semaphore.clone();
+            let failures = self.record_failures.clone();
             let cancellation = self.cancellation.clone();
             tasks.spawn(async move {
                 let id = job.id;
-                let _permit = tokio::select! {
+                let permit = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return id,
                     permit = semaphore.acquire_owned() => match permit { Ok(p) => p, Err(_) => return id },
                 };
-                let (attempts, result) = deliver(&job, &config, &client).await;
+                // A synchronous notifier and the outcome write share one slot.
+                // Either closure may outlive the task awaiting it.
+                let permit = Arc::new(permit);
+                let (attempts, result) = deliver(&job, &config, &client, &permit).await;
                 let (status, code) = match result {
                     Ok(()) => ("delivered", None),
                     Err(code) => ("failed", Some(code)),
                 };
-                let _ = tokio::task::spawn_blocking(move || store.record_eviction_result(id, status, attempts, code)).await;
+                let record_failures = failures.clone();
+                if tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if store.record_eviction_result(id, status, attempts, code).is_err() {
+                        record_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }).await.is_err() {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
                 id
             });
         }
+    }
+
+    /// Failed durable outcome writes remain eligible for a later poll.
+    pub fn record_failures(&self) -> usize {
+        self.record_failures.load(Ordering::Relaxed)
     }
 
     /// Finish the currently queued batch. New dispatches wait for this join.
@@ -148,7 +168,7 @@ pub async fn deliver_pending_evictions<S: LeaseStore + ?Sized + 'static>(
 /// Validate the callback allowlist using the same grammar as the Go server.
 pub fn validate_callbacks(callbacks: &BTreeMap<String, Vec<String>>) -> Result<(), &'static str> {
     for (name, argv) in callbacks {
-        if !valid_short_id(name)
+        if HookName::try_from(name.as_str()).is_err()
             || argv.first().is_none_or(|p| !Path::new(p).is_absolute())
             || argv.iter().any(|arg| arg.contains('\0'))
         {
@@ -158,19 +178,33 @@ pub fn validate_callbacks(callbacks: &BTreeMap<String, Vec<String>>) -> Result<(
     Ok(())
 }
 
+enum DeliveryTarget {
+    Webhook(WebhookUrl),
+    Sanctuary(ShortId),
+    Callback(HookName),
+}
+
 async fn deliver(
     job: &PendingEvictionJob,
     config: &ServerConfig,
     client: &reqwest::Client,
+    permit: &Arc<OwnedSemaphorePermit>,
 ) -> (i64, Result<(), &'static str>) {
-    let valid_target = match job.channel.as_str() {
-        "webhook" => valid_webhook_url(&job.target),
-        "sanctuary_holder" | "sanctuary_supervisor" | "callback" => valid_short_id(&job.target),
-        _ => false,
+    let target = match job.channel.as_str() {
+        "webhook" => WebhookUrl::try_from(job.target.as_str())
+            .ok()
+            .map(DeliveryTarget::Webhook),
+        "sanctuary_holder" | "sanctuary_supervisor" => ShortId::try_from(job.target.as_str())
+            .ok()
+            .map(DeliveryTarget::Sanctuary),
+        "callback" => HookName::try_from(job.target.as_str())
+            .ok()
+            .map(DeliveryTarget::Callback),
+        _ => None,
     };
-    if !valid_target {
+    let Some(target) = target else {
         return (1, Err("unconfigured"));
-    }
+    };
     let Ok(payload) = serde_json::to_vec(&job.notice) else {
         return (1, Err("exec_failed"));
     };
@@ -179,16 +213,19 @@ async fn deliver(
     } else {
         config.hook_timeout
     };
-    match job.channel.as_str() {
-        "webhook" => webhook(job, config, client, &payload, duration).await,
-        "sanctuary_holder" | "sanctuary_supervisor" => {
+    match target {
+        DeliveryTarget::Webhook(url) => webhook(job, url.as_str(), config, client, &payload, duration).await,
+        DeliveryTarget::Sanctuary(execution) => {
             if let Some(notifier) = &config.sanctuary_notifier {
                 let notifier = notifier.clone();
-                let target = job.target.clone();
+                let target = execution.as_str().to_owned();
                 let notice = job.notice.clone();
                 let prompt = String::from_utf8_lossy(&payload).into_owned();
-                let mut task =
-                    tokio::task::spawn_blocking(move || notifier.notify(&target, &notice, &prompt));
+                let permit = permit.clone();
+                let mut task = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    notifier.notify(&target, &notice, &prompt)
+                });
                 let result = timeout(duration, &mut task).await;
                 if result.is_err() {
                     // Synchronous notifiers cannot be forcibly cancelled. Keep
@@ -227,7 +264,7 @@ async fn deliver(
             command.args([
                 "enqueue",
                 "--execution",
-                &job.target,
+                execution.as_str(),
                 "--id",
                 &format!("{}-{}", job.notice.lease_id, job.channel),
                 "--ref",
@@ -237,8 +274,8 @@ async fn deliver(
             ]);
             (1, run_command(command, None, duration).await)
         }
-        "callback" => {
-            let Some(argv) = config.callbacks.get(&job.target) else {
+        DeliveryTarget::Callback(name) => {
+            let Some(argv) = config.callbacks.get(name.as_str()) else {
                 return (1, Err("unconfigured"));
             };
             let Some((program, args)) = argv.split_first() else {
@@ -251,12 +288,12 @@ async fn deliver(
             command.args(args);
             (1, run_command(command, Some(&payload), duration).await)
         }
-        _ => (1, Err("unconfigured")),
     }
 }
 
 async fn webhook(
     job: &PendingEvictionJob,
+    url: &str,
     config: &ServerConfig,
     client: &reqwest::Client,
     payload: &[u8],
@@ -264,7 +301,7 @@ async fn webhook(
 ) -> (i64, Result<(), &'static str>) {
     for attempt in 1..=2 {
         let mut request = client
-            .post(&job.target)
+            .post(url)
             .timeout(duration)
             .header("Content-Type", "application/json")
             .header("X-Haligward-Lease-Event", &job.notice.event)
@@ -318,9 +355,10 @@ fn find_binary(name: &str) -> Option<String> {
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(name))
             .find(|candidate| {
-                candidate
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                candidate.metadata().is_ok_and(|m| {
+                    let mode = m.permissions().mode();
+                    m.is_file() && mode & 0o111 != 0 && mode & 0o022 == 0
+                })
             })
             .map(|candidate| candidate.to_string_lossy().into_owned())
     })
